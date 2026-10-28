@@ -359,7 +359,7 @@ if sys.platform == "win32":
     extra_exe = {"base": None, "name": exe_name + "-cmd.exe"}
 
     # Standard graphical Win32 launcher
-    base = "Win32GUI"
+    base = "gui"
     build_exe_options["include_msvcr"] = True
     exe_name += ".exe"
 
@@ -729,14 +729,14 @@ build_options["build_exe"] = build_exe_options
 exes = [Executable("openshot_qt/launch.py",
                    base=base,
                    icon=os.path.join(PATH, "xdg", iconFile),
-                   shortcutName="%s" % info.PRODUCT_NAME,
-                   shortcutDir="ProgramMenuFolder",
-                   targetName=exe_name,
+                   shortcut_name="%s" % info.PRODUCT_NAME,
+                   shortcut_dir="ProgramMenuFolder",
+                   target_name=exe_name,
                    copyright=info.COPYRIGHT)]
 
 # Agent CLI needs a console entry point, including in GUI-only Windows bundles.
 exes.append(Executable("openshot_qt/cli.py", base=None,
-                       targetName="openshot-cli.exe" if sys.platform == "win32" else "openshot-cli",
+                       target_name="openshot-cli.exe" if sys.platform == "win32" else "openshot-cli",
                        copyright=info.COPYRIGHT))
 
 try:
@@ -744,7 +744,7 @@ try:
     exes.append(Executable("openshot_qt/launch.py",
                 base=extra_exe['base'],
                 icon=os.path.join(PATH, "xdg", iconFile),
-                targetName=extra_exe['name'],
+                target_name=extra_exe['name'],
                 copyright=info.COPYRIGHT))
 except NameError:
     pass
