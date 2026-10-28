@@ -14,6 +14,7 @@
 #define OPENSHOT_EXCEPTIONS_H
 
 #include <string>
+#include <cstdint>
 #include <cstring>
 
 namespace openshot {
