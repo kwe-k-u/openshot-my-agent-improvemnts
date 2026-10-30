@@ -155,7 +155,7 @@ class TemplateStore:
             from classes import info
             path = os.path.join(info.USER_PATH, "thumbnail_templates.json")
         self.path = path
-        self.data = {"canvas": [], "text": [], "recent_text": []}
+        self.data = {"canvas": [], "text": [], "recent_text": [], "video": []}
         self.load()
 
     def load(self):

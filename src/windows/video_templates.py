@@ -7,6 +7,7 @@
  into the project and puts it on the timeline at the playhead, ready to move and resize in the preview.
 """
 
+import copy
 import os
 import re
 import uuid
@@ -154,6 +155,129 @@ def apply_video_template(window, template, files, title_text, position=None):
     return len(created)
 
 
+# ---- Templates made from the user's own timelines
+MOTION_KEYS = ("alpha", "scale_x", "scale_y", "location_x", "location_y", "rotation", "shear_x", "shear_y",
+               "volume", "scale", "gravity")
+
+
+def _is_text(data):
+    return bool(data.get("direct_text"))
+
+
+def save_timeline_template(window, name, clip_ids=None):
+    """Store the timing, motion and text of the timeline's clips (the selected ones, if any are given) as a
+    template. Media clips become slots that other media is poured into; text clips stay editable text."""
+    from classes.query import Clip
+    clips = [Clip.get(id=c) for c in clip_ids] if clip_ids else Clip.filter()
+    clips = [c for c in clips if c and not c.data.get("caption")]
+    if not clips:
+        return None
+    t0 = min(float(c.data["position"]) for c in clips)
+    ranks = {layer: n for n, layer in enumerate(sorted({c.data["layer"] for c in clips}))}
+    items, total = [], 0.0
+    for clip in sorted(clips, key=lambda c: (c.data["position"], c.data["layer"])):
+        data = clip.data
+        length = float(data["end"]) - float(data["start"])
+        item = {"offset": float(data["position"]) - t0, "length": length, "rank": ranks[data["layer"]],
+                "props": {k: copy.deepcopy(data[k]) for k in MOTION_KEYS if k in data}}
+        if _is_text(data):
+            item.update(kind="text", style=copy.deepcopy(data["direct_text"]))
+        else:
+            reader = data.get("reader") or {}
+            item.update(kind="media", audio_only=bool(reader.get("has_audio")) and not reader.get("has_video", True),
+                        still=reader.get("media_type") == "image")
+        items.append(item)
+        total = max(total, item["offset"] + length)
+    return {"name": name, "items": items, "length": total, "ranks": len(ranks)}
+
+
+def user_template_icon(entry, size=QtCore.QSize(100, 54)):
+    pixmap = QtGui.QPixmap(size)
+    pixmap.fill(QtGui.QColor("#262a33"))
+    painter = QtGui.QPainter(pixmap)
+    painter.setPen(QtCore.Qt.NoPen)
+    total = max(entry.get("length", 1.0), 0.1)
+    ranks = max(entry.get("ranks", 1), 1)
+    band = (size.height() - 12) / ranks
+    for item in entry["items"]:
+        painter.setBrush(QtGui.QColor("#ffffff" if item["kind"] == "text" else ("#29a19c", "#f8973a")[item["rank"] % 2]))
+        x = 4 + (size.width() - 8) * item["offset"] / total
+        w = max(2.0, (size.width() - 8) * item["length"] / total - 1)
+        painter.drawRect(QtCore.QRectF(x, 6 + (ranks - 1 - item["rank"]) * band, w, max(3.0, band - 2)))
+    painter.end()
+    return pixmap
+
+
+def _layers_for(window, count):
+    """`count` timeline tracks, lowest first: the top unlocked ones, plus new tracks if the timeline has too few."""
+    from classes.query import Track
+    layers = sorted(window.top_unlocked_layers(count))
+    while len(layers) < count:
+        number = max([t.data["number"] for t in Track.filter()] + [0]) + 1000000
+        track = Track()
+        track.data = {"number": number, "y": 0, "label": "", "lock": False}
+        track.save()
+        layers.append(number)
+    return layers
+
+
+def apply_user_template(window, entry, files, position=None):
+    """Recreate a saved timeline: media slots filled with `files` in order (cycled), text clips as editable text."""
+    import copy as _copy
+    from qt_api import QPointF
+    from classes.query import Clip
+    from classes.direct_text import new_text_clip, save_text_asset
+    app = get_app()
+    project = app.project
+    fps_info = project.get("fps")
+    fps = float(fps_info["num"]) / float(fps_info["den"])
+    if position is None:
+        position = max(0, window.preview_thread.current_frame - 1) / fps
+    layers = _layers_for(window, max(entry.get("ranks", 1), 1))
+    media = [i for i in entry["items"] if i["kind"] == "media"]
+    if media and not files:
+        return 0
+    previous_transaction, previous_ids = app.updates.transaction_id, window.timeline.item_ids
+    app.updates.transaction_id = str(uuid.uuid4())
+    window.timeline.item_ids = []
+    created, slot = [], 0
+    try:
+        for item in entry["items"]:
+            layer = layers[min(item["rank"], len(layers) - 1)]
+            at = position + item["offset"]
+            if item["kind"] == "media":
+                file = files[slot % len(files)]
+                slot += 1
+                made = window.timeline.addClip(file.id, QPointF(at, 0), layer, call_manual_move=False)
+                if not made:
+                    continue
+                clip = Clip.get(id=made["id"])
+                data = clip.data
+                begin = float(data.get("start", 0.0))
+                available = float(data.get("end", 0.0)) - begin
+                is_still = (data.get("reader") or {}).get("media_type") == "image" or available <= 0
+                data["end"] = begin + (item["length"] if is_still else min(item["length"], max(available, 1.0 / fps)))
+                data.update(_copy.deepcopy(item["props"]))
+                clip.save()
+                created.append(made["id"])
+            else:
+                data = new_text_clip(_copy.deepcopy(item["style"]), None, at, layer, item["length"])
+                data["id"] = project.generate_id()
+                data.update(_copy.deepcopy(item["props"]))
+                asset = save_text_asset(data["direct_text"])
+                data["file_id"] = asset.id
+                data["reader"] = _copy.deepcopy(asset.data)
+                window.timeline.update_clip_data(data, only_basic_props=False, ignore_reader=False)
+                created.append(data["id"])
+        if created:
+            window.timeline.geometry.mark_dirty()
+            window.timeline.update()
+    finally:
+        app.updates.transaction_id = previous_transaction
+        window.timeline.item_ids = previous_ids
+    return len(created)
+
+
 class VideoTemplatesPanel(QtWidgets.QWidget):
     def __init__(self, window, parent=None):
         super().__init__(parent)
@@ -182,13 +306,9 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
         self.video_list.setResizeMode(QtWidgets.QListView.Adjust)
         self.video_list.setMovement(QtWidgets.QListView.Static)
         self.video_list.setWordWrap(True)
-        for template in VIDEO_TEMPLATES:
-            card = QtWidgets.QListWidgetItem("%s\n%d clips, %.0f s" % (template["name"], template["slots"], template_length(template)))
-            card.setIcon(QtGui.QIcon(template_icon(template)))
-            card.setToolTip(template["about"])
-            card.setData(Qt.UserRole, template["id"])
-            self.video_list.addItem(card)
         self.video_list.itemClicked.connect(lambda item: self.use_video_template(item.data(Qt.UserRole)))
+        self.video_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.video_list.customContextMenuRequested.connect(self.video_menu)
         video_page = QtWidgets.QWidget()
         video_col = QtWidgets.QVBoxLayout(video_page)
         video_col.setContentsMargins(0, 6, 0, 0)
@@ -198,6 +318,10 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
         video_hint.setWordWrap(True)
         video_col.addWidget(video_hint)
         video_col.addWidget(self.video_list, 1)
+        save_button = QtWidgets.QPushButton("Save my timeline as a template...")
+        save_button.setToolTip("Saves the selected timeline clips (or all of them) with their timing, motion and text")
+        save_button.clicked.connect(self.save_template)
+        video_col.addWidget(save_button)
         self.tabs.addTab(video_page, "Video templates")
         title_page = QtWidgets.QWidget()
         title_col = QtWidgets.QVBoxLayout(title_page)
@@ -225,22 +349,78 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
         picture.clicked.connect(self.open_picture_templates)
         col.addWidget(picture)
 
+    def refresh_video_templates(self):
+        self.video_list.clear()
+        for template in VIDEO_TEMPLATES:
+            card = QtWidgets.QListWidgetItem("%s\n%d clips, %.0f s" % (template["name"], template["slots"], template_length(template)))
+            card.setIcon(QtGui.QIcon(template_icon(template)))
+            card.setToolTip(template["about"])
+            card.setData(Qt.UserRole, template["id"])
+            self.video_list.addItem(card)
+        for entry in self.templates.entries("video"):
+            slots = len([i for i in entry["items"] if i["kind"] == "media"])
+            card = QtWidgets.QListWidgetItem("%s *\n%d clips, %.0f s" % (entry["name"], slots, entry["length"]))
+            card.setIcon(QtGui.QIcon(user_template_icon(entry)))
+            card.setToolTip("Saved from your timeline. Right-click to rename or delete.")
+            card.setData(Qt.UserRole, entry["id"])
+            self.video_list.addItem(card)
+
+    def save_template(self):
+        selected = [c for c in self.window.selected_ids("clip")]
+        name, ok = QtWidgets.QInputDialog.getText(self, "Save timeline as template", "Template name",
+                                                  text="My template %d" % (len(self.templates.entries("video")) + 1))
+        if not ok or not name.strip():
+            return
+        entry = save_timeline_template(self.window, name.strip(), selected or None)
+        if entry is None:
+            self.window.statusBar.showMessage("There are no clips on the timeline to save.", 5000)
+            return
+        self.templates.add("video", entry)
+        self.refresh_video_templates()
+        self.window.statusBar.showMessage("Saved the template '%s' (%d items)." % (name.strip(), len(entry["items"])), 5000)
+
+    def video_menu(self, pos):
+        card = self.video_list.itemAt(pos)
+        entry = self.templates.get("video", card.data(Qt.UserRole)) if card else None
+        if entry is None:
+            return
+        menu = QtWidgets.QMenu(self)
+        rename = menu.addAction("Rename...")
+        delete = menu.addAction("Delete")
+        chosen = menu.exec_(self.video_list.mapToGlobal(pos))
+        if chosen is rename:
+            name, ok = QtWidgets.QInputDialog.getText(self, "Rename template", "Name", text=entry["name"])
+            if ok:
+                self.templates.rename("video", entry["id"], name)
+        elif chosen is delete:
+            self.templates.delete("video", entry["id"])
+        self.refresh_video_templates()
+
     def use_video_template(self, tid):
         template = next((t for t in VIDEO_TEMPLATES if t["id"] == tid), None)
         files = self.window.selected_files()
+        entry = self.templates.get("video", tid)
+        if entry is not None:
+            if entry["items"] and any(i["kind"] == "media" for i in entry["items"]) and not files:
+                self.window.statusBar.showMessage("Select your clips or photos in Project Files first, then click the template.", 6000)
+                return
+            added = apply_user_template(self.window, entry, files)
+            self.window.statusBar.showMessage("Added %s: %d items on the timeline." % (entry["name"], added), 5000)
+            return
         if template is None:
             return
         if not files:
-            self.window.statusBar().showMessage("Select your clips or photos in Project Files first, then click a template.", 6000)
+            self.window.statusBar.showMessage("Select your clips or photos in Project Files first, then click a template.", 6000)
             return
         added = apply_video_template(self.window, template, files, self.text_input.text().strip())
-        self.window.statusBar().showMessage(
+        self.window.statusBar.showMessage(
             "Added %s: %d items on the timeline." % (template["name"], added) if added else "Could not add the template.", 5000)
 
     def showEvent(self, event):
         super().showEvent(event)
         self.templates = TemplateStore()    # pick up styles saved since last time
         self.refresh()
+        self.refresh_video_templates()
 
     def entries(self):
         entries = [(p["id"], p["name"], p["tags"], p["style"], p["sample"], False) for p in TEXT_PRESETS]
@@ -291,7 +471,7 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
         path = os.path.join(folder, "%s-%s.png" % (slug, uuid.uuid4().hex[:8]))
         width = int(get_app().project.get("width") or 1920)
         if not render_text_overlay(style, text, not is_user, width, path):
-            self.window.statusBar().showMessage("Could not create the title picture.", 4000)
+            self.window.statusBar.showMessage("Could not create the title picture.", 4000)
             return
         self.templates.touch_recent(tid)
         if self.filter.currentIndex() == 1:

@@ -3694,7 +3694,18 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
     def _studio_tab_docks(self):
         """Docks that share the tabbed side panel, in tab order."""
         return [self.dockFiles, self.dockEffects, self.dockTransitions, self.dockEmojis,
-                self._ensure_templates_dock()]
+                self._ensure_templates_dock(), self._ensure_audio_dock()]
+
+    def _ensure_audio_dock(self):
+        """The "Audio" tab (captions, clean-up, beat-sync, silence), created the first time it is needed."""
+        dock = getattr(self, "dockAudioTools", None)
+        if dock is None:
+            from windows.audio_panel import AudioPanel
+            dock = QDockWidget(get_app()._tr("Audio"), self)
+            dock.setObjectName("dockAudioTools")
+            dock.setWidget(AudioPanel(self, dock))
+            self.dockAudioTools = dock
+        return dock
 
     def _ensure_templates_dock(self):
         """The "Templates" tab (title styles for the timeline), created the first time it is needed."""
@@ -3726,7 +3737,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         file = find_file_for_path(path)
         layers = self.top_unlocked_layers(1)
         if file is None or not layers:
-            self.statusBar().showMessage(app._tr("Could not add the title to the timeline."), 4000)
+            self.statusBar.showMessage(app._tr("Could not add the title to the timeline."), 4000)
             return None
         timeline = self.timeline
         fps = app.project.get("fps")
