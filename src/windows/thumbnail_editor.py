@@ -1448,12 +1448,23 @@ class ThumbnailEditor(QtWidgets.QWidget):
         layout.addLayout(self._build_header())
         body = QtWidgets.QHBoxLayout()
         body.addWidget(self._build_rail())
-        body.addWidget(self._build_flyout())
-        centre = QtWidgets.QVBoxLayout()
+        centre_widget = QtWidgets.QWidget()
+        centre = QtWidgets.QVBoxLayout(centre_widget)
+        centre.setContentsMargins(0, 0, 0, 0)
         centre.addWidget(self.view, 1)
         centre.addWidget(self._build_pages_strip())
-        body.addLayout(centre, 1)
-        body.addWidget(self._build_side_panel())
+        # the left panel, the canvas and the right panel can be resized by dragging the dividers
+        splitter = QtWidgets.QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._build_flyout())
+        splitter.addWidget(centre_widget)
+        splitter.addWidget(self._build_side_panel())
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([250, 800, 260])
+        self.splitter = splitter
+        body.addWidget(splitter, 1)
         layout.addLayout(body, 1)
 
         for label in self.findChildren(QtWidgets.QLabel):
@@ -1546,7 +1557,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
 
     def _build_flyout(self):
         self.flyout = QtWidgets.QStackedWidget()
-        self.flyout.setFixedWidth(250)
+        self.flyout.setMinimumWidth(180)
         self.flyout.addWidget(self._panel_layouts())
         self.flyout.addWidget(self._panel_photos())
         self.flyout.addWidget(self._panel_frames())
@@ -1733,7 +1744,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
 
     def _build_side_panel(self):
         side = QtWidgets.QWidget()
-        side.setFixedWidth(260)
+        side.setMinimumWidth(220)
         col = QtWidgets.QVBoxLayout(side)
         col.setContentsMargins(0, 0, 0, 0)
 
