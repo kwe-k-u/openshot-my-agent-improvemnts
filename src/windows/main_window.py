@@ -3707,33 +3707,53 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             self.dockTemplates = dock
         return dock
 
-    def add_picture_to_timeline(self, path):
-        """Import a picture into the project and put it on the top track at the playhead."""
+    def top_unlocked_layers(self, count=1):
+        """Numbers of the highest unlocked timeline tracks, highest first."""
+        timeline = self.timeline
+        timeline.geometry.ensure()
+        layers = sorted((track.data['number'] for track in timeline.track_list
+                         if not timeline._is_track_locked(track.data['number'])), reverse=True)
+        return layers[:count]
+
+    def add_picture_to_timeline(self, path, position=None, layer=None, length=None, own_transaction=True):
+        """Import a picture into the project and put it on a track (default: the top one) at the playhead
+        (or `position` seconds), optionally cut to `length` seconds."""
         from qt_api import QPointF
+        from classes.query import Clip
         from windows.video_templates import find_file_for_path
         app = get_app()
         self.files_model.add_files([path], quiet=True, prevent_image_seq=True, prevent_recent_folder=True)
         file = find_file_for_path(path)
-        timeline = self.timeline
-        timeline.geometry.ensure()
-        layers = [track.data['number'] for track in timeline.track_list if not timeline._is_track_locked(track.data['number'])]
+        layers = self.top_unlocked_layers(1)
         if file is None or not layers:
             self.statusBar().showMessage(app._tr("Could not add the title to the timeline."), 4000)
             return None
+        timeline = self.timeline
         fps = app.project.get("fps")
-        position = max(0, self.preview_thread.current_frame - 1) / (float(fps["num"]) / float(fps["den"]))
+        fps_float = float(fps["num"]) / float(fps["den"])
+        if position is None:
+            position = max(0, self.preview_thread.current_frame - 1) / fps_float
         previous_transaction, previous_ids = app.updates.transaction_id, timeline.item_ids
-        app.updates.transaction_id = str(uuid.uuid4())
+        if own_transaction:
+            app.updates.transaction_id = str(uuid.uuid4())
         timeline.item_ids = []
         try:
-            item = timeline.addClip(file.id, QPointF(position, 0), max(layers), call_manual_move=False)
-            if item:
+            item = timeline.addClip(file.id, QPointF(position, 0), layer if layer is not None else layers[0],
+                                    call_manual_move=False)
+            if item and length:
+                clip = Clip.get(id=item['id'])
+                if clip:
+                    clip.data["end"] = clip.data.get("start", 0.0) + float(length)
+                    clip.save()
+            if item and own_transaction:
                 self.addSelection(item['id'], 'clip', clear_existing=True)
+            if item:
                 timeline.geometry.mark_dirty()
                 timeline.update()
             return item
         finally:
-            app.updates.transaction_id = previous_transaction
+            if own_transaction:
+                app.updates.transaction_id = previous_transaction
             timeline.item_ids = previous_ids
 
     def _on_tab_dock_toggled(self, dock, checked):
