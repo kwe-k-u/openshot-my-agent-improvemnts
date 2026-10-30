@@ -64,6 +64,15 @@ if sys.argv[1:2] == ["--cli"]:
         from cli import main as cli_main
     sys.exit(cli_main(sys.argv[2:]))
 
+# Background media-import worker (started by the UI process). Like --cli, this must
+# dispatch before any Qt imports, so the worker starts quickly and never touches the GUI.
+if sys.argv[1:2] == ["--import-worker"]:
+    if __package__:
+        from .classes.import_worker import worker_main
+    else:
+        from classes.import_worker import worker_main
+    sys.exit(worker_main(sys.argv[2:]))
+
 try:
     # This needs to be imported before the Qt binding
     # To prevent some issues on AppImage build: wrapping/forcing older glibc versions

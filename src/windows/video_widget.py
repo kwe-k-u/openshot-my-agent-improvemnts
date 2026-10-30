@@ -47,6 +47,7 @@ from classes import openshot_rc  # noqa
 from classes.logger import log
 from classes.keyframe_editing import auto_keyframes_enabled, edit_frame
 from classes.app import get_app
+from windows import angle_snap, safe_zones
 from classes.query import Clip, Effect
 
 MARGIN_BOX_EFFECTS = {"Bars", "Blur", "Caption", "Crop", "Pixelate"}
@@ -360,6 +361,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
         self.original_effect_data = None
         self.hover_transform_mode = None
         self.rotation_drag_value = None
+        self.rotation_readout = None
         self.margin_box_drag_anchor = None
         self.hover_cursor = Qt.ArrowCursor
         self.setCursor(Qt.ArrowCursor)
@@ -606,6 +608,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
                     Qt.SmoothTransformation
                 )
                 painter.drawImage(viewport, scaled_img)
+                if self.watch_project:
+                    safe_zones.draw(painter, viewport)    # editor-only overlay, never exported
 
             # Prep for transform UI
             fps = get_app().project.get("fps")
@@ -911,10 +915,31 @@ class VideoWidget(QWidget, updates.UpdateInterface):
 
                 painter.resetTransform()
 
+            if self.rotation_readout is not None:
+                self._paint_rotation_readout(painter)
         finally:
             if painter.isActive():
                 painter.end()
             self.mutex.unlock()
+
+    def _paint_rotation_readout(self, painter):
+        """A small badge with the clip's current angle next to the pointer (green on 0 / 90 / 180 / 270)."""
+        from qt_api import QtCore, QtGui
+        angle, point = self.rotation_readout
+        text = angle_snap.label(angle)
+        font = QtGui.QFont()
+        font.setBold(True)
+        font.setPixelSize(15)
+        painter.setFont(font)
+        metrics = QtGui.QFontMetricsF(font)
+        width, height = metrics.horizontalAdvance(text) + 16, metrics.height() + 6
+        box = QtCore.QRectF(point.x() + 14, point.y() - height - 14, width, height)
+        on_right_angle = abs(angle - round(angle / 90.0) * 90.0) < 0.05
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(QtGui.QColor("#1fa855" if on_right_angle else "#2a82da"))
+        painter.drawRoundedRect(box, 6, 6)
+        painter.setPen(QtGui.QColor("#ffffff"))
+        painter.drawText(box, QtCore.Qt.AlignCenter, text)
 
     def centeredViewport(self, width, height):
         """ Calculate size of viewport to maintain aspect ratio """
@@ -992,6 +1017,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
         self.mouse_position = event.pos()
         self.transform_mode = None if self.region_enabled else self.hover_transform_mode
         self.rotation_drag_value = None
+        self.rotation_readout = None
         self.margin_box_drag_anchor = None
         self.setCursor(Qt.CrossCursor if self.region_enabled else self.hover_cursor)
 
@@ -1121,6 +1147,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
         self.transform_mode = None
         self.hover_transform_mode = None
         self.rotation_drag_value = None
+        self.rotation_readout = None
         self.margin_box_drag_anchor = None
 
         if self.region_enabled and self.region_selection_mode == "annotate":
@@ -1399,6 +1426,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
             self.middle_pan_active = False
             self.transform_mode = None
             self.rotation_drag_value = None
+            self.rotation_readout = None
 
         if self.mouse_pressed:
             self.mouse_dragging = True
@@ -1726,6 +1754,11 @@ class VideoWidget(QWidget, updates.UpdateInterface):
                     mods = QCoreApplication.instance().keyboardModifiers()
                     if modifiers_has(mods, Qt.ControlModifier) or modifiers_has(mods, Qt.ShiftModifier):
                         rotation = self._snap_angle(rotation, 15.0)
+                    elif angle_snap.enabled:
+                        right_angle = angle_snap.right_angle(rotation)
+                        if right_angle is not None:
+                            rotation = right_angle
+                    self.rotation_readout = (rotation, event.pos())
 
                     # Update keyframe value (or create new one)
                     self.updateClipProperty(
@@ -3088,6 +3121,9 @@ class VideoWidget(QWidget, updates.UpdateInterface):
         # Invoke parent init
         super().__init__(*args)
         self.watch_project = bool(watch_project)
+        self.rotation_readout = None    # angle shown next to the pointer while rotating a clip
+        if self.watch_project:
+            safe_zones.add_listener(self.update)    # redraw when a safe-zone overlay is switched
 
         # Translate object
         _ = get_app()._tr
@@ -3128,6 +3164,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
         self.transform_mode = None
         self.hover_transform_mode = None
         self.rotation_drag_value = None
+        self.rotation_readout = None
         self.margin_box_drag_anchor = None
         self.hover_cursor = Qt.ArrowCursor
         self.original_clip_data = None

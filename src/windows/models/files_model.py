@@ -40,11 +40,11 @@ from qt_api import (
 from qt_api import (
     QIcon, QPixmap, QStandardItem, QStandardItemModel
 )
-from qt_api import QAbstractItemView
+from qt_api import QAbstractItemView, QtWidgets, QTimer
 from classes import updates
 from classes import info
 from classes.image_types import get_media_type
-from classes.path_utils import media_paths_equal
+from classes.path_utils import media_paths_equal, comparable_media_path
 from classes.query import File
 from classes.logger import log
 from classes.app import get_app
@@ -54,32 +54,40 @@ from classes.qt_types import model_index_sibling_at_column
 import openshot
 
 
-IMPORT_READER_MAX_SIZE = 128
+# inspect_media() lives in a Qt-free module so the import worker process can share it
+from classes.media_inspect import IMPORT_READER_MAX_SIZE, inspect_media  # noqa: F401
+
+# Extensions picked up by "Import Folder" (dropping a folder onto the project files still tries every file)
+MEDIA_FILE_EXTENSIONS = frozenset((
+    # video
+    "mp4", "m4v", "mov", "mkv", "avi", "webm", "wmv", "flv", "mpg", "mpeg", "mpe", "m2v", "mts", "m2ts",
+    "ts", "3gp", "3g2", "ogv", "mxf", "vob", "asf", "divx", "f4v", "dv", "gif",
+    # audio
+    "mp3", "wav", "flac", "aac", "m4a", "ogg", "oga", "opus", "wma", "aif", "aiff", "ac3", "mka", "amr",
+    # images
+    "png", "jpg", "jpeg", "bmp", "tif", "tiff", "svg", "webp", "tga", "ico", "jp2",
+))
 
 
-def inspect_media(path, max_width=0, max_height=0):
-    """Inspect media using the shared libopenshot reader-selection logic."""
-    def _inspect_with_reader(inspect_reader):
-        reader = openshot.Clip.CreateReader(path, inspect_reader)
-        if not reader:
-            raise RuntimeError(f"No reader available for path: {path}")
-
-        if max_width > 0 and max_height > 0 and hasattr(reader, "SetMaxDecodeSize"):
-            reader.SetMaxDecodeSize(int(max_width), int(max_height))
-
-        reader.Open()
-        try:
-            return json.loads(reader.Json()), float(reader.info.duration or 0.0)
-        finally:
-            reader.Close()
-
-    try:
-        return _inspect_with_reader(False)
-    except Exception:
-        # Retry with eager inspection so libopenshot can reject an incorrect
-        # lightweight reader choice during construction and fall back to the
-        # next candidate (for example, unknown-but-supported FFmpeg formats).
-        return _inspect_with_reader(True)
+def _select_imported_files(files_model, imported_files):
+    """Select (and scroll to) newly imported File objects, clearing the previous selection"""
+    files_model.selection_model.clearSelection()
+    last_selected_index = QModelIndex()
+    for file_object in imported_files:
+        # Get the index of the newly added file in the proxy model
+        index = files_model.proxy_model.get_file_index(file_object.id)
+        if index.isValid():
+            # Select & scroll to selection
+            files_model.selection_model.select(index, QItemSelectionModel.Select | QItemSelectionModel.Rows)
+            get_app().window.filesView.scrollTo(
+                model_index_sibling_at_column(index, 0),
+                QAbstractItemView.PositionAtCenter,
+            )
+            last_selected_index = index
+    if last_selected_index.isValid():
+        # Keep current index aligned with the newly selected file so actions
+        # (preview/properties/etc.) resolve to the expected item.
+        files_model.selection_model.setCurrentIndex(last_selected_index, QItemSelectionModel.NoUpdate)
 
 
 class SingleColumnProxyModel(QSortFilterProxyModel):
@@ -566,27 +574,230 @@ class FilesModel(QObject, updates.UpdateInterface):
         # Reset list of ignored paths
         self.ignore_image_sequence_paths = []
 
-        # Select all new files (clear previous selection)
-        self.selection_model.clearSelection()
-        last_selected_index = QModelIndex()
-        for file_object in scroll_to_files:
-            # Get the index of the newly added file in the proxy model
-            index = self.proxy_model.get_file_index(file_object.id)
-            if index.isValid():
-                # Select & scroll to selection
-                self.selection_model.select(index, QItemSelectionModel.Select | QItemSelectionModel.Rows)
-                get_app().window.filesView.scrollTo(
-                    model_index_sibling_at_column(index, 0),
-                    QAbstractItemView.PositionAtCenter,
-                )
-                last_selected_index = index
-        if last_selected_index.isValid():
-            # Keep current index aligned with the newly selected file so actions
-            # (preview/properties/etc.) resolve to the expected item.
-            self.selection_model.setCurrentIndex(last_selected_index, QItemSelectionModel.NoUpdate)
+        _select_imported_files(self, scroll_to_files)
 
         message = _("Imported %(count)d files") % {"count": len(files) - 1}
         app.window.statusBar.showMessage(message, 3000)
+
+    def import_files_async(self, files, quiet=False, prevent_image_seq=False,
+                           prevent_recent_folder=False, transaction_id=None):
+        """Import files without blocking the UI.
+
+        Opening each file (to read its metadata) happens in a worker process, which probes
+        files in parallel threads. This method returns immediately; File entries are added
+        on the UI thread as results arrive, and progress is shown in the status bar.
+        """
+        app = get_app()
+        updates_manager = app.updates
+        files = list(files) if isinstance(files, (list, tuple)) else [files]
+
+        # Index the project's existing source files once, instead of rescanning per imported file
+        known_files = {}
+        for existing in File.filter():
+            if "start" not in existing.data and "end" not in existing.data:
+                known_files.setdefault(comparable_media_path(existing.data.get("path")), existing)
+
+        scroll_to_files = []   # File objects to select when the import finishes
+        to_inspect = []        # new paths that need to be probed
+        seen = set()
+        sequence_members = set()
+
+        previous_tid = updates_manager.transaction_id
+        if transaction_id:
+            updates_manager.transaction_id = transaction_id
+        try:
+            for filepath in files:
+                if filepath in sequence_members:
+                    continue
+                key = comparable_media_path(filepath)
+                if key in known_files:
+                    # Already in the project: just select it afterwards
+                    scroll_to_files.append(known_files[key])
+                    continue
+                if key in seen:
+                    continue
+                seen.add(key)
+
+                seq_info = None if prevent_image_seq else self.get_image_sequence_details(filepath)
+                if seq_info:
+                    # Image sequences are rare and may prompt the user, so import them directly
+                    self.add_files([filepath], image_seq_details=seq_info, quiet=quiet,
+                                   prevent_image_seq=True, prevent_recent_folder=prevent_recent_folder)
+                    match_glob = "{}{}.{}".format(seq_info.get("base_name"), '[0-9]*', seq_info.get("extension"))
+                    sequence_members.update(glob.iglob(os.path.join(seq_info.get("folder_path"), match_glob)))
+                    continue
+                to_inspect.append(filepath)
+        finally:
+            updates_manager.transaction_id = previous_tid
+
+        # Reset list of ignored paths
+        self.ignore_image_sequence_paths = []
+
+        total = len(to_inspect)
+        stats = {"imported": 0}
+        settings = app.get_settings()
+        _ = app._tr
+
+        def on_result(filepath, file_data, _duration, error):
+            """Runs on the UI thread, once per file, in the original order"""
+            previous = updates_manager.transaction_id
+            if transaction_id:
+                updates_manager.transaction_id = transaction_id
+            try:
+                new_file = self._register_inspected_file(filepath, file_data, error, quiet,
+                                                         single=(total == 1))
+            finally:
+                updates_manager.transaction_id = previous
+            if new_file:
+                stats["imported"] += 1
+                scroll_to_files.append(new_file)
+                if not prevent_recent_folder:
+                    settings.setDefaultPath(settings.actionType.IMPORT, os.path.dirname(filepath))
+
+        def on_finished(cancelled, _worker_failed):
+            _select_imported_files(self, scroll_to_files)
+            message = _("Imported %(count)d files") % {"count": stats["imported"]}
+            if cancelled:
+                message = _("Import cancelled (%(count)d files imported)") % {"count": stats["imported"]}
+            self._import_summary = message
+            app.window.statusBar.showMessage(message, 3000)
+
+        self._get_import_manager().submit(to_inspect, on_result, on_finished)
+
+    def _register_inspected_file(self, filepath, file_data, error, quiet, single=False):
+        """Create and save the File entry for one probed media file (UI thread). Returns the
+        File, or None if the file could not be imported."""
+        app = get_app()
+        filename = os.path.basename(filepath)
+        try:
+            if error or not file_data:
+                raise RuntimeError(error or "No media information")
+
+            # Determine media type
+            file_data["media_type"] = get_media_type(file_data)
+
+            # Audio-only files should match the current project size and FPS
+            if file_data.get("has_audio") and not file_data.get("has_video"):
+                project = app.project
+                file_data["width"] = project.get("width")
+                file_data["height"] = project.get("height")
+
+            new_file = File()
+            new_file.data = file_data
+            new_file.save()
+            log.info("Imported media file {}".format(filepath))
+            return new_file
+        except Exception as ex:
+            log.warning("Failed to import {}: {}".format(filepath, ex))
+            if not quiet and single:
+                # Show message box to user (if importing a single file)
+                app.window.invalidImage(filename)
+            return None
+
+    def _get_import_manager(self):
+        """Lazily create the background import manager and its status bar progress UI"""
+        if self.import_manager is None:
+            from classes.import_manager import ImportManager
+            self.import_manager = ImportManager(self)
+            self._init_import_progress_ui(self.import_manager)
+        return self.import_manager
+
+    def _init_import_progress_ui(self, manager):
+        """Show import progress as a notification banner (with a progress bar and Cancel button).
+        The status bar is hidden by the themes, so it is not used for progress."""
+        from windows.notifications import NotificationBanner, notification_area
+        window = get_app().window
+        _ = get_app()._tr
+        state = {"banner": None, "bar": None}
+
+        def remove_banner(only_if_idle=False):
+            if only_if_idle and manager.active:
+                return
+            if state["banner"] is not None:
+                notification_area(window).remove("import")
+                state["banner"] = state["bar"] = None
+
+        def show_banner():
+            area = notification_area(window)
+            banner = NotificationBanner(
+                window, _("Importing files..."), _("Cancel"), manager.cancel, remove_banner, _,
+                icon_name="update")
+            progress_bar = QtWidgets.QProgressBar(banner)
+            progress_bar.setFixedWidth(180)
+            progress_bar.setTextVisible(False)
+            # Place the bar between the message and the Cancel button
+            banner.layout().insertWidget(banner.layout().count() - 2, progress_bar)
+            banner.close_button.setToolTip(_("Hide (the import continues)"))
+            area.add("import", banner)
+            state["banner"], state["bar"] = banner, progress_bar
+
+        def update_progress(done, total, name):
+            if state["banner"] is None:
+                return
+            state["bar"].setMaximum(max(total, 1))
+            state["bar"].setValue(min(done, max(total, 1)))
+            text = _("Importing %(done)d / %(total)d") % {"done": done, "total": total}
+            if name:
+                text += "  " + (name if len(name) <= 36 else name[:17] + "..." + name[-16:])
+            state["banner"].message.setText(text)
+
+        def active_changed(active):
+            if active:
+                show_banner()
+            elif state["banner"] is not None:
+                # Leave the result visible briefly, then clear the banner
+                state["banner"].message.setText(getattr(self, "_import_summary", _("Import finished")))
+                state["banner"].primary.hide()
+                state["bar"].setValue(state["bar"].maximum())
+                QTimer.singleShot(3000, functools.partial(remove_banner, True))
+
+        manager.progress_changed.connect(update_progress)
+        manager.active_changed.connect(active_changed)
+
+    @staticmethod
+    def find_media_in_folder(folder_path, recursive=True):
+        """Return the media files in a folder (sorted, optionally including subfolders).
+        Hidden files and folders are skipped."""
+        media_paths = []
+        for root, dirs, names in os.walk(folder_path):
+            if recursive:
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            else:
+                dirs[:] = []
+            for name in sorted(names):
+                if name.startswith("."):
+                    continue
+                if os.path.splitext(name)[1].lower().lstrip(".") in MEDIA_FILE_EXTENSIONS:
+                    media_paths.append(os.path.join(root, name))
+        return media_paths
+
+    def import_folder(self, folder_path, recursive=True):
+        """Import every media file in a folder (and its subfolders) in the background.
+        Returns the number of media files found."""
+        app = get_app()
+        _ = app._tr
+        try:
+            media_paths = self.find_media_in_folder(folder_path, recursive)
+        except OSError:
+            log.warning("Unable to read folder %s", folder_path, exc_info=True)
+            media_paths = []
+
+        if not media_paths:
+            app.window.statusBar.showMessage(_("No media files found in %s") % folder_path, 5000)
+            return 0
+
+        log.info("Importing %d media files from folder %s", len(media_paths), folder_path)
+        settings = app.get_settings()
+        settings.setDefaultPath(settings.actionType.IMPORT, folder_path)
+        # One transaction, so the whole folder import is a single Undo step
+        self.import_files_async(media_paths, quiet=True, prevent_recent_folder=True,
+                                transaction_id=str(uuid.uuid4()))
+        return len(media_paths)
+
+    def shutdown_import(self):
+        """Stop any background import worker (called when the application closes)"""
+        if self.import_manager is not None:
+            self.import_manager.shutdown()
 
     def get_image_sequence_details(self, file_path):
         """Inspect a file path and determine if this is an image sequence"""
@@ -661,8 +872,13 @@ class FilesModel(QObject, updates.UpdateInterface):
         return parameters
 
     def process_urls(self, qurl_list, import_quietly=False, prevent_image_seq=False,
-                     transaction_id=None):
-        """Recursively process QUrls from a QDropEvent"""
+                     transaction_id=None, background=False):
+        """Recursively process QUrls from a QDropEvent
+
+        With background=True the files are inspected in a separate worker process and
+        added as results arrive (with progress shown in the status bar); this method
+        then returns before the import has finished. Callers that need the File objects
+        immediately must leave background=False."""
         media_paths = []
 
         # Transaction — use caller's transaction_id when provided so the
@@ -701,7 +917,11 @@ class FilesModel(QObject, updates.UpdateInterface):
         # Preserve the incoming path order (selection/drop order) instead of
         # forcing filename sorting.
         log.debug("Importing file list: {}".format(media_paths))
-        self.add_files(media_paths, quiet=import_quietly, prevent_image_seq=prevent_image_seq)
+        if background:
+            self.import_files_async(media_paths, quiet=import_quietly, prevent_image_seq=prevent_image_seq,
+                                    transaction_id=transaction_id)
+        else:
+            self.add_files(media_paths, quiet=import_quietly, prevent_image_seq=prevent_image_seq)
         if owns_transaction:
             get_app().updates.transaction_id = None
 
@@ -873,6 +1093,7 @@ class FilesModel(QObject, updates.UpdateInterface):
         self.model_ids = {}
         self.ignore_updates = False
         self.ignore_image_sequence_paths = []
+        self.import_manager = None  # created on first background import
 
         # Create proxy model (for sorting and filtering) - used by TreeView
         self.proxy_model = FileFilterProxyModel(parent=self)

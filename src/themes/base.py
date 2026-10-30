@@ -300,6 +300,15 @@ QMessageBox QDialogButtonBox#qt_msgbox_buttonbox QPushButton[dialogRole="cancel"
         """
         from qt_api import QT_API, isdeleted
 
+        # The top toolbar is the Video/Thumbnail switch with Save and Export; the video
+        # preview toolbar also gets the expand button.
+        window = self.app.window
+        if toolbar is getattr(window, "toolBar", None) and hasattr(window, "studio_toolbar_settings"):
+            settings = window.studio_toolbar_settings()
+        elif toolbar is getattr(window, "videoToolbar", None) and hasattr(window, "actionExpandVideo"):
+            settings = list(settings) + [{"widget": window.snapAnglesCheck}, {"widget": window.safeZonesButton},
+                                         {"action": window.actionExpandVideo, "style": Qt.ToolButtonTextOnly}]
+
         # Clear toolbar without deleting actions on PySide6
         if QT_API == "pyside6":
             for action in list(toolbar.actions()):

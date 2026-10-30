@@ -47,6 +47,7 @@ from qt_api import (
 )
 from qt_api import QIcon, QCursor, QKeySequence, QTextCursor, QMouseEvent
 from qt_api import show_open_file_dialog, show_save_file_dialog, file_exists, ensure_extension, path_basename
+from qt_api import get_existing_directory
 from qt_api import is_content_uri
 from qt_api import (
     QMainWindow, QWidget, QDockWidget,
@@ -60,10 +61,6 @@ from qt_api import (
 from classes import exceptions, info, qt_types, sentry, ui_util, updates, tabstops
 from classes.app import get_app
 from classes.asset_keyboard import AssetKeyboardMixin
-from classes.exporters.edl import export_edl
-from classes.exporters.final_cut_pro import export_xml
-from classes.importers.edl import import_edl
-from classes.importers.final_cut_pro import import_xml
 from classes.logger import log
 from classes.metrics import track_metric_session, track_metric_screen
 from classes.path_utils import comparable_local_path, native_display_path, normalized_local_path
@@ -275,6 +272,10 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         # Stop generation queue worker thread (if any)
         if getattr(self, "generation_queue", None):
             self.generation_queue.shutdown()
+
+        # Stop any background media import worker
+        if getattr(self, "files_model", None):
+            self.files_model.shutdown_import()
 
         # Cleanup temporary generation source files
         if getattr(self, "generation_service", None):
@@ -998,7 +999,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             app.setOverrideCursor(QCursor(Qt.WaitCursor))
             try:
                 self._raise_project_files_dock_if_open()
-                self.files_model.process_urls(qurl_list)
+                self.files_model.process_urls(qurl_list, background=True)
                 self.refreshFilesSignal.emit()
                 # Selection alone does not move keyboard focus out of the
                 # widget which opened the import dialog.
@@ -1008,6 +1009,20 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
                 app.restoreOverrideCursor()
 
         show_open_file_dialog(self, _("Import Files..."), recommended_path, "", _on_files_selected)
+
+    def actionImportFolder_trigger(self):
+        """Import every media file in a chosen folder (including subfolders)"""
+        app = get_app()
+        s = app.get_settings()
+        _ = app._tr
+
+        recommended_path = s.getDefaultPath(s.actionType.IMPORT)
+        folder_path = get_existing_directory(self, _("Import Folder..."), recommended_path)
+        if not folder_path:
+            return
+
+        self._raise_project_files_dock_if_open()
+        self.files_model.import_folder(folder_path)
 
     def _raise_project_files_dock_if_open(self):
         """Select Project Files only when it is already open in the current layout."""
@@ -1094,18 +1109,22 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
 
     def actionExportEDL_trigger(self, checked=True):
         """Export EDL File"""
+        from classes.exporters.edl import export_edl
         export_edl()
 
     def actionExportFCPXML_trigger(self, checked=True):
         """Export XML (Final Cut Pro) File"""
+        from classes.exporters.final_cut_pro import export_xml
         export_xml()
 
     def actionImportEDL_trigger(self, checked=True):
         """Import EDL File"""
+        from classes.importers.edl import import_edl
         import_edl()
 
     def actionImportFCPXML_trigger(self, checked=True):
         """Import XML (Final Cut Pro) File"""
+        from classes.importers.final_cut_pro import import_xml
         import_xml()
 
     def actionUndo_trigger(self, checked=True):
@@ -1838,6 +1857,29 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         finally:
             # Restore caching flag
             lib_settings.ENABLE_PLAYBACK_CACHING = True
+
+    def grab_timeline_frames(self, frame_numbers, folder):
+        """Render full-resolution timeline frames to PNG files in `folder`; returns the files written.
+        Uses a private copy of the timeline (as export does), so playback and its caches are untouched."""
+        app = get_app()
+        main_info = self.timeline_sync.timeline.info
+        fps = app.project.get("fps")
+        timeline = openshot.Timeline(
+            app.project.get("width"), app.project.get("height"),
+            openshot.Fraction(fps["num"], fps["den"]),
+            int(main_info.sample_rate), int(main_info.channels), int(main_info.channel_layout))
+        timeline.SetJson(json.dumps(app.project._data))
+        timeline.Open()
+        paths = []
+        try:
+            for number in frame_numbers:
+                path = os.path.join(folder, "frame-%06d.png" % int(number))
+                timeline.GetFrame(int(number)).Save(path, 1.0, "PNG", -1)
+                if os.path.exists(path):
+                    paths.append(path)
+        finally:
+            timeline.Close()
+        return paths
 
     def renumber_all_layers(self, insert_at=None, stride=1000000):
         """Renumber all of the project's layers to be equidistant (in
@@ -3423,12 +3465,17 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
     def createPopupMenu(self):
         """Override Qt's right-click context menu to include all closable docks."""
         menu = QMenu(self)
-        for dock in sorted(self.getDocks(), key=lambda d: d.windowTitle()):
-            if dock.objectName() in {"dockTimeline", "dockTutorial"}:
-                continue
-            action = dock.toggleViewAction()
-            action.setEnabled(True)
-            menu.addAction(action)
+        tab_docks = self._studio_tab_docks() if hasattr(self, "dockEffects") else []
+        others = [d for d in sorted(self.getDocks(), key=lambda d: d.windowTitle()) if d not in tab_docks]
+        for group in (tab_docks, others):
+            for dock in group:
+                if dock.objectName() in {"dockTimeline", "dockTutorial"}:
+                    continue
+                action = dock.toggleViewAction()
+                action.setEnabled(True)
+                menu.addAction(action)
+            if group is tab_docks and tab_docks:
+                menu.addSeparator()
         menu.addSeparator()
         menu.addAction(self.actionView_Toolbar)
         return menu
@@ -3537,6 +3584,223 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         ]
         self._set_custom_views(views)
         self._set_active_custom_view_id("")
+
+    # ---- Studio layout: Video / Thumbnail modes, one tabbed side panel, expandable preview ----
+
+    def _init_studio_ui(self):
+        """Create the Video/Thumbnail mode switch, the expand-preview button and the thumbnail page."""
+        from qt_api import QtWidgets
+        _ = get_app()._tr
+        self.video_expanded = False
+
+        self.actionModeVideo = QAction(_("Video"), self)
+        self.actionModeVideo.setObjectName("actionModeVideo")
+        self.actionModeThumbnail = QAction(_("Thumbnail"), self)
+        self.actionModeThumbnail.setObjectName("actionModeThumbnail")
+        self.mode_group = QActionGroup(self)
+        self.mode_group.setExclusive(True)
+        for action in (self.actionModeVideo, self.actionModeThumbnail):
+            action.setCheckable(True)
+            self.mode_group.addAction(action)
+        self.actionModeVideo.setChecked(True)
+        self.actionModeVideo.setToolTip(_("Edit video"))
+        self.actionModeThumbnail.setToolTip(_("Create a thumbnail"))
+        self.actionModeVideo.triggered.connect(lambda checked=False: self.set_ui_mode("video"))
+        self.actionModeThumbnail.triggered.connect(lambda checked=False: self.set_ui_mode("thumbnail"))
+
+        self.actionExpandVideo = QAction(_("Expand"), self)
+        self.actionExpandVideo.setObjectName("actionExpandVideo")
+        self.actionExpandVideo.setCheckable(True)
+        self.actionExpandVideo.setToolTip(_("Expand the video preview to the full window height"))
+        self.actionExpandVideo.triggered.connect(self.set_video_expanded)
+
+        # Safe-zone overlays (where TikTok / Instagram cover a post) on the video preview
+        from windows import safe_zones
+        self.safeZonesButton = QtWidgets.QToolButton(self)
+        self.safeZonesButton.setObjectName("safeZonesButton")
+        self.safeZonesButton.setText(_("Safe zones"))
+        self.safeZonesButton.setToolTip(_("Show where TikTok, Instagram and YouTube cover a video with their buttons, name and caption"))
+        self.safeZonesButton.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.safeZonesButton.setMenu(safe_zones.build_menu(self.safeZonesButton))
+
+        # Snap clip rotation to 0 / 90 / 180 / 270 degrees (shared with the picture editor)
+        from windows import angle_snap
+        self.snapAnglesCheck = QtWidgets.QCheckBox(_("Snap angles"), self)
+        self.snapAnglesCheck.setObjectName("snapAnglesCheck")
+        self.snapAnglesCheck.setToolTip(_("Snap rotation to 0, 90, 180 and 270 degrees. Hold Shift or Ctrl while rotating for 15 degree steps."))
+        self.snapAnglesCheck.setChecked(angle_snap.enabled)
+        self.snapAnglesCheck.toggled.connect(angle_snap.set_enabled)
+        angle_snap.add_listener(lambda on: self.snapAnglesCheck.setChecked(on))
+
+        # Thumbnail / collage editor page (covers the docks while in Thumbnail mode); built on first use
+        self.thumbnailPage = QtWidgets.QWidget(self)
+        self.thumbnailPage.setObjectName("thumbnailPage")
+        self.thumbnailPage.setAutoFillBackground(True)
+        QtWidgets.QVBoxLayout(self.thumbnailPage).setContentsMargins(0, 0, 0, 0)
+        self.thumbnail_editor = None
+        self.thumbnailPage.hide()
+
+        # Tabs in the side panel return to the panel when switched back on from the right-click menu
+        for dock in self._studio_tab_docks():
+            dock.toggleViewAction().toggled.connect(functools.partial(self._on_tab_dock_toggled, dock))
+
+    def studio_toolbar_settings(self):
+        """Buttons for the top toolbar: mode switch on the left, Save and Export on the right."""
+        return [
+            {"action": self.actionModeVideo, "style": Qt.ToolButtonTextOnly, "stylesheet": "QToolButton { padding: 4px 14px; border-bottom: 2px solid transparent; } QToolButton:checked { border-bottom: 2px solid #0078FF; font-weight: bold; }"},
+            {"action": self.actionModeThumbnail, "style": Qt.ToolButtonTextOnly, "stylesheet": "QToolButton { padding: 4px 14px; border-bottom: 2px solid transparent; } QToolButton:checked { border-bottom: 2px solid #0078FF; font-weight: bold; }"},
+            {"expand": True},
+            {"action": self.actionSave, "style": Qt.ToolButtonTextBesideIcon},
+            {"action": self.actionExportVideo, "style": Qt.ToolButtonTextBesideIcon},
+        ]
+
+    def set_ui_mode(self, mode):
+        """Switch between video editing ("video") and thumbnail creation ("thumbnail")."""
+        self.ui_mode = mode
+        (self.actionModeThumbnail if mode == "thumbnail" else self.actionModeVideo).setChecked(True)
+        self._set_video_undo_shortcuts(mode != "thumbnail")
+        if mode == "thumbnail":
+            if self.thumbnail_editor is None:
+                from windows.thumbnail_editor import ThumbnailEditor
+                self.thumbnail_editor = ThumbnailEditor(self, self.thumbnailPage)
+                self.thumbnailPage.layout().addWidget(self.thumbnail_editor)
+            self._position_thumbnail_page()
+            self.thumbnailPage.show()
+            self.thumbnailPage.raise_()
+        else:
+            self.thumbnailPage.hide()
+
+    def _set_video_undo_shortcuts(self, enabled):
+        """The thumbnail editor keeps its own undo history, so the video editor's Undo/Redo keys step aside."""
+        saved = getattr(self, "_saved_undo_keys", None)
+        if enabled and saved:
+            for action, keys in saved.items():
+                action.setShortcuts(keys)
+            self._saved_undo_keys = None
+        elif not enabled and not saved:
+            self._saved_undo_keys = {action: action.shortcuts() for action in (self.actionUndo, self.actionRedo)}
+            for action in self._saved_undo_keys:
+                action.setShortcuts([])
+
+    def _position_thumbnail_page(self):
+        page = getattr(self, "thumbnailPage", None)
+        if page is None:
+            return
+        top = self.menuBar().geometry().bottom() + 1
+        if self.toolBar.isVisibleTo(self):
+            top = max(top, self.toolBar.geometry().bottom() + 1)
+        page.setGeometry(0, top, self.width(), max(0, self.height() - top))
+
+    def _studio_tab_docks(self):
+        """Docks that share the tabbed side panel, in tab order."""
+        return [self.dockFiles, self.dockEffects, self.dockTransitions, self.dockEmojis,
+                self._ensure_templates_dock()]
+
+    def _ensure_templates_dock(self):
+        """The "Templates" tab (title styles for the timeline), created the first time it is needed."""
+        dock = getattr(self, "dockTemplates", None)
+        if dock is None:
+            from windows.video_templates import VideoTemplatesPanel
+            dock = QDockWidget(get_app()._tr("Templates"), self)
+            dock.setObjectName("dockTemplates")
+            dock.setWidget(VideoTemplatesPanel(self, dock))
+            self.dockTemplates = dock
+        return dock
+
+    def add_picture_to_timeline(self, path):
+        """Import a picture into the project and put it on the top track at the playhead."""
+        from qt_api import QPointF
+        from windows.video_templates import find_file_for_path
+        app = get_app()
+        self.files_model.add_files([path], quiet=True, prevent_image_seq=True, prevent_recent_folder=True)
+        file = find_file_for_path(path)
+        timeline = self.timeline
+        timeline.geometry.ensure()
+        layers = [track.data['number'] for track in timeline.track_list if not timeline._is_track_locked(track.data['number'])]
+        if file is None or not layers:
+            self.statusBar().showMessage(app._tr("Could not add the title to the timeline."), 4000)
+            return None
+        fps = app.project.get("fps")
+        position = max(0, self.preview_thread.current_frame - 1) / (float(fps["num"]) / float(fps["den"]))
+        previous_transaction, previous_ids = app.updates.transaction_id, timeline.item_ids
+        app.updates.transaction_id = str(uuid.uuid4())
+        timeline.item_ids = []
+        try:
+            item = timeline.addClip(file.id, QPointF(position, 0), max(layers), call_manual_move=False)
+            if item:
+                self.addSelection(item['id'], 'clip', clear_existing=True)
+                timeline.geometry.mark_dirty()
+                timeline.update()
+            return item
+        finally:
+            app.updates.transaction_id = previous_transaction
+            timeline.item_ids = previous_ids
+
+    def _on_tab_dock_toggled(self, dock, checked):
+        """Put a tab switched on from the right-click menu back into the side panel."""
+        if not checked or getattr(self, "_studio_applying", False):
+            return
+        anchor = self.dockFiles
+        if dock is anchor or self.dockWidgetArea(anchor) == Qt.NoDockWidgetArea:
+            return
+        if self.dockWidgetArea(dock) == Qt.NoDockWidgetArea:
+            self.addDockWidget(self.dockWidgetArea(anchor), dock)
+        dock.show()
+        if dock not in self.tabifiedDockWidgets(anchor):
+            self.tabifyDockWidget(anchor, dock)
+        dock.raise_()
+
+    def set_video_expanded(self, expanded):
+        """Stretch the video preview over the full window height (beside the timeline), or restore it."""
+        _ = get_app()._tr
+        self.video_expanded = bool(expanded)
+        self.actionExpandVideo.setChecked(self.video_expanded)
+        self.actionExpandVideo.setText(_("Collapse") if self.video_expanded else _("Expand"))
+        self._apply_studio_layout(self.video_expanded)
+
+    def _apply_studio_layout(self, expanded=False):
+        """Arrange the docks: tabbed panel top-left, preview top-right, timeline underneath.
+        When expanded, the preview takes a full-height column on the right and the timeline
+        narrows to sit under the tabbed panel."""
+        self._studio_applying = True
+        try:
+            tabs = self._studio_tab_docks()
+            self.removeDocks()
+            if expanded:
+                self.addDockWidget(Qt.LeftDockWidgetArea, self.dockFiles)
+                self.addDockWidget(Qt.RightDockWidgetArea, self.dockVideo)
+            else:
+                self.addDockWidget(Qt.TopDockWidgetArea, self.dockFiles)
+                self.splitDockWidget(self.dockFiles, self.dockVideo, Qt.Horizontal)
+            area = self.dockWidgetArea(self.dockFiles)
+            for dock in tabs[1:]:
+                self.addDockWidget(area, dock)
+            if expanded:
+                # Split the timeline under the panel first, while the panel is still a single dock
+                self.addDockWidget(Qt.LeftDockWidgetArea, self.dockTimeline)
+                self.splitDockWidget(self.dockFiles, self.dockTimeline, Qt.Vertical)
+            else:
+                self.addDockWidget(Qt.BottomDockWidgetArea, self.dockTimeline)
+            self.showDocks(tabs + [self.dockVideo, self.dockTimeline])
+            for dock in tabs[1:]:
+                self.tabifyDockWidget(self.dockFiles, dock)
+            self.setTabPosition(area, QTabWidget.North)
+            self.dockEmojis.hide()  # available from the right-click menu
+            self.dockFiles.raise_()
+        finally:
+            self._studio_applying = False
+        QCoreApplication.processEvents()
+        self.style_dock_widgets()
+
+        def resize_docks():
+            width, height = max(self.width(), 1), max(self.height(), 1)
+            if expanded:
+                self.resizeDocks([self.dockFiles, self.dockVideo], [int(width * 0.58), int(width * 0.42)], Qt.Horizontal)
+            else:
+                self.resizeDocks([self.dockFiles, self.dockVideo], [int(width * 0.45), int(width * 0.55)], Qt.Horizontal)
+            self.resizeDocks([self.dockFiles, self.dockTimeline], [int(height * 0.5), int(height * 0.4)], Qt.Vertical)
+        QTimer.singleShot(0, resize_docks)
+        QTimer.singleShot(400, resize_docks)
 
     def actionSimple_View_trigger(self):
         """ Switch to the default / simple view  """
@@ -4445,6 +4709,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
 
     def resizeEvent(self, event):
         QMainWindow.resizeEvent(self, event)
+        if getattr(self, "thumbnailPage", None) is not None and self.thumbnailPage.isVisible():
+            self._position_thumbnail_page()
         if self.tutorial_manager:
             self.tutorial_manager.re_position_dialog()
 
@@ -4467,12 +4733,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         if self._restored_saved_window:
             return
         self._restored_saved_window = True
-        if self.saved_state:
-            self.restoreState(self.saved_state)
-        # Qt state does not remember docks explicitly removed from all areas.
-        hidden_names = get_app().get_settings().get('hidden_docks') or []
-        self._restore_hidden_docks(hidden_names)
-        QTimer.singleShot(0, self._restore_saved_video_dock_width)
+        self._apply_studio_layout(False)
 
     def _restore_saved_video_dock_width(self):
         """Correct Qt 5 fractional-scale drift in the horizontal dock splitter."""
@@ -4635,6 +4896,80 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         if self.filesView == self.filesTreeView:
             self.filesTreeView.refresh_view()
 
+        # The transitions, effects and emojis panels are built the first time they are
+        # shown (or used by code), instead of while the application is starting up.
+        self._init_lazy_panels()
+
+    # Attribute name -> lazily built panel that creates it
+    _LAZY_PANEL_ATTRS = {
+        "transition_model": "transitions", "transitionsTreeView": "transitions",
+        "transitionsListView": "transitions", "transitionsView": "transitions",
+        "effects_model": "effects", "effectsTreeView": "effects",
+        "effectsListView": "effects", "effectsView": "effects",
+        "emojis_model": "emojis", "emojiListView": "emojis",
+    }
+
+    def __getattr__(self, name):
+        """Build a lazy panel on first access to one of its models/views"""
+        panel = MainWindow._LAZY_PANEL_ATTRS.get(name)
+        if panel is None:
+            raise AttributeError("%r object has no attribute %r" % (type(self).__name__, name))
+        self._ensure_panel(panel)
+        try:
+            return self.__dict__[name]
+        except KeyError:
+            raise AttributeError("%r object has no attribute %r" % (type(self).__name__, name)) from None
+
+    def _ensure_panel(self, panel):
+        """Build the named panel ('transitions', 'effects' or 'emojis') if it has not been built yet"""
+        built = self.__dict__.setdefault("_built_panels", set())
+        if panel in built:
+            return
+        built.add(panel)  # Mark first: building touches attributes that would re-enter here
+        log.debug("Building %s panel", panel)
+        {
+            "transitions": self._build_transitions_panel,
+            "effects": self._build_effects_panel,
+            "emojis": self._build_emojis_panel,
+        }[panel]()
+
+    def _init_lazy_panels(self):
+        """Build each lazy panel when its dock is first shown"""
+        docks = {
+            "transitions": self.dockTransitions,
+            "effects": self.dockEffects,
+            "emojis": self.dockEmojis,
+        }
+        for panel, dock in docks.items():
+            dock.visibilityChanged.connect(functools.partial(self._on_lazy_dock_visibility, panel, dock))
+        # A restored layout may already show one of these docks as the active tab
+        QTimer.singleShot(1000, lambda: [self._ensure_panel(panel) for panel, dock in docks.items()
+                                         if dock.isVisible()])
+
+    def _on_lazy_dock_visibility(self, panel, dock, visible):
+        if visible:
+            # Qt also reports tabbed docks as visible while the window is first being shown,
+            # so check (after the layout settles) that the dock is really on screen
+            # Stagger the builds so the window can paint between them
+            delay = {"transitions": 0, "effects": 150, "emojis": 300}.get(panel, 0)
+            QTimer.singleShot(delay, functools.partial(self._ensure_panel_if_shown, panel, dock))
+
+    def _ensure_panel_if_shown(self, panel, dock):
+        if dock.isVisible():
+            self._ensure_panel(panel)
+
+    def on_transition_model_refreshed(self, callback):
+        """Call `callback` whenever the transitions model refreshes. The transitions panel is
+        built lazily, so the connection is made as soon as the panel exists."""
+        if "transitions" in self.__dict__.get("_built_panels", ()) and "transition_model" in self.__dict__:
+            self.transition_model.ModelRefreshed.connect(callback)
+        else:
+            self.__dict__.setdefault("_pending_transition_listeners", []).append(callback)
+
+    def _build_transitions_panel(self):
+        """Create the transitions model and views"""
+        s = get_app().get_settings()
+
         # Setup transitions tree and list views
         self.transition_model = TransitionsModel()
         self.transitionsTreeView = TransitionsTreeView(self.transition_model)
@@ -4650,9 +4985,14 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             self.transitionsTreeView.hide()
         # Show our currently-enabled transitions view
         self.transitionsView.show()
-        self.transitionsView.setFocus()
         if self.transitionsView == self.transitionsTreeView:
             self.transitionsTreeView.refresh_columns()
+        for callback in self.__dict__.pop("_pending_transition_listeners", []):
+            self.transition_model.ModelRefreshed.connect(callback)
+
+    def _build_effects_panel(self):
+        """Create the effects model and views"""
+        s = get_app().get_settings()
 
         # Setup effects tree
         self.effects_model = EffectsModel()
@@ -4669,10 +5009,11 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             self.effectsTreeView.hide()
         # Show our currently-enabled effects view
         self.effectsView.show()
-        self.effectsView.setFocus()
         if self.effectsView == self.effectsTreeView:
             self.effectsTreeView.refresh_columns()
 
+    def _build_emojis_panel(self):
+        """Create the emojis model and view"""
         # Setup emojis view
         self.emojis_model = EmojisModel()
         self.emojis_model.update_model()
@@ -5027,7 +5368,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
 
         try:
             get_app().setOverrideCursor(QCursor(Qt.WaitCursor))
-            self.files_model.process_urls(urls)
+            self.files_model.process_urls(urls, background=True)
         finally:
             get_app().restoreOverrideCursor()
 
@@ -5540,6 +5881,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
 
         # Create dock toolbars, set initial state of items, etc
         self.setup_toolbars()
+        self._init_studio_ui()
         self.generation_service = GenerationService(self)
         self.proxy_service = ProxyService(self)
         self.generation_queue = GenerationQueueManager(self)

@@ -22,10 +22,24 @@ import ssl
 import urllib.request
 from urllib.parse import urlparse, urlunparse
 
-import requests
-
 from classes import info
 from classes.logger import log
+
+
+def _requests():
+    """Import `requests` on first use; it is slow to import and not needed until a request is made"""
+    module = globals().get("requests")
+    if module is None:
+        import requests as module
+        globals()["requests"] = module
+    return module
+
+
+def __getattr__(name):
+    # Keeps `http_client.requests` available (for example to tests) without importing it at startup
+    if name == "requests":
+        return _requests()
+    raise AttributeError("module %r has no attribute %r" % (__name__, name))
 
 
 DEFAULT_CONNECT_TIMEOUT = 2
@@ -109,7 +123,7 @@ def get_json(urls, description, headers=None, timeout=None):
     for index, url in enumerate(urls, start=1):
         try:
             log.info("HTTP GET %s attempt %s/%s: %s", description, index, len(urls), url)
-            response = requests.get(
+            response = _requests().get(
                 url,
                 headers=headers,
                 timeout=timeout,
@@ -130,7 +144,7 @@ def post_json(url, payload, description, headers=None, timeout=None):
     timeout = timeout or (DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT)
     headers = headers or {}
     log.info("HTTP POST %s: %s", description, url)
-    response = requests.post(
+    response = _requests().post(
         url,
         json=payload,
         headers=headers,

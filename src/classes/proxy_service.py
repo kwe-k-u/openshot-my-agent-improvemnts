@@ -722,6 +722,9 @@ class ProxyService(QObject):
          try:
              self._raise_if_canceled(file_id)
              max_width, max_height = self._max_optimize_bounds()
+             fast = self._build_proxy_with_ffmpeg(file_id, file_data, source_path, output_path, max_width, max_height)
+             if fast is not None:
+                 return fast
              optimize_timeline = self._create_optimize_timeline(max_width, max_height)
              clip = openshot.Clip(source_path)
              clip.ParentTimeline(optimize_timeline)
@@ -813,6 +816,30 @@ class ProxyService(QObject):
              raise
 
          return result
+
+     def _build_proxy_with_ffmpeg(self, file_id, file_data, source_path, output_path, max_width, max_height):
+         """Convert the file in parallel pieces with ffmpeg; None when that is not possible (use libopenshot)."""
+         from classes import fast_proxy
+         if not fast_proxy.available():
+             return None
+         try:
+             width, height = int(file_data.get("width", 0) or 0), int(file_data.get("height", 0) or 0)
+             if width <= 0 or height <= 0:
+                 return None
+             target = self._scaled_dimensions(width, height, max_width, max_height)
+             ok = fast_proxy.build(
+                 source_path, output_path, target[0], target[1],
+                 progress=lambda percent: self._update_progress(file_id, percent),
+                 cancelled=lambda: self._raise_if_canceled(file_id))
+             if not ok:
+                 return None
+             self._raise_if_canceled(file_id)
+             return self._reader_json_for_path(output_path, file_id)
+         except _ProxyJobCanceled:
+             raise
+         except Exception:
+             log.warning("ffmpeg optimize failed, using the built-in converter", exc_info=True)
+             return None
 
      def _proxy_lookup_from_payload(self, payload):
          if isinstance(payload, dict):

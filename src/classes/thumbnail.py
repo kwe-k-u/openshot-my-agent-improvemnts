@@ -37,6 +37,7 @@ from requests import get
 from threading import Thread
 from classes import info
 from classes.auto_optimize import MEASUREMENT_VERSION, machine_id, source_fingerprint
+from classes.fast_thumbs import make_thumbnail as make_keyframe_thumbnail
 from classes.query import File
 from classes.logger import log
 from classes.path_utils import absolute_media_path
@@ -495,15 +496,24 @@ class httpThumbnailHandler(BaseHTTPRequestHandler):
             thumb_width = info.LIST_ICON_SIZE.width()
             thumb_height = info.LIST_ICON_SIZE.height()
             fingerprint = source_fingerprint(file_path) if file_frame == 1 else None
-            measurement = GenerateThumbnail(
-                file_path,
-                thumb_path,
-                file_frame,
-                thumb_width,
-                thumb_height,
-                mask_path,
-                "",
-                proxy_source=ThumbnailProxySource(file.data, file_frame))
+            measurement = None
+            scale = GetThumbDeviceScale()
+            if (file.data.get("media_type") == "video" and file.data.get("type") == "FFmpegReader"
+                    and not no_cache and make_keyframe_thumbnail(
+                        file_path, os.path.join(info.THUMBNAIL_PATH, ThumbnailCacheId(file_id), "fast"),
+                        file_frame, fps, thumb_path, round(thumb_width * scale), round(thumb_height * scale),
+                        mask_path)):
+                pass    # served from the keyframe cache (see classes/fast_thumbs.py)
+            else:
+                measurement = GenerateThumbnail(
+                    file_path,
+                    thumb_path,
+                    file_frame,
+                    thumb_width,
+                    thumb_height,
+                    mask_path,
+                    "",
+                    proxy_source=ThumbnailProxySource(file.data, file_frame))
             # Only newly decoded first frames of source videos are performance samples.
             # Cached PNGs and placeholder images never supply a measurement.
             if (controller is not None and file_frame == 1 and isinstance(measurement, dict)

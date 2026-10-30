@@ -129,6 +129,7 @@
     <addaction name="actionSaveAs"/>
     <addaction name="separator"/>
     <addaction name="actionImportFiles"/>
+    <addaction name="actionImportFolder"/>
     <addaction name="actionProfile"/>
     <addaction name="actionSaveFrame"/>
     <addaction name="separator"/>
@@ -595,6 +596,18 @@
    </property>
    <property name="toolTip">
     <string>Import Files</string>
+   </property>
+  </action>
+  <action name="actionImportFolder">
+   <property name="icon">
+    <iconset theme="list-add" resource="../../../images/openshot.qrc">
+     <normaloff>:/icons/Humanity/actions/16/list-add.svg</normaloff>:/icons/Humanity/actions/16/list-add.svg</iconset>
+   </property>
+   <property name="text">
+    <string>Import Folder...</string>
+   </property>
+   <property name="toolTip">
+    <string>Import all media files in a folder (including subfolders)</string>
    </property>
   </action>
   <action name="actionImportImageSequence">

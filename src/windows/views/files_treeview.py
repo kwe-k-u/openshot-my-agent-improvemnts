@@ -186,6 +186,7 @@ class FilesTreeView(NameColumnKeyboardSearchMixin, QTreeView):
         menu = StyledContextMenu(parent=self)
 
         add_bound_action(menu, self.win, "actionImportFiles", _("Import Files..."), "actionImportFiles_trigger")
+        add_bound_action(menu, self.win, "actionImportFolder", _("Import Folder..."), "actionImportFolder_trigger")
 
         source_file = None
         active_job = None
@@ -409,7 +410,7 @@ class FilesTreeView(NameColumnKeyboardSearchMixin, QTreeView):
 
             qurl_list = event.mimeData().urls()
             log.info("Processing drop event for {} urls".format(len(qurl_list)))
-            self.files_model.process_urls(qurl_list)
+            self.files_model.process_urls(qurl_list, background=True)
         finally:
             # Restore cursor
             get_app().restoreOverrideCursor()

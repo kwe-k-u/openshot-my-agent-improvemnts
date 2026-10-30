@@ -321,6 +321,11 @@ class PropertiesTableView(QTableView):
     """ A Properties Table QWidget used on the main window """
     loadProperties = pyqtSignal(list)
 
+    @property
+    def transition_model(self):
+        """Base transitions model (the transitions panel is built lazily, on first use)"""
+        return self.win.transition_model.model
+
     def _tracked_mask_source_choices(self, current_effect_id=None):
         _ = get_app()._tr
         tracked_effect_choices = []
@@ -2055,13 +2060,12 @@ class PropertiesTableView(QTableView):
         self.clip_properties_model.model.itemChanged.connect(self.value_updated_wrapper)
 
         # Get base models for files, transitions
-        self.transition_model = self.win.transition_model.model
         self.files_model = self.win.files_model.model
 
         # Connect to update signals, so our menus stay current
         self.files_model.dataChanged.connect(self.refresh_menu)
         self.win.files_model.ModelRefreshed.connect(self.refresh_menu)
-        self.win.transition_model.ModelRefreshed.connect(self.refresh_menu)
+        self.win.on_transition_model_refreshed(self.refresh_menu)
         self.menu_reset = False
 
         # Keep track of mouse press start position to determine when to start drag

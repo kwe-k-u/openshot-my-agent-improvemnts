@@ -1,0 +1,3061 @@
+"""
+ @file
+ @brief Thumbnail / collage editor shown in the main window's "Thumbnail" mode.
+
+ Compose pictures and text on a canvas (YouTube thumbnail, Instagram post, catalog page...),
+ arrange pictures with collage layouts, keep several pages (a "catalog"), and export
+ PNG / JPEG / PDF. Frames can be grabbed straight from the project's timeline.
+"""
+
+import base64
+import json
+import math
+import os
+import tempfile
+import uuid
+
+from classes.logger import log
+from qt_api import QtCore, QtGui, QtWidgets, pyqtSignal, QShortcut, QKeySequence
+from windows import angle_snap, safe_zones
+
+Qt = QtCore.Qt
+
+CANVAS_PRESETS = [
+    ("TikTok", 1080, 1920),
+    ("Instagram post", 1080, 1080),
+    ("WhatsApp / Instagram story", 1080, 1920),
+    ("Facebook post", 1200, 630),
+    ("YouTube thumbnail", 1280, 720),
+    ("Instagram portrait", 1080, 1350),
+    ("Catalog page (A4)", 1240, 1754),
+]
+
+# Collage layouts as fractions of the canvas: (x, y, width, height)
+LAYOUTS = [
+    ("Single photo", [(0, 0, 1, 1)]),
+    ("Two columns", [(0, 0, .5, 1), (.5, 0, .5, 1)]),
+    ("Two rows", [(0, 0, 1, .5), (0, .5, 1, .5)]),
+    ("Three columns", [(0, 0, 1 / 3, 1), (1 / 3, 0, 1 / 3, 1), (2 / 3, 0, 1 / 3, 1)]),
+    ("Three rows", [(0, 0, 1, 1 / 3), (0, 1 / 3, 1, 1 / 3), (0, 2 / 3, 1, 1 / 3)]),
+    ("Grid 2 x 2", [(x / 2, y / 2, .5, .5) for y in range(2) for x in range(2)]),
+    ("Grid 2 x 3", [(x / 2, y / 3, .5, 1 / 3) for y in range(3) for x in range(2)]),
+    ("Grid 3 x 3", [(x / 3, y / 3, 1 / 3, 1 / 3) for y in range(3) for x in range(3)]),
+    ("Big left + 2", [(0, 0, .6, 1), (.6, 0, .4, .5), (.6, .5, .4, .5)]),
+    ("Big top + 3", [(0, 0, 1, .6), (0, .6, 1 / 3, .4), (1 / 3, .6, 1 / 3, .4), (2 / 3, .6, 1 / 3, .4)]),
+]
+
+MAX_IMAGE_SIDE = 2400
+SNAP_PIXELS = 8        # how close (on screen) an edge must be to snap
+GUIDE_COLOR = "#ff2d95"
+HISTORY_LIMIT = 100
+IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff)"
+
+
+def layout_rects(cells, width, height, margin, gap):
+    """Convert fractional layout cells into canvas rectangles, honouring margin and gap."""
+    inner = QtCore.QRectF(margin - gap / 2.0, margin - gap / 2.0,
+                          width - 2 * margin + gap, height - 2 * margin + gap)
+    rects = []
+    for fx, fy, fw, fh in cells:
+        rect = QtCore.QRectF(inner.x() + fx * inner.width(), inner.y() + fy * inner.height(),
+                             fw * inner.width(), fh * inner.height())
+        rects.append(rect.adjusted(gap / 2.0, gap / 2.0, -gap / 2.0, -gap / 2.0))
+    return rects
+
+
+# Every look a text layer can have; colours are #AARRGGBB.
+TEXT_DEFAULTS = {
+    "family": "Sans Serif", "size": 72, "bold": True, "italic": False, "align": "left",
+    "color": "#ffffffff", "outline_color": "#ff000000", "outline_width": 0,
+    "gradient": False, "color2": "#ffffa200",
+    "shadow": False, "shadow_color": "#a0000000", "shadow_dist": 6,
+    "curve": 0, "spacing": 0, "box": False, "box_color": "#ffe5252a", "box_radius": 15, "shadow_blur": 0,
+}
+COLOR_STYLE_KEYS = ("color", "outline_color", "color2", "shadow_color", "box_color")
+
+# Built-in text styles in the spirit of popular TikTok / YouTube thumbnails (sizes are for a 1080 px wide canvas)
+TEXT_PRESETS = [
+    {"id": "builtin:tt-classic", "name": "TikTok Classic", "tags": "tiktok white clean bold simple soft shadow", "sample": "Title",
+     "style": {"family": "Manrope ExtraBold", "bold": False, "size": 80, "align": "center",
+               "shadow": True, "shadow_color": "#8c000000", "shadow_dist": 3, "shadow_blur": 10}},
+    {"id": "builtin:tt-label", "name": "TikTok Label", "tags": "tiktok label white box black text place name", "sample": "Place",
+     "style": {"family": "Manrope ExtraBold", "bold": False, "size": 60, "align": "left", "color": "#ff111111",
+               "box": True, "box_color": "#ffffffff", "box_radius": 25}},
+    {"id": "builtin:tt-gold", "name": "TikTok Gold", "tags": "tiktok gold golden yellow clean bold", "sample": "Gold",
+     "style": {"family": "Manrope ExtraBold", "bold": False, "size": 120, "align": "center", "gradient": True,
+               "color": "#ffffe07a", "color2": "#fff2aa22", "shadow": True, "shadow_color": "#8c000000",
+               "shadow_dist": 3, "shadow_blur": 12}},
+    {"id": "builtin:gold", "name": "Gold Bold", "tags": "gold yellow luxury metallic bold thumbnail", "sample": "GOLD",
+     "style": {"size": 130, "align": "center", "gradient": True, "color": "#ffffe566", "color2": "#ffe08a00",
+               "outline_color": "#ff1a1205", "outline_width": 9, "shadow": True, "shadow_color": "#cc000000", "shadow_dist": 9}},
+    {"id": "builtin:curved", "name": "Curved White", "tags": "curve arch white rainbow round", "sample": "CURVE",
+     "style": {"size": 100, "align": "center", "curve": 60, "outline_width": 6, "shadow": True, "shadow_dist": 5}},
+    {"id": "builtin:smile", "name": "Smile Yellow", "tags": "curve smile yellow bottom round", "sample": "SMILE",
+     "style": {"size": 100, "align": "center", "curve": -55, "color": "#ffffe600", "outline_width": 7}},
+    {"id": "builtin:label", "name": "Red Label", "tags": "red box label breaking news banner", "sample": "NEWS",
+     "style": {"size": 86, "align": "center", "box": True, "box_color": "#ffe5252a"}},
+    {"id": "builtin:highlight", "name": "Yellow Highlight", "tags": "yellow box marker highlight label", "sample": "TIP",
+     "style": {"size": 86, "align": "center", "color": "#ff111111", "box": True, "box_color": "#fffff200"}},
+    {"id": "builtin:impact", "name": "Big Impact", "tags": "classic youtube white outline black heavy", "sample": "WOW",
+     "style": {"size": 150, "align": "center", "outline_width": 15, "shadow": True, "shadow_color": "#99000000", "shadow_dist": 9}},
+    {"id": "builtin:ice", "name": "Ice Blue", "tags": "blue cyan cold gradient frozen", "sample": "ICE",
+     "style": {"size": 130, "align": "center", "gradient": True, "color": "#ffbff3ff", "color2": "#ff1e7bff",
+               "outline_color": "#ffffffff", "outline_width": 5, "shadow": True, "shadow_dist": 8}},
+    {"id": "builtin:fire", "name": "Fire", "tags": "fire red orange hot gradient", "sample": "FIRE",
+     "style": {"size": 130, "align": "center", "gradient": True, "color": "#fffff200", "color2": "#ffff3b00",
+               "outline_width": 10, "shadow": True, "shadow_color": "#cc000000", "shadow_dist": 8}},
+    {"id": "builtin:hollow", "name": "Hollow Outline", "tags": "outline hollow transparent stroke clean", "sample": "LINE",
+     "style": {"size": 130, "align": "center", "color": "#00ffffff", "outline_color": "#ffffffff", "outline_width": 4,
+               "spacing": 4}},
+    {"id": "builtin:lime", "name": "Lime Pop", "tags": "green lime neon pop hard shadow", "sample": "POP",
+     "style": {"size": 130, "align": "center", "color": "#ff9dff00", "outline_width": 10, "shadow": True,
+               "shadow_color": "#ff000000", "shadow_dist": 11}},
+    # easyGo brand: Manrope, blue #1204b5, orange #f8973a, cream #fffef0
+    {"id": "builtin:eg-gold", "name": "easyGo Gold", "tags": "easygo brand gold orange manrope travel", "sample": "GOLD",
+     "style": {"family": "Manrope ExtraBold", "bold": False, "size": 130, "align": "center", "gradient": True,
+               "color": "#ffffdf7a", "color2": "#fff8973a", "shadow": True, "shadow_color": "#8c000000",
+               "shadow_dist": 3, "shadow_blur": 12}},
+    {"id": "builtin:eg-pill", "name": "easyGo Pill", "tags": "easygo brand cream badge label pill blue manrope", "sample": "CITY",
+     "style": {"family": "Manrope ExtraBold", "bold": False, "size": 60, "align": "center", "color": "#ff1204b5",
+               "box": True, "box_color": "#fffffef0", "box_radius": 100, "spacing": 4}},
+    {"id": "builtin:eg-blue", "name": "easyGo Blue Pill", "tags": "easygo brand blue badge label pill manrope", "sample": "TRIP",
+     "style": {"family": "Manrope ExtraBold", "bold": False, "size": 60, "align": "center", "color": "#fffffef0",
+               "box": True, "box_color": "#ff1204b5", "box_radius": 100, "spacing": 4}},
+    {"id": "builtin:eg-tracked", "name": "easyGo Tracked", "tags": "easygo brand cream spaced uppercase manrope subtitle", "sample": "PLACE",
+     "style": {"family": "Manrope ExtraBold", "bold": False, "size": 70, "align": "center", "color": "#fffffef0",
+               "spacing": 8, "shadow": True, "shadow_color": "#b3000000", "shadow_dist": 5}},
+]
+
+
+_FONTS_LOADED = []
+
+
+def load_brand_fonts():
+    """Register the bundled Manrope fonts (the easyGo typeface) so templates look the same on every machine."""
+    if _FONTS_LOADED:
+        return
+    _FONTS_LOADED.append(True)
+    try:
+        from classes import info
+        folder = os.path.join(info.RESOURCES_PATH, "fonts")
+        for name in sorted(os.listdir(folder)):
+            if name.lower().endswith((".woff", ".ttf", ".otf")):
+                QtGui.QFontDatabase.addApplicationFont(os.path.join(folder, name))
+    except Exception:
+        log.warning("Could not load the bundled fonts", exc_info=True)
+
+
+class TemplateStore:
+    """Canvas templates and text styles saved by the user. They live in one file in the user's data folder,
+    so every project sees the same ones."""
+
+    def __init__(self, path=None):
+        path = path or os.environ.get("OPENSHOT_THUMB_TEMPLATES")
+        if not path:
+            from classes import info
+            path = os.path.join(info.USER_PATH, "thumbnail_templates.json")
+        self.path = path
+        self.data = {"canvas": [], "text": [], "recent_text": []}
+        self.load()
+
+    def load(self):
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            for key in self.data:
+                if isinstance(loaded.get(key), list):
+                    self.data[key] = loaded[key]
+        except (OSError, ValueError):
+            pass
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            temp = self.path + ".tmp"
+            with open(temp, "w", encoding="utf-8") as handle:
+                json.dump(self.data, handle)
+            os.replace(temp, self.path)
+        except OSError:
+            log.warning("Could not save thumbnail templates to %s", self.path, exc_info=True)
+
+    def entries(self, kind):
+        return self.data[kind]
+
+    def get(self, kind, tid):
+        return next((e for e in self.data[kind] if e.get("id") == tid), None)
+
+    def add(self, kind, entry):
+        entry = dict(entry, id=uuid.uuid4().hex[:10])
+        self.data[kind].append(entry)
+        self.save()
+        return entry["id"]
+
+    def rename(self, kind, tid, name):
+        entry = self.get(kind, tid)
+        if entry is not None and name.strip():
+            entry["name"] = name.strip()
+            self.save()
+
+    def delete(self, kind, tid):
+        self.data[kind] = [e for e in self.data[kind] if e.get("id") != tid]
+        if kind == "text":
+            self.data["recent_text"] = [r for r in self.data["recent_text"] if r != tid]
+        self.save()
+
+    def touch_recent(self, tid):
+        recent = [r for r in self.data["recent_text"] if r != tid]
+        self.data["recent_text"] = ([tid] + recent)[:20]
+        self.save()
+
+
+class ImageStore:
+    """Images used by the design, keyed by file path or "frame:<id>" for grabbed frames."""
+
+    def __init__(self):
+        self.images = {}
+        self.pixmaps = {}
+        self.labels = {}    # friendly names for grabbed frames
+
+    @staticmethod
+    def load_scaled(path, max_side=MAX_IMAGE_SIDE):
+        reader = QtGui.QImageReader(path)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if size.isValid() and max(size.width(), size.height()) > max_side:
+            size.scale(max_side, max_side, Qt.KeepAspectRatio)
+            reader.setScaledSize(size)
+        image = reader.read()
+        return None if image.isNull() else image
+
+    def add_path(self, path):
+        path = os.path.normpath(path)
+        if path not in self.images:
+            image = self.load_scaled(path)
+            if image is None:
+                log.warning("Thumbnail editor could not read image %s", path)
+                return None
+            self.images[path] = image
+        return path
+
+    def add_image(self, image, prefix="frame"):
+        key = "%s:%s" % (prefix, uuid.uuid4().hex[:10])
+        self.images[key] = image
+        return key
+
+    def label(self, key):
+        """What to call a picture: its file name, or the caption of a grabbed frame."""
+        if not key:
+            return "Photo"
+        if key in self.labels:
+            return self.labels[key]
+        return "Frame" if key.startswith("frame:") else os.path.basename(key)
+
+    def pixmap(self, key):
+        if key not in self.pixmaps:
+            if key not in self.images and key and not key.startswith("frame:"):
+                self.add_path(key)
+            image = self.images.get(key)
+            if image is None:
+                return None
+            self.pixmaps[key] = QtGui.QPixmap.fromImage(image)
+        return self.pixmaps[key]
+
+
+class PageScene(QtWidgets.QGraphicsScene):
+    geometry_changed = pyqtSignal(object)
+    edit_requested = pyqtSignal(object)
+    interaction_finished = pyqtSignal()
+    swap_requested = pyqtSignal(object, object, QtCore.QPointF)
+    context_requested = pyqtSignal(object, QtCore.QPoint)
+
+    def __init__(self, width, height, store, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self.exporting = False
+        self.thumbnail = False       # drawing a small preview: empty photo slots show as plain blocks
+        self.interacting = False     # a mouse drag / resize / rotate is in progress
+        self.zoom = 1.0
+        self.guides = []             # [("v", x) | ("h", y)] alignment lines being shown
+        self.swap_target = None      # photo slot a dragged slot would swap with
+        self.angle_snap = angle_snap.enabled    # rotation snaps to 0 / 90 / 180 / 270 degrees
+        self.angle_label = None      # (scene point, text, snapped) shown while rotating
+        self.show_zones = True       # draw the social-app safe zones (editor only)
+        self.canvas = QtCore.QRectF(0, 0, width, height)
+        self.background = QtWidgets.QGraphicsRectItem(self.canvas)
+        self.background.setPen(QtGui.QPen(Qt.NoPen))
+        self.background.setBrush(QtGui.QBrush(QtGui.QColor("#ffffff")))
+        self.background.setZValue(-1e9)
+        self.addItem(self.background)
+        self.overlay = HandleOverlay()
+        self.addItem(self.overlay)
+        self.set_canvas_size(width, height)
+        self.selectionChanged.connect(self.sync_overlay)
+
+    def set_canvas_size(self, width, height):
+        self.canvas = QtCore.QRectF(0, 0, width, height)
+        self.background.setRect(self.canvas)
+        self.setSceneRect(self.canvas.adjusted(-90, -90, 90, 90))
+
+    def set_background(self, color):
+        self.background.setBrush(QtGui.QBrush(QtGui.QColor(color)))
+
+    def background_color(self):
+        return self.background.brush().color().name()
+
+    def content_items(self):
+        return sorted((i for i in self.items() if isinstance(i, BoxItem)), key=lambda i: i.zValue())
+
+    def sync_overlay(self):
+        """Keep the handle overlay on the one selected item (it floats above every layer)."""
+        selected = [i for i in self.selectedItems() if isinstance(i, BoxItem)]
+        target = selected[0] if len(selected) == 1 and selected[0].isVisible() and not self.exporting else None
+        self.overlay.attach(target)
+
+    # snapping guides
+    def snap_threshold(self):
+        return SNAP_PIXELS / max(self.zoom, 0.05)
+
+    def snap_targets(self, exclude):
+        """Canvas and neighbouring item edges/centres an item can line up with: (x values, y values)."""
+        xs = [self.canvas.left(), self.canvas.center().x(), self.canvas.right()]
+        ys = [self.canvas.top(), self.canvas.center().y(), self.canvas.bottom()]
+        for item in self.content_items():
+            if item is exclude or not item.isVisible():
+                continue
+            box = item.scene_box()
+            xs += [box.left(), box.center().x(), box.right()]
+            ys += [box.top(), box.center().y(), box.bottom()]
+        return xs, ys
+
+    def snap_axis(self, values, targets):
+        """The smallest shift (and its target) that puts one of `values` on one of `targets`, if close enough."""
+        limit = self.snap_threshold()
+        best = None
+        for target in targets:
+            for value in values:
+                delta = target - value
+                if abs(delta) <= limit and (best is None or abs(delta) < abs(best[0])):
+                    best = (delta, target)
+        return best
+
+    def set_guides(self, guides):
+        if guides != self.guides:
+            self.guides = guides
+            self.update()
+
+    def set_swap_target(self, item):
+        if item is not self.swap_target:
+            old, self.swap_target = self.swap_target, item
+            for changed in (old, item):
+                if changed is not None:
+                    changed.update()
+
+    def set_angle_label(self, point, text=None, snapped=False):
+        self.angle_label = None if text is None else (QtCore.QPointF(point), text, snapped)
+        self.update()
+
+    def drawForeground(self, painter, rect):
+        if self.exporting:
+            return
+        if self.show_zones:
+            safe_zones.draw(painter, self.canvas)
+        if self.guides:
+            painter.setPen(QtGui.QPen(QtGui.QColor(GUIDE_COLOR), 0))
+            for kind, position in self.guides:
+                if kind == "v":
+                    painter.drawLine(QtCore.QPointF(position, self.canvas.top()), QtCore.QPointF(position, self.canvas.bottom()))
+                else:
+                    painter.drawLine(QtCore.QPointF(self.canvas.left(), position), QtCore.QPointF(self.canvas.right(), position))
+        if self.angle_label is not None:
+            point, text, snapped = self.angle_label
+            unit = 1.0 / max(self.zoom, 0.05)
+            font = QtGui.QFont()
+            font.setBold(True)
+            font.setPixelSize(max(2, int(16 * unit)))
+            painter.setFont(font)
+            metrics = QtGui.QFontMetricsF(font)
+            width, height = metrics.horizontalAdvance(text) + 16 * unit, metrics.height() + 6 * unit
+            box = QtCore.QRectF(point.x() - width / 2, point.y() - height - 18 * unit, width, height)
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(QtGui.QColor("#1fa855" if snapped else "#2a82da"))
+            painter.drawRoundedRect(box, 6 * unit, 6 * unit)
+            painter.setPen(QtGui.QColor("#ffffff"))
+            painter.drawText(box, QtCore.Qt.AlignCenter, text)
+
+
+class HandleOverlay(QtWidgets.QGraphicsItem):
+    """Selection frame, resize handles and rotate handle of the selected item. It sits above every layer,
+    so an item hidden behind others can still be resized and rotated."""
+
+    def __init__(self):
+        super().__init__()
+        self.target = None
+        self.setZValue(1e9)
+        self.setAcceptHoverEvents(True)
+        self.setVisible(False)
+
+    def attach(self, item):
+        self.prepareGeometryChange()
+        self.target = item
+        if item is not None:
+            self.setTransform(item.sceneTransform())
+        self.setVisible(item is not None)
+        self.update()
+
+    def boundingRect(self):
+        target = self.target
+        if target is None:
+            return QtCore.QRectF()
+        size = target.handle_size()
+        rotate = target.rotate_point()
+        rect = QtCore.QRectF(0, 0, target.w, target.h).united(
+            QtCore.QRectF(rotate.x() - size, rotate.y() - size, 2 * size, 2 * size))
+        return rect.adjusted(-size, -size, size, size)
+
+    def shape(self):
+        path = QtGui.QPainterPath()
+        target = self.target
+        if target is not None:
+            reach = target.handle_size() * 0.9
+            for point in list(target.handle_points().values()) + [target.rotate_point()]:
+                path.addRect(QtCore.QRectF(point.x() - reach, point.y() - reach, 2 * reach, 2 * reach))
+        return path
+
+    def paint(self, painter, option, widget=None):
+        target = self.target
+        scene = self.scene()
+        if target is None or scene is None or scene.exporting:
+            return
+        pen = QtGui.QPen(QtGui.QColor("#2a82da"), 0)
+        pen.setStyle(Qt.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(QtCore.QRectF(0, 0, target.w, target.h))
+        size = target.handle_size()
+        painter.setPen(QtGui.QPen(QtGui.QColor("#2a82da"), 0))
+        painter.setBrush(QtGui.QColor("#ffffff"))
+        rotate = target.rotate_point()
+        painter.drawLine(QtCore.QPointF(target.w / 2, 0), rotate)
+        painter.drawEllipse(rotate, size * 0.6, size * 0.6)
+        for point in target.handle_points().values():
+            painter.drawRect(QtCore.QRectF(point.x() - size / 2, point.y() - size / 2, size, size))
+
+    def hoverMoveEvent(self, event):
+        hit = self.target.hit_handle(event.pos()) if self.target is not None else None
+        if hit == "rotate":
+            self.setCursor(Qt.CrossCursor)
+        elif hit is not None:
+            hx, hy = hit
+            self.setCursor(Qt.SizeVerCursor if hx == .5 else Qt.SizeHorCursor if hy == .5
+                           else Qt.SizeFDiagCursor if hx == hy else Qt.SizeBDiagCursor)
+        else:
+            self.unsetCursor()
+        super().hoverMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        hit = self.target.hit_handle(event.pos()) if (self.target is not None and event.button() == Qt.LeftButton) else None
+        if hit is None:
+            event.ignore()
+            return
+        self.target.begin_gesture(hit)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self.target is not None and self.target.gesture is not None:
+            self.target.gesture_move(event.scenePos(), event.modifiers())
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if self.target is not None and self.target.gesture is not None:
+            self.target.end_gesture()
+        event.accept()
+
+
+class BoxItem(QtWidgets.QGraphicsItem):
+    """A rectangle on the canvas. Drag it (it snaps to guides), resize it from the eight square handles
+    and rotate it with the round handle above it (the handles live on the overlay)."""
+    KIND = "box"
+    LABEL = "Item"
+    HANDLES = [(0, 0), (.5, 0), (1, 0), (0, .5), (1, .5), (0, 1), (.5, 1), (1, 1)]
+
+    def __init__(self, width, height):
+        super().__init__()
+        self.w = float(width)
+        self.h = float(height)
+        self.name = self.LABEL
+        self.name_custom = False       # True once the user renamed the layer
+        self.slot = False              # a layout slot: dropping it on another slot swaps their photos
+        self.gesture = None            # None, "rotate" or the (hx, hy) handle being dragged
+        self.dragging = False
+        self.press_pos = QtCore.QPointF()
+        self.press_xf = QtGui.QTransform()
+        self.press_geom = (self.w, self.h)
+        self.setFlags(QtWidgets.QGraphicsItem.ItemIsSelectable
+                      | QtWidgets.QGraphicsItem.ItemIsMovable
+                      | QtWidgets.QGraphicsItem.ItemSendsGeometryChanges)
+        self.setTransformOriginPoint(self.w / 2, self.h / 2)
+
+    # geometry
+    def extra_margin(self):
+        return 0.0
+
+    def boundingRect(self):
+        margin = 3.0 + self.extra_margin()
+        return QtCore.QRectF(-margin, -margin, self.w + 2 * margin, self.h + 2 * margin)
+
+    def shape(self):
+        path = QtGui.QPainterPath()
+        path.addRect(QtCore.QRectF(0, 0, self.w, self.h))
+        return path
+
+    def scene_box(self):
+        """The item's rectangle on the canvas (its bounding box when rotated)."""
+        return self.mapToScene(QtCore.QRectF(0, 0, self.w, self.h)).boundingRect()
+
+    def zoom_factor(self):
+        scene = self.scene()
+        return max(scene.zoom if scene else 1.0, 0.05)
+
+    def handle_size(self):
+        return 10.0 / self.zoom_factor()
+
+    def handle_points(self):
+        return {(hx, hy): QtCore.QPointF(hx * self.w, hy * self.h) for hx, hy in self.HANDLES}
+
+    def rotate_point(self):
+        return QtCore.QPointF(self.w / 2, -26.0 / self.zoom_factor())
+
+    def handles_visible(self):
+        scene = self.scene()
+        return scene is not None and not scene.exporting and self.isSelected() and len(scene.selectedItems()) == 1
+
+    def hit_handle(self, pos):
+        """The handle under an item-space point: "rotate", a (hx, hy) pair, or None."""
+        if not self.handles_visible():
+            return None
+        reach = self.handle_size() * 0.9
+        centre = self.rotate_point()
+        if abs(pos.x() - centre.x()) <= reach and abs(pos.y() - centre.y()) <= reach:
+            return "rotate"
+        for key, point in self.handle_points().items():
+            if abs(pos.x() - point.x()) <= reach and abs(pos.y() - point.y()) <= reach:
+                return key
+        return None
+
+    def apply_size(self, width, height):
+        self.prepareGeometryChange()
+        self.w, self.h = max(10.0, float(width)), max(10.0, float(height))
+        self.setTransformOriginPoint(self.w / 2, self.h / 2)
+        self.update()
+        self._notify()
+
+    def set_size(self, width, height):
+        """Resize while keeping the top-left corner where it is on the canvas."""
+        before = self.mapToScene(0, 0)
+        self.apply_size(width, height)
+        after = self.mapToScene(0, 0)
+        self.setPos(self.pos() + (before - after))
+
+    def anchor_fraction(self, hx, hy):
+        """The point (as fractions of the box) that stays put while the handle (hx, hy) is dragged."""
+        return 1 - hx, 1 - hy
+
+    def _notify(self):
+        scene = self.scene()
+        if scene is not None:
+            scene.geometry_changed.emit(self)
+            scene.sync_overlay()
+
+    def itemChange(self, change, value):
+        scene = self.scene()
+        if (change == QtWidgets.QGraphicsItem.ItemPositionChange and self.dragging and scene is not None
+                and len(scene.selectedItems()) == 1):
+            value = self._snap_move(value)
+        elif change in (QtWidgets.QGraphicsItem.ItemPositionHasChanged,
+                        QtWidgets.QGraphicsItem.ItemRotationHasChanged,
+                        QtWidgets.QGraphicsItem.ItemSelectedHasChanged,
+                        QtWidgets.QGraphicsItem.ItemVisibleHasChanged):
+            self._notify()
+        return super().itemChange(change, value)
+
+    def _snap_move(self, value):
+        """Pull a dragged item onto nearby canvas/item edges and centres, and note any slot it hovers over."""
+        scene = self.scene()
+        box = self.scene_box().translated(value - self.pos())
+        xs, ys = scene.snap_targets(self)
+        guides = []
+        hit = scene.snap_axis([box.left(), box.center().x(), box.right()], xs)
+        if hit:
+            value = QtCore.QPointF(value.x() + hit[0], value.y())
+            box.translate(hit[0], 0)
+            guides.append(("v", hit[1]))
+        hit = scene.snap_axis([box.top(), box.center().y(), box.bottom()], ys)
+        if hit:
+            value = QtCore.QPointF(value.x(), value.y() + hit[0])
+            box.translate(0, hit[0])
+            guides.append(("h", hit[1]))
+        scene.set_guides(guides)
+        scene.set_swap_target(self._swap_candidate(box.center()))
+        return value
+
+    def _swap_candidate(self, point):
+        if not self.slot:
+            return None
+        for other in self.scene().content_items():
+            if other is not self and other.slot and other.isVisible() and other.scene_box().contains(point):
+                return other
+        return None
+
+    # interaction
+    def mousePressEvent(self, event):
+        scene = self.scene()
+        super().mousePressEvent(event)
+        if event.button() == Qt.LeftButton and scene is not None:
+            self.dragging = True
+            self.press_pos = QtCore.QPointF(self.pos())
+            scene.interacting = True
+
+    def mouseReleaseEvent(self, event):
+        scene = self.scene()
+        was_dragging, self.dragging = self.dragging, False
+        super().mouseReleaseEvent(event)
+        if scene is None:
+            return
+        scene.interacting = False
+        scene.set_guides([])
+        target = scene.swap_target
+        scene.set_swap_target(None)
+        if was_dragging and target is not None and self.slot and self.pos() != self.press_pos:
+            scene.swap_requested.emit(self, target, QtCore.QPointF(self.press_pos))
+        else:
+            scene.interaction_finished.emit()
+
+    def mouseDoubleClickEvent(self, event):
+        if self.scene() is not None:
+            self.scene().edit_requested.emit(self)
+        event.accept()
+
+    def contextMenuEvent(self, event):
+        if self.scene() is not None:
+            self.scene().context_requested.emit(self, event.screenPos())
+        event.accept()
+
+    # resize / rotate gestures, driven by the handle overlay
+    def begin_gesture(self, gesture):
+        self.gesture = gesture
+        self.press_xf = self.sceneTransform()
+        self.press_geom = (self.w, self.h)
+        self.scene().interacting = True
+
+    def end_gesture(self):
+        self.gesture = None
+        scene = self.scene()
+        if scene is not None:
+            scene.interacting = False
+            scene.set_guides([])
+            scene.set_angle_label(None)
+            scene.interaction_finished.emit()
+
+    def gesture_move(self, scene_pos, modifiers):
+        if self.gesture == "rotate":
+            self._rotate_to(scene_pos, modifiers)
+        elif self.gesture is not None:
+            self._resize_to(self.gesture, scene_pos, modifiers)
+
+    def _rotate_to(self, scene_pos, modifiers):
+        centre = self.press_xf.map(QtCore.QPointF(self.press_geom[0] / 2, self.press_geom[1] / 2))
+        angle = math.degrees(math.atan2(scene_pos.y() - centre.y(), scene_pos.x() - centre.x())) + 90.0
+        angle = (angle + 180.0) % 360.0 - 180.0
+        scene = self.scene()
+        snapped = False
+        if modifiers & Qt.ShiftModifier:
+            angle, snapped = round(angle / 15.0) * 15.0, True
+        elif scene is not None and scene.angle_snap:
+            nearest = angle_snap.right_angle(angle)
+            if nearest is not None:
+                angle, snapped = nearest, True
+        angle = (angle + 180.0) % 360.0 - 180.0
+        self.setRotation(angle)
+        if scene is not None:
+            scene.set_angle_label(self.mapToScene(self.rotate_point()), angle_snap.label(angle), snapped)
+
+    def _resize_to(self, handle, scene_pos, modifiers):
+        """Resize from a handle: the opposite edge/corner stays where it was when the drag began."""
+        scene = self.scene()
+        hx, hy = handle
+        w0, h0 = self.press_geom
+        inverse, ok = self.press_xf.inverted()
+        if not ok:
+            return
+        scene_pos = QtCore.QPointF(scene_pos)
+        guides = []
+        if abs(self.rotation()) < 0.01:
+            xs, ys = scene.snap_targets(self)
+            if hx != .5:
+                hit = scene.snap_axis([scene_pos.x()], xs)
+                if hit:
+                    scene_pos.setX(scene_pos.x() + hit[0])
+                    guides.append(("v", hit[1]))
+            if hy != .5:
+                hit = scene.snap_axis([scene_pos.y()], ys)
+                if hit:
+                    scene_pos.setY(scene_pos.y() + hit[0])
+                    guides.append(("h", hit[1]))
+        scene.set_guides(guides)
+        local = inverse.map(scene_pos)
+        width = w0 if hx == .5 else (local.x() if hx == 1 else w0 - local.x())
+        height = h0 if hy == .5 else (local.y() if hy == 1 else h0 - local.y())
+        width, height = max(10.0, width), max(10.0, height)
+        if (modifiers & Qt.ShiftModifier) and hx != .5 and hy != .5:
+            factor = max(width / w0, height / h0)
+            width, height = w0 * factor, h0 * factor
+        fx, fy = self.anchor_fraction(hx, hy)
+        anchor = self.press_xf.map(QtCore.QPointF(fx * w0, fy * h0))
+        self.apply_size(width, height)
+        after = self.mapToScene(QtCore.QPointF(fx * self.w, fy * self.h))
+        self.setPos(self.pos() + (anchor - after))
+
+    # painting
+    def paint(self, painter, option, widget=None):
+        self.paint_content(painter)
+        scene = self.scene()
+        if scene is None or scene.exporting:
+            return
+        rect = QtCore.QRectF(0, 0, self.w, self.h)
+        if scene.swap_target is self:
+            painter.fillRect(rect, QtGui.QColor(42, 130, 218, 70))
+            painter.setPen(QtGui.QPen(QtGui.QColor("#2a82da"), 5.0 / self.zoom_factor()))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(rect)
+        if self.isSelected() and len(scene.selectedItems()) > 1:    # one item gets the overlay frame instead
+            pen = QtGui.QPen(QtGui.QColor("#2a82da"), 0)
+            pen.setStyle(Qt.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(rect)
+
+    def paint_content(self, painter):
+        pass
+
+    # persistence
+    def to_dict(self):
+        data = {"kind": self.KIND, "x": self.pos().x(), "y": self.pos().y(), "w": self.w, "h": self.h,
+                "rot": self.rotation(), "opacity": self.opacity(), "name": self.name,
+                "name_custom": self.name_custom, "visible": self.isVisible(), "slot": self.slot}
+        data.update(self.extra())
+        return data
+
+    def extra(self):
+        return {}
+
+    def apply_dict(self, data):
+        self.set_size(data.get("w", self.w), data.get("h", self.h))
+        self.setPos(data.get("x", 0), data.get("y", 0))
+        self.setRotation(data.get("rot", 0))
+        self.setOpacity(data.get("opacity", 1.0))
+        self.name = data.get("name", self.name)
+        self.name_custom = data.get("name_custom", False)
+        self.setVisible(data.get("visible", True))
+        self.slot = data.get("slot", False)
+
+
+class ImageItem(BoxItem):
+    KIND = "image"
+    LABEL = "Photo"
+
+    def __init__(self, width, height, key=None):
+        super().__init__(width, height)
+        self.key = key
+        self.zoom = 1.0
+        self.focus_x = 0.5
+        self.focus_y = 0.5
+        self.radius = 0
+
+    def pixmap(self):
+        scene = self.scene()
+        return scene.store.pixmap(self.key) if (scene and self.key) else None
+
+    def paint_content(self, painter):
+        scene = self.scene()
+        rect = QtCore.QRectF(0, 0, self.w, self.h)
+        pixmap = self.pixmap()
+        if pixmap is None:
+            if scene and scene.thumbnail:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QtGui.QColor(120, 140, 175, 210))
+                painter.drawRoundedRect(rect, self.radius, self.radius)
+            elif not (scene and scene.exporting):
+                pen = QtGui.QPen(QtGui.QColor("#8a8f98"), 0)
+                pen.setStyle(Qt.DashLine)
+                painter.setPen(pen)
+                painter.setBrush(QtGui.QColor(138, 143, 152, 40))
+                painter.drawRoundedRect(rect, self.radius, self.radius)
+                painter.setFont(QtGui.QFont("Sans", max(8, int(min(self.w, self.h) / 9))))
+                painter.drawText(rect, Qt.AlignCenter | Qt.TextWordWrap, "+\nPick or drop a photo")
+            return
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(rect, self.radius, self.radius)
+        painter.save()
+        painter.setClipPath(path)
+        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+        scale = max(self.w / pixmap.width(), self.h / pixmap.height()) * self.zoom
+        draw_w, draw_h = pixmap.width() * scale, pixmap.height() * scale
+        target = QtCore.QRectF((self.w - draw_w) * self.focus_x, (self.h - draw_h) * self.focus_y, draw_w, draw_h)
+        painter.drawPixmap(target, pixmap, QtCore.QRectF(pixmap.rect()))
+        painter.restore()
+
+    def extra(self):
+        return {"key": self.key, "zoom": self.zoom, "fx": self.focus_x, "fy": self.focus_y, "radius": self.radius}
+
+    def apply_dict(self, data):
+        self.key = data.get("key")
+        self.zoom = data.get("zoom", 1.0)
+        self.focus_x = data.get("fx", 0.5)
+        self.focus_y = data.get("fy", 0.5)
+        self.radius = data.get("radius", 0)
+        super().apply_dict(data)
+
+
+class TextItem(BoxItem):
+    """Text drawn as outlines, so it can have a gradient fill, outline, shadow, a box behind it and a curve."""
+    KIND = "text"
+    LABEL = "Text"
+    HANDLES = [(0, .5), (1, .5)]    # a text box is as tall as its text, so only the width can be dragged
+
+    def __init__(self, width=600, text="Your text"):
+        super().__init__(width, 60)
+        self.text = text
+        self._cache = None
+        self.apply_style({})
+        self.name = self._title()
+
+    def _title(self):
+        first = (self.text or "").strip().splitlines()[0] if (self.text or "").strip() else "Text"
+        return "Text: " + (first if len(first) <= 22 else first[:21] + "...")
+
+    # style
+    def style_dict(self):
+        data = {}
+        for key in TEXT_DEFAULTS:
+            value = getattr(self, key)
+            data[key] = value.name(QtGui.QColor.HexArgb) if isinstance(value, QtGui.QColor) else value
+        return data
+
+    def apply_style(self, style):
+        merged = dict(TEXT_DEFAULTS)
+        merged.update({k: v for k, v in style.items() if k in TEXT_DEFAULTS})
+        for key, value in merged.items():
+            setattr(self, key, QtGui.QColor(value) if key in COLOR_STYLE_KEYS else value)
+        self._cache = None
+        self._shadow_cache = None
+
+    def extra_margin(self):
+        return self.outline_width + ((self.shadow_dist + self.shadow_blur * 2.5) if self.shadow else 0) + 4
+
+    # layout
+    def _font(self):
+        font = QtGui.QFont(self.family)
+        font.setPixelSize(max(1, int(self.size)))
+        font.setBold(self.bold)
+        font.setItalic(self.italic)
+        font.setLetterSpacing(QtGui.QFont.AbsoluteSpacing, float(self.spacing))
+        return font
+
+    def _pad(self):
+        return self.size * 0.25 if self.box else 0.0
+
+    def _lines(self, advance, available):
+        lines = []
+        for paragraph in self.text.split("\n"):
+            if self.curve or not paragraph:
+                lines.append(paragraph)
+                continue
+            current = ""
+            for word in paragraph.split(" "):
+                trial = word if not current else current + " " + word
+                if current and advance(trial) > available:
+                    lines.append(current)
+                    current = word
+                else:
+                    current = trial
+            lines.append(current)
+        return lines or [""]
+
+    def layout(self):
+        """The glyph outlines (item coordinates), the height of the text block, and the box behind it (or None)."""
+        key = (self.text, self.family, self.size, self.bold, self.italic, self.align, self.curve,
+               self.spacing, self.box, round(self.w, 2))
+        if self._cache is not None and self._cache[0] == key:
+            return self._cache[1], self._cache[2], self._cache[3]
+        font = self._font()
+        metrics = QtGui.QFontMetricsF(font)
+        advance = getattr(metrics, "horizontalAdvance", None) or metrics.width
+        pad = self._pad()
+        available = max(10.0, self.w - 2 * pad)
+        line_height, ascent = metrics.height(), metrics.ascent()
+        lines = self._lines(advance, available)
+        widths = [advance(line) for line in lines]
+        arc = abs(self.curve) / 100.0 * math.pi
+        curved = arc > 0.01
+        sags = [(w / arc) * (1 - math.cos(arc / 2)) if curved and w > 0 else 0.0 for w in widths]
+        max_sag = max(sags + [0.0])
+        height = 2 * pad + line_height * len(lines) + max_sag
+        box_rect = None
+        if self.box:
+            inner = max(widths + [1.0])
+            block = inner + 2 * pad
+            block_left = {"left": 0.0, "center": (self.w - block) / 2, "right": self.w - block}[self.align]
+            origin = block_left + pad
+            box_rect = QtCore.QRectF(block_left, 0.0, block, height)
+        else:
+            inner, origin = available, 0.0
+        path = QtGui.QPainterPath()
+        for index, line in enumerate(lines):
+            width = widths[index]
+            left = origin + {"left": 0.0, "center": (inner - width) / 2, "right": inner - width}[self.align]
+            base = pad + index * line_height + ascent
+            if curved and width > 0:
+                self._add_curved(path, advance, font, line, width, left, base, arc, self.curve > 0, max_sag)
+            elif line:
+                path.addText(left, base, font, line)
+        self._cache = (key, path, height, box_rect)
+        return path, height, box_rect
+
+    @staticmethod
+    def _add_curved(path, advance, font, line, width, left, base, arc, up, max_sag):
+        radius = width / arc
+        cx = left + width / 2
+        cy = base + radius if up else base + max_sag - radius
+        travelled = 0.0
+        for char in line:
+            char_width = advance(char)
+            phi = (travelled + char_width / 2 - width / 2) / radius
+            if up:
+                x, y, angle = cx + radius * math.sin(phi), cy - radius * math.cos(phi), phi
+            else:
+                x, y, angle = cx + radius * math.sin(phi), cy + radius * math.cos(phi), -phi
+            glyph = QtGui.QPainterPath()
+            glyph.addText(-char_width / 2, 0, font, char)
+            transform = QtGui.QTransform()
+            transform.translate(x, y)
+            transform.rotate(math.degrees(angle))
+            path.addPath(transform.map(glyph))
+            travelled += char_width
+
+    def _blurred_shadow(self, path):
+        """The shadow of the text as a softened image, and where its top-left corner goes."""
+        key = (self._cache[0], self.shadow_color.rgba(), self.outline_width, self.shadow_blur)
+        if self._shadow_cache is not None and self._shadow_cache[0] == key:
+            return self._shadow_cache[1], self._shadow_cache[2]
+        blur = float(self.shadow_blur)
+        bounds = path.boundingRect().adjusted(-blur * 2.5, -blur * 2.5, blur * 2.5, blur * 2.5)
+        width, height = max(1, int(math.ceil(bounds.width()))), max(1, int(math.ceil(bounds.height())))
+        image = QtGui.QImage(width, height, QtGui.QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.transparent)
+        painter = QtGui.QPainter(image)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        painter.translate(-bounds.topLeft())
+        if self.outline_width > 0:
+            pen = QtGui.QPen(self.shadow_color, self.outline_width * 2)
+            pen.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(pen)
+        else:
+            painter.setPen(Qt.NoPen)
+        painter.setBrush(self.shadow_color)
+        painter.drawPath(path)
+        painter.end()
+        # shrink and grow again (twice) for a smooth blur
+        factor = max(2, int(blur * 0.8))
+        small = image.scaled(max(1, width // factor), max(1, height // factor), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        tiny = small.scaled(max(1, small.width() // 2), max(1, small.height() // 2), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        soft = tiny.scaled(small.size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation).scaled(
+            width, height, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        self._shadow_cache = (key, soft, bounds.topLeft())
+        return soft, bounds.topLeft()
+
+    def refit(self):
+        """Text boxes are as tall as their text."""
+        self.set_size(self.w, 0)
+
+    def set_text(self, text):
+        self.text = text
+        self.name = self._title()
+        self.refit()
+
+    def apply_size(self, width, height):
+        self.prepareGeometryChange()
+        self.w = max(40.0, float(width))
+        self.h = max(10.0, self.layout()[1])
+        self.setTransformOriginPoint(self.w / 2, self.h / 2)
+        self.update()
+        self._notify()
+
+    def anchor_fraction(self, hx, hy):
+        return 1 - hx, 0
+
+    # painting
+    def paint_content(self, painter):
+        path, _height, box_rect = self.layout()
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        if box_rect is not None:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(self.box_color)
+            radius = self.size * self.box_radius / 100.0
+            painter.drawRoundedRect(box_rect, radius, radius)
+        if self.shadow and self.shadow_blur > 0:
+            image, origin = self._blurred_shadow(path)
+            painter.drawImage(origin + QtCore.QPointF(self.shadow_dist, self.shadow_dist), image)
+        elif self.shadow:
+            pen = QtGui.QPen(self.shadow_color, self.outline_width * 2) if self.outline_width > 0 else QtGui.QPen(Qt.NoPen)
+            pen.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(self.shadow_color)
+            painter.drawPath(path.translated(self.shadow_dist, self.shadow_dist))
+        if self.outline_width > 0:
+            pen = QtGui.QPen(self.outline_color, self.outline_width * 2)
+            pen.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(path)
+        if self.gradient:
+            fill = QtGui.QLinearGradient(0, 0, 0, self.h)
+            fill.setColorAt(0.0, self.color)
+            fill.setColorAt(1.0, self.color2)
+            brush = QtGui.QBrush(fill)
+        else:
+            brush = QtGui.QBrush(self.color)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(brush)
+        painter.drawPath(path)
+        painter.restore()
+
+    def extra(self):
+        data = {"text": self.text}
+        data.update(self.style_dict())
+        return data
+
+    def apply_dict(self, data):
+        self.text = data.get("text", "")
+        self.apply_style(data)
+        super().apply_dict(data)
+        self.refit()
+
+
+class ShapeItem(BoxItem):
+    KIND = "shape"
+    LABEL = "Shape"
+
+    def __init__(self, width=400, height=240):
+        super().__init__(width, height)
+        self.color = QtGui.QColor("#2a82da")
+        self.radius = 0
+        self.ellipse = False
+        self.arrow = False
+
+    def paint_content(self, painter):
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(self.color)
+        rect = QtCore.QRectF(0, 0, self.w, self.h)
+        if self.arrow:
+            # a thin line with an open arrow head, like the arrows drawn in TikTok
+            thickness = max(3.0, self.h * 0.11)
+            pen = QtGui.QPen(self.color, thickness)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            head = min(self.h * 0.55, self.w * 0.4)
+            edge = thickness / 2
+            painter.drawLine(QtCore.QPointF(edge, self.h / 2), QtCore.QPointF(self.w - edge, self.h / 2))
+            painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(self.w - head, edge), QtCore.QPointF(self.w - edge, self.h / 2),
+                                                  QtCore.QPointF(self.w - head, self.h - edge)]))
+        elif self.ellipse:
+            painter.drawEllipse(rect)
+        else:
+            painter.drawRoundedRect(rect, self.radius, self.radius)
+
+    def extra(self):
+        return {"color": self.color.name(QtGui.QColor.HexArgb), "radius": self.radius, "ellipse": self.ellipse,
+                "arrow": self.arrow}
+
+    def apply_dict(self, data):
+        self.color = QtGui.QColor(data.get("color", "#2a82da"))
+        self.radius = data.get("radius", 0)
+        self.ellipse = data.get("ellipse", False)
+        self.arrow = data.get("arrow", False)
+        super().apply_dict(data)
+
+
+ITEM_KINDS = {cls.KIND: cls for cls in (ImageItem, TextItem, ShapeItem)}
+
+
+def item_from_dict(data):
+    cls = ITEM_KINDS.get(data.get("kind"))
+    if cls is None:
+        return None
+    item = cls(data.get("w", 100), data.get("h", 100)) if cls is not TextItem else TextItem(data.get("w", 600))
+    item.apply_dict(data)
+    return item
+
+
+# ---------------------------------------------------------------- built-in canvas templates (TikTok photo posts)
+FONT_XB = "Manrope ExtraBold"
+FONT_SB = "Manrope SemiBold"
+FONT_MD = "Manrope Medium"
+SOFT_SHADOW = {"shadow": True, "shadow_color": "#8c000000", "shadow_dist": 3, "shadow_blur": 10}
+WHITE_TEXT = dict(SOFT_SHADOW, color="#ffffffff")
+GOLD_TEXT = dict(SOFT_SHADOW, gradient=True, color="#ffffe07a", color2="#fff2aa22", shadow_blur=14)
+
+
+def _text(name, text, x, y, width, **style):
+    item = TextItem(width, text)
+    base = {"family": FONT_XB, "bold": False, "align": "center"}
+    base.update(style)
+    item.apply_style(base)
+    item.set_text(text)
+    item.setPos(x, y)
+    item.name, item.name_custom = name, True
+    return item
+
+
+def _photo(name, x, y, width, height, slot=True, radius=0, custom=False):
+    item = ImageItem(width, height, None)
+    item.setPos(x, y)
+    item.name, item.slot, item.radius, item.name_custom = name, slot, radius, custom
+    return item
+
+
+def _arrow(cx, cy, rotation, width=170, height=60):
+    item = ShapeItem(width, height)
+    item.arrow = True
+    item.color = QtGui.QColor("#ffffffff")
+    item.setPos(cx - width / 2, cy - height / 2)
+    item.setRotation(rotation)
+    item.name, item.name_custom = "Arrow", True
+    return item
+
+
+def builtin_canvas_templates():
+    """Ready-made 1080 x 1920 designs: a route with a map, a city-hop route, and two title layouts."""
+    templates = []
+
+    def add(tid, name, items):
+        templates.append({"id": "builtin:" + tid, "name": name, "w": 1080, "h": 1920, "builtin": True,
+                          "page": {"bg": "#1a1a1a", "items": [i.to_dict() for i in items]}})
+
+    # 1. four photos, a title and a resizable map frame in the middle
+    items = [_photo("Photo %d" % (n + 1), (n % 2) * 540, (n // 2) * 960, 540, 960) for n in range(4)]
+    items.append(_photo("Map frame", 208, 920, 664, 632, slot=False, radius=0, custom=True))
+    items.append(_text("Title", "The route:", 0, 805, 1080, size=64, **WHITE_TEXT))
+    items.append(_text("Caption", "We hired the bikes for four hours so cycled half around, and then back.",
+                       140, 1585, 800, family=FONT_MD, size=38, **WHITE_TEXT))
+    add("route-map", "Route with map (4 photos)", items)
+
+    # 2. six photos in a zig-zag with place labels, travel times and arrows
+    order = [(0, 0), (1, 0), (1, 1), (0, 1), (0, 2), (1, 2)]
+    items = [_photo("Photo %d" % (n + 1), col * 540, row * 640, 540, 640) for n, (col, row) in enumerate(order)]
+    for n, (col, row) in enumerate(order):
+        x, y = col * 540 + 36, row * 640 + 200
+        items.append(_text("Place %d" % (n + 1), "City, Country", x, y, 468, size=46, align="left", color="#ff111111",
+                           box=True, box_color="#ffffffff", box_radius=25))
+        items.append(_text("Travel %d" % (n + 1), "3 hour train", x, y + 104, 468, size=50, align="left", **WHITE_TEXT))
+    for cx, cy, rot in ((540, 470, 0), (828, 700, 90), (540, 1090, 180), (270, 1285, 90), (540, 1770, 0)):
+        items.append(_arrow(cx, cy, rot))
+    add("city-hop", "City-hop route (6 photos)", items)
+
+    # 3. one photo: video title (white, slightly curved), destination (gold) and place line
+    items = [_photo("Background photo", 0, 0, 1080, 1920)]
+    items.append(_text("Title", "Title of video goes here", 60, 180, 960, size=60, curve=25, **WHITE_TEXT))
+    items.append(_text("Destination", "Destination", 60, 300, 960, size=128, **GOLD_TEXT))
+    items.append(_text("Place", "City, Country", 60, 500, 960, family=FONT_SB, size=54, **dict(WHITE_TEXT, color="#fffffef0")))
+    add("destination", "Destination title", items)
+
+    # 4. one photo: country name in gold with a white line under it
+    items = [_photo("Background photo", 0, 0, 1080, 1920)]
+    items.append(_text("Country", "COUNTRY", 60, 240, 960, size=190, spacing=3, **GOLD_TEXT))
+    items.append(_text("Subtitle", "Title goes here", 60, 520, 960, family=FONT_SB, size=64, **WHITE_TEXT))
+    add("country", "Country title", items)
+    return templates
+
+
+def fill_scene(scene, page):
+    """Create the items of a page dict inside a scene."""
+    scene.set_background(page.get("bg", "#ffffff"))
+    for z, data in enumerate(page.get("items", [])):
+        item = item_from_dict(data)
+        if item is not None:
+            item.setZValue(z)
+            scene.addItem(item)
+
+
+def text_thumb_pixmap(style, sample, store):
+    """A small card picture of a text style on a grey background (used by the text galleries)."""
+    scene = PageScene(220, 108, store)
+    scene.set_background("#4a4f58")
+    item = TextItem(200, sample)
+    factor = 44.0 / max(8.0, float(style.get("size", TEXT_DEFAULTS["size"])))
+    scaled = dict(style)
+    scaled.update(size=44, align="center",
+                  outline_width=style.get("outline_width", 0) * factor,
+                  shadow_dist=style.get("shadow_dist", TEXT_DEFAULTS["shadow_dist"]) * factor,
+                  shadow_blur=style.get("shadow_blur", 0) * factor,
+                  spacing=style.get("spacing", 0) * factor)
+    item.apply_style(scaled)
+    item.set_text(sample)
+    item.setPos(10, max(2.0, (108 - item.h) / 2))
+    scene.addItem(item)
+    pixmap = QtGui.QPixmap.fromImage(render_scene(scene))
+    scene.deleteLater()
+    return pixmap
+
+
+def scaled_text_style(style, builtin, width):
+    """Built-in styles are drawn for a 1080 px canvas; scale them to a canvas `width` pixels wide."""
+    style = dict(style)
+    if builtin:
+        factor = width / 1080.0
+        for key in ("size", "outline_width", "shadow_dist", "shadow_blur", "spacing"):
+            if key in style:
+                style[key] = style[key] * factor
+    return style
+
+
+def render_text_overlay(style, text, builtin, width, path):
+    """Save `text` in `style` as a transparent PNG sized to the text (for use as a title clip)."""
+    scene = PageScene(10, 10, ImageStore())
+    item = TextItem(width * 0.8, text)
+    item.apply_style(scaled_text_style(style, builtin, width))
+    item.set_text(text)
+    margin = int(item.extra_margin()) + 8
+    scene.set_canvas_size(int(item.w) + 2 * margin, int(item.h) + 2 * margin)
+    scene.set_background("#00000000")
+    item.setPos(margin, margin)
+    scene.addItem(item)
+    image = render_scene(scene, 1.0, transparent=True)
+    scene.deleteLater()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return image.save(path, "PNG")
+
+
+def render_scene(scene, scale=1.0, thumbnail=False, transparent=False):
+    """Render the canvas area of a scene to a QImage."""
+    was_exporting = scene.exporting
+    scene.exporting = not thumbnail     # previews keep the empty-slot blocks
+    scene.thumbnail = thumbnail
+    selected = scene.selectedItems()
+    scene.clearSelection()
+    width, height = int(scene.canvas.width() * scale), int(scene.canvas.height() * scale)
+    image = QtGui.QImage(max(width, 1), max(height, 1),
+                         QtGui.QImage.Format_ARGB32_Premultiplied if transparent else QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor(0, 0, 0, 0) if transparent else QtGui.QColor("#ffffff"))
+    painter = QtGui.QPainter(image)
+    painter.setRenderHints(QtGui.QPainter.Antialiasing | QtGui.QPainter.SmoothPixmapTransform
+                           | QtGui.QPainter.TextAntialiasing)
+    scene.render(painter, QtCore.QRectF(0, 0, width, height), scene.canvas)
+    painter.end()
+    scene.exporting = was_exporting
+    scene.thumbnail = False
+    for item in selected:
+        item.setSelected(True)
+    return image
+
+
+class ColorButton(QtWidgets.QPushButton):
+    changed = pyqtSignal(QtGui.QColor)
+
+    def __init__(self, color="#ffffff", parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(56)
+        self._color = QtGui.QColor(color)
+        self._paint()
+        self.clicked.connect(self._pick)
+
+    def color(self):
+        return QtGui.QColor(self._color)
+
+    def set_color(self, color):
+        self._color = QtGui.QColor(color)
+        self._paint()
+
+    def _paint(self):
+        self.setStyleSheet("QPushButton { background-color: %s; border: 1px solid #888; min-height: 20px; }"
+                           % self._color.name())
+
+    def _pick(self):
+        color = QtWidgets.QColorDialog.getColor(self._color, self, "Choose colour")
+        if color.isValid():
+            self.set_color(color)
+            self.changed.emit(color)
+
+
+class LibraryList(QtWidgets.QListWidget):
+    """A list of picture cards that can be dragged onto the canvas (the data is the picture key)."""
+    MIME = "application/x-openshot-thumb-key"
+
+    def mimeTypes(self):
+        return [self.MIME]
+
+    def mimeData(self, items):
+        data = QtCore.QMimeData()
+        keys = [i.data(Qt.UserRole) for i in items if isinstance(i.data(Qt.UserRole), str)]
+        data.setData(self.MIME, "\n".join(keys).encode("utf-8"))
+        return data
+
+
+class TextEditDialog(QtWidgets.QDialog):
+    """Edit a text layer's words. Cancel is on the left and OK on the right."""
+
+    def __init__(self, parent, title, text):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(420, 240)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addWidget(QtWidgets.QLabel("Text"))
+        self.edit = QtWidgets.QPlainTextEdit()
+        self.edit.setPlainText(text)
+        self.edit.selectAll()
+        layout.addWidget(self.edit, 1)
+        row = QtWidgets.QHBoxLayout()
+        row.addStretch(1)
+        cancel = QtWidgets.QPushButton("Cancel")
+        ok = QtWidgets.QPushButton("OK")
+        ok.setDefault(True)
+        cancel.clicked.connect(self.reject)
+        ok.clicked.connect(self.accept)
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        layout.addLayout(row)
+
+    @staticmethod
+    def get_text(parent, title, text):
+        dialog = TextEditDialog(parent, title, text)
+        accepted = dialog.exec_() == QtWidgets.QDialog.Accepted
+        return dialog.edit.toPlainText(), accepted
+
+
+class CanvasView(QtWidgets.QGraphicsView):
+    files_dropped = pyqtSignal(list, QtCore.QPointF)
+    keys_dropped = pyqtSignal(list, QtCore.QPointF)
+    delete_pressed = pyqtSignal()
+
+    def __init__(self, scene, parent=None):
+        super().__init__(scene, parent)
+        self.setRenderHints(QtGui.QPainter.Antialiasing | QtGui.QPainter.SmoothPixmapTransform
+                            | QtGui.QPainter.TextAntialiasing)
+        self.setAcceptDrops(True)
+        self.setBackgroundBrush(QtGui.QBrush(QtGui.QColor("#2b2e33")))
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setDragMode(QtWidgets.QGraphicsView.RubberBandDrag)
+
+    def fit(self):
+        scene = self.scene()
+        if scene is None:
+            return
+        self.fitInView(scene.canvas.adjusted(-70, -70, 70, 70), Qt.KeepAspectRatio)
+        scene.zoom = self.transform().m11()
+        scene.sync_overlay()
+        scene.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit()
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key in (Qt.Key_Delete, Qt.Key_Backspace):
+            self.delete_pressed.emit()
+            return
+        step = 10 if event.modifiers() & Qt.ShiftModifier else 1
+        delta = {Qt.Key_Left: (-step, 0), Qt.Key_Right: (step, 0), Qt.Key_Up: (0, -step), Qt.Key_Down: (0, step)}.get(key)
+        if delta and self.scene().selectedItems():
+            for item in self.scene().selectedItems():
+                item.moveBy(*delta)
+            return
+        super().keyPressEvent(event)
+
+    @staticmethod
+    def _accepts(event):
+        mime = event.mimeData()
+        return mime.hasUrls() or mime.hasFormat(LibraryList.MIME)
+
+    def dragEnterEvent(self, event):
+        if self._accepts(event):
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if self._accepts(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        mime = event.mimeData()
+        if mime.hasFormat(LibraryList.MIME):
+            keys = bytes(mime.data(LibraryList.MIME)).decode("utf-8").split("\n")
+            self.keys_dropped.emit([k for k in keys if k], self.mapToScene(event.pos()))
+            event.acceptProposedAction()
+            return
+        paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
+        if paths:
+            self.files_dropped.emit(paths, self.mapToScene(event.pos()))
+            event.acceptProposedAction()
+
+
+class ThumbnailEditor(QtWidgets.QWidget):
+    """Canvas, side panels, layers/properties and the page strip."""
+
+    def __init__(self, main_window=None, parent=None):
+        super().__init__(parent)
+        load_brand_fonts()
+        self.main_window = main_window
+        self.builtin_templates = builtin_canvas_templates()
+        self.store = ImageStore()
+        self.templates = TemplateStore()
+        self.library = []       # picture keys shown as cards in the Photos panel
+        self.text_thumbs = {}
+        self.width_px, self.height_px = CANVAS_PRESETS[0][1], CANVAS_PRESETS[0][2]
+        self.pages = [{"bg": "#ffffff", "items": []}]
+        self.current = 0
+        self.frame_keys = []
+        self._loading = False
+        self._restoring = False
+        self._temp_dir = None
+        self._history = []     # [(state json, page being edited)], newest last
+        self._future = []
+
+        self.scene = PageScene(self.width_px, self.height_px, self.store, self)
+        self.scene.selectionChanged.connect(self._on_selection_changed)
+        self.scene.geometry_changed.connect(self._on_geometry_changed)
+        self.scene.edit_requested.connect(self._edit_item)
+        self.scene.interaction_finished.connect(self.commit)
+        self.scene.swap_requested.connect(self._on_swap)
+        self.scene.context_requested.connect(self._show_item_menu)
+        self.view = CanvasView(self.scene, self)
+        self.view.files_dropped.connect(self._on_files_dropped)
+        self.view.keys_dropped.connect(self._on_keys_dropped)
+        self.view.delete_pressed.connect(self.delete_selected)
+
+        self._thumb_timer = QtCore.QTimer(self)
+        self._thumb_timer.setSingleShot(True)
+        self._thumb_timer.setInterval(350)
+        self._thumb_timer.timeout.connect(self._refresh_current_page_thumb)
+        self._commit_timer = QtCore.QTimer(self)
+        self._commit_timer.setSingleShot(True)
+        self._commit_timer.setInterval(300)
+        self._commit_timer.timeout.connect(self.commit)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.addLayout(self._build_header())
+        body = QtWidgets.QHBoxLayout()
+        body.addWidget(self._build_rail())
+        body.addWidget(self._build_flyout())
+        centre = QtWidgets.QVBoxLayout()
+        centre.addWidget(self.view, 1)
+        centre.addWidget(self._build_pages_strip())
+        body.addLayout(centre, 1)
+        body.addWidget(self._build_side_panel())
+        layout.addLayout(body, 1)
+
+        for label in self.findChildren(QtWidgets.QLabel):
+            label.setWordWrap(True)
+        for keys, slot in ((("Ctrl+Z",), self.undo), (("Ctrl+Y", "Ctrl+Shift+Z"), self.redo)):
+            for key in keys:
+                shortcut = QShortcut(QKeySequence(key), self)
+                shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+                shortcut.activated.connect(slot)
+        self._refresh_pages_list()
+        self._refresh_layers()
+        self._on_selection_changed()
+        self.refresh_templates()
+        self.refresh_text_gallery()
+        self.commit()
+
+    # ------------------------------------------------------------------ UI construction
+    def _build_header(self):
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Canvas"))
+        self.preset_combo = QtWidgets.QComboBox()
+        for name, w, h in CANVAS_PRESETS:
+            self.preset_combo.addItem("%s  (%d x %d)" % (name, w, h), (w, h))
+        self.preset_combo.addItem("Custom size...", None)
+        self.preset_combo.setCurrentIndex(0)
+        self.preset_combo.activated.connect(self._on_preset)
+        row.addWidget(self.preset_combo)
+        self.undo_button = QtWidgets.QPushButton("Undo")
+        self.undo_button.setToolTip("Undo (Ctrl+Z)")
+        self.undo_button.clicked.connect(self.undo)
+        self.redo_button = QtWidgets.QPushButton("Redo")
+        self.redo_button.setToolTip("Redo (Ctrl+Y)")
+        self.redo_button.clicked.connect(self.redo)
+        row.addWidget(self.undo_button)
+        row.addWidget(self.redo_button)
+        self.snap_angle_check = QtWidgets.QCheckBox("Snap angles")
+        self.snap_angle_check.setToolTip("Snap rotation to 0, 90, 180 and 270 degrees. Hold Shift while rotating for 15 degree steps.")
+        self.snap_angle_check.setChecked(angle_snap.enabled)
+        self.snap_angle_check.toggled.connect(angle_snap.set_enabled)
+        angle_snap.add_listener(self._on_angle_snap)
+        row.addWidget(self.snap_angle_check)
+        row.addStretch(1)
+        for text, slot in (("Open design...", self.open_design), ("Save design...", self.save_design)):
+            button = QtWidgets.QPushButton(text)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        zones = QtWidgets.QToolButton()
+        zones.setText("Safe zones")
+        zones.setToolTip("Show where TikTok, Instagram and YouTube cover a post with their buttons, name and caption")
+        zones.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        zones.setMenu(safe_zones.build_menu(zones))
+        row.addWidget(zones)
+        safe_zones.add_listener(self.scene.update)
+        export = QtWidgets.QToolButton()
+        export.setText("Export")
+        export.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        menu = QtWidgets.QMenu(export)
+        menu.addAction("This page as image...", self.export_page)
+        menu.addAction("All pages as images...", self.export_all_images)
+        menu.addAction("All pages as one PDF...", self.export_pdf)
+        export.setMenu(menu)
+        row.addWidget(export)
+        return row
+
+    def _on_angle_snap(self, on):
+        self.scene.angle_snap = bool(on)
+        if self.snap_angle_check.isChecked() != bool(on):
+            self.snap_angle_check.setChecked(bool(on))
+
+    def _build_rail(self):
+        rail = QtWidgets.QWidget()
+        rail.setFixedWidth(74)
+        col = QtWidgets.QVBoxLayout(rail)
+        col.setContentsMargins(0, 0, 0, 0)
+        self.rail_group = QtWidgets.QButtonGroup(self)
+        self.rail_group.setExclusive(True)
+        self._rail_names = ["Layouts", "Photos", "Frames", "Text", "Shapes", "Templates"]
+        for index, name in enumerate(self._rail_names):
+            button = QtWidgets.QToolButton()
+            button.setText(name)
+            button.setCheckable(True)
+            button.setMinimumHeight(40)
+            button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+            self.rail_group.addButton(button, index)
+            col.addWidget(button)
+        col.addStretch(1)
+        self.rail_group.button(0).setChecked(True)
+        self.rail_group.buttonClicked[int].connect(self._on_rail)
+        return rail
+
+    def _build_flyout(self):
+        self.flyout = QtWidgets.QStackedWidget()
+        self.flyout.setFixedWidth(250)
+        self.flyout.addWidget(self._panel_layouts())
+        self.flyout.addWidget(self._panel_photos())
+        self.flyout.addWidget(self._panel_frames())
+        self.flyout.addWidget(self._panel_text())
+        self.flyout.addWidget(self._panel_shapes())
+        self.flyout.addWidget(self._panel_templates())
+        return self.flyout
+
+    @staticmethod
+    def _icon_list(icon_size):
+        widget = QtWidgets.QListWidget()
+        widget.setViewMode(QtWidgets.QListView.IconMode)
+        widget.setIconSize(QtCore.QSize(*icon_size))
+        widget.setResizeMode(QtWidgets.QListView.Adjust)
+        widget.setMovement(QtWidgets.QListView.Static)
+        widget.setWordWrap(True)
+        widget.setSpacing(4)
+        return widget
+
+    @staticmethod
+    def _card_list(icon_size, drag=False):
+        """A list of picture cards: a thumbnail with its name underneath."""
+        widget = LibraryList()
+        widget.setViewMode(QtWidgets.QListView.IconMode)
+        widget.setIconSize(QtCore.QSize(*icon_size))
+        widget.setGridSize(QtCore.QSize(icon_size[0] + 14, icon_size[1] + 36))
+        widget.setResizeMode(QtWidgets.QListView.Adjust)
+        widget.setMovement(QtWidgets.QListView.Static)
+        widget.setWordWrap(True)
+        widget.setTextElideMode(Qt.ElideMiddle)
+        widget.setSpacing(2)
+        widget.setContextMenuPolicy(Qt.CustomContextMenu)
+        if drag:
+            widget.setDragEnabled(True)
+            widget.setDragDropMode(QtWidgets.QAbstractItemView.DragOnly)
+            widget.setDefaultDropAction(Qt.CopyAction)
+        return widget
+
+    def _panel_layouts(self):
+        panel = QtWidgets.QWidget()
+        col = QtWidgets.QVBoxLayout(panel)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.addWidget(QtWidgets.QLabel("Collage layouts. Pick one to arrange the photos on this page."))
+        form = QtWidgets.QFormLayout()
+        self.margin_spin = QtWidgets.QSpinBox()
+        self.margin_spin.setRange(0, 400)
+        self.margin_spin.setValue(30)
+        self.gap_spin = QtWidgets.QSpinBox()
+        self.gap_spin.setRange(0, 200)
+        self.gap_spin.setValue(16)
+        form.addRow("Margin", self.margin_spin)
+        form.addRow("Gap", self.gap_spin)
+        col.addLayout(form)
+        self.layout_list = self._icon_list((72, 72))
+        for name, cells in LAYOUTS:
+            item = QtWidgets.QListWidgetItem(QtGui.QIcon(self._layout_icon(cells)), name)
+            self.layout_list.addItem(item)
+        self.layout_list.itemClicked.connect(lambda item: self.apply_layout(self.layout_list.row(item)))
+        col.addWidget(self.layout_list, 1)
+        return panel
+
+    def _panel_templates(self):
+        panel = QtWidgets.QWidget()
+        col = QtWidgets.QVBoxLayout(panel)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.addWidget(QtWidgets.QLabel("Click a template to use it on this page. The ones you save are shared by all projects. Right-click one to rename or delete it."))
+        self.template_list = self._card_list((92, 92))
+        self.template_list.itemClicked.connect(lambda item: self.apply_canvas_template(item.data(Qt.UserRole)))
+        self.template_list.customContextMenuRequested.connect(self._template_menu)
+        col.addWidget(self.template_list, 1)
+        save = QtWidgets.QPushButton("Save this page as template...")
+        save.clicked.connect(self.save_canvas_template)
+        col.addWidget(save)
+        return panel
+
+    @staticmethod
+    def _layout_icon(cells, size=72):
+        pixmap = QtGui.QPixmap(size, size)
+        pixmap.fill(Qt.transparent)
+        painter = QtGui.QPainter(pixmap)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#888"), 1))
+        painter.setBrush(QtGui.QColor("#2a82da"))
+        for rect in layout_rects(cells, size - 4, size - 4, 2, 3):
+            painter.drawRect(rect.translated(2, 2))
+        painter.end()
+        return pixmap
+
+    def _panel_photos(self):
+        panel = QtWidgets.QWidget()
+        col = QtWidgets.QVBoxLayout(panel)
+        col.setContentsMargins(0, 0, 0, 0)
+        add = QtWidgets.QPushButton("Add photos from computer...")
+        add.clicked.connect(self.add_photos_dialog)
+        col.addWidget(add)
+        col.addWidget(QtWidgets.QLabel("From your project. Click a photo to use it, or drag it onto the canvas."))
+        self.library_list = self._card_list((92, 92), drag=True)
+        self.library_list.itemClicked.connect(lambda item: self.use_image(item.data(Qt.UserRole)))
+        self.library_list.customContextMenuRequested.connect(self._library_menu)
+        col.addWidget(self.library_list, 1)
+        refresh = QtWidgets.QPushButton("Refresh from project")
+        refresh.clicked.connect(self.refresh_project_images)
+        col.addWidget(refresh)
+        return panel
+
+    def _panel_frames(self):
+        panel = QtWidgets.QWidget()
+        col = QtWidgets.QVBoxLayout(panel)
+        col.setContentsMargins(0, 0, 0, 0)
+        grab = QtWidgets.QPushButton("Grab current frame")
+        grab.clicked.connect(self.grab_current_frame)
+        sample = QtWidgets.QPushButton("Sample frames across the timeline")
+        sample.clicked.connect(self.sample_timeline)
+        col.addWidget(grab)
+        col.addWidget(sample)
+        col.addWidget(QtWidgets.QLabel("Click a frame to use it:"))
+        self.frames_list = self._card_list((96, 54), drag=True)
+        self.frames_list.itemClicked.connect(lambda item: self.use_image(item.data(Qt.UserRole)))
+        col.addWidget(self.frames_list, 1)
+        return panel
+
+    def _panel_text(self):
+        panel = QtWidgets.QWidget()
+        col = QtWidgets.QVBoxLayout(panel)
+        col.setContentsMargins(0, 0, 0, 0)
+        row = QtWidgets.QHBoxLayout()
+        for label, size, text in (("Heading", 110, "Heading"), ("Subhead", 64, "Subheading"), ("Body", 36, "Body text")):
+            button = QtWidgets.QPushButton(label)
+            button.setToolTip("Add " + label.lower() + " text")
+            button.clicked.connect(lambda _=False, s=size, t=text: self.add_text(t, s))
+            row.addWidget(button)
+        col.addLayout(row)
+        self.text_search = QtWidgets.QLineEdit()
+        self.text_search.setPlaceholderText("Search text styles...")
+        self.text_search.setClearButtonEnabled(True)
+        self.text_search.textChanged.connect(lambda _t: self.refresh_text_gallery())
+        col.addWidget(self.text_search)
+        self.text_filter = QtWidgets.QComboBox()
+        self.text_filter.addItems(["All styles", "Recently used", "My saved styles"])
+        self.text_filter.currentIndexChanged.connect(lambda _i: self.refresh_text_gallery())
+        col.addWidget(self.text_filter)
+        self.text_gallery = self._card_list((100, 54))
+        self.text_gallery.itemClicked.connect(lambda item: self.add_text_style(item.data(Qt.UserRole)))
+        self.text_gallery.customContextMenuRequested.connect(self._text_style_menu)
+        col.addWidget(self.text_gallery, 1)
+        self.save_style_button = QtWidgets.QPushButton("Save selected text as style...")
+        self.save_style_button.clicked.connect(self.save_text_style)
+        col.addWidget(self.save_style_button)
+        col.addWidget(QtWidgets.QLabel("Double-click text on the canvas to edit it."))
+        return panel
+
+    def _panel_shapes(self):
+        panel = QtWidgets.QWidget()
+        col = QtWidgets.QVBoxLayout(panel)
+        col.setContentsMargins(0, 0, 0, 0)
+        for label, radius, ellipse, arrow in (("Rectangle", 0, False, False), ("Rounded rectangle", 40, False, False),
+                                              ("Circle", 0, True, False), ("Arrow", 0, False, True)):
+            button = QtWidgets.QPushButton(label)
+            button.clicked.connect(lambda _=False, r=radius, e=ellipse, a=arrow: self.add_shape(r, e, a))
+            col.addWidget(button)
+        col.addStretch(1)
+        return panel
+
+    def _build_pages_strip(self):
+        strip = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(strip)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.pages_list = QtWidgets.QListWidget()
+        self.pages_list.setViewMode(QtWidgets.QListView.IconMode)
+        self.pages_list.setFlow(QtWidgets.QListView.LeftToRight)
+        self.pages_list.setWrapping(False)
+        self.pages_list.setIconSize(QtCore.QSize(72, 72))
+        self.pages_list.setMovement(QtWidgets.QListView.Static)
+        self.pages_list.setFixedHeight(108)
+        self.pages_list.currentRowChanged.connect(self.goto_page)
+        row.addWidget(self.pages_list, 1)
+        col = QtWidgets.QVBoxLayout()
+        for text, slot in (("Add page", self.add_page), ("Duplicate", self.duplicate_page),
+                           ("Delete page", self.delete_page)):
+            button = QtWidgets.QPushButton(text)
+            button.clicked.connect(slot)
+            col.addWidget(button)
+        row.addLayout(col)
+        return strip
+
+    def _build_side_panel(self):
+        side = QtWidgets.QWidget()
+        side.setFixedWidth(260)
+        col = QtWidgets.QVBoxLayout(side)
+        col.setContentsMargins(0, 0, 0, 0)
+
+        col.addWidget(QtWidgets.QLabel("Layers"))
+        self.layers_list = QtWidgets.QListWidget()
+        self.layers_list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.layers_list.itemSelectionChanged.connect(self._on_layer_selection)
+        self.layers_list.itemChanged.connect(self._on_layer_toggled)
+        self.layers_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.layers_list.customContextMenuRequested.connect(self._layers_menu)
+        col.addWidget(self.layers_list, 1)
+        buttons = QtWidgets.QHBoxLayout()
+        for text, slot in (("Up", lambda: self.move_layer(1)), ("Down", lambda: self.move_layer(-1)),
+                           ("Copy", self.duplicate_selected), ("Delete", self.delete_selected)):
+            button = QtWidgets.QPushButton(text)
+            button.clicked.connect(lambda _=False, s=slot: s())
+            buttons.addWidget(button)
+        col.addLayout(buttons)
+
+        col.addWidget(QtWidgets.QLabel("Properties"))
+        self.props_stack = QtWidgets.QStackedWidget()
+        self._build_properties()
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setWidget(self.props_stack)
+        col.addWidget(scroll, 3)
+        return side
+
+    def _spin(self, low, high, slot, step=1):
+        spin = QtWidgets.QSpinBox()
+        spin.setRange(low, high)
+        spin.setSingleStep(step)
+        spin.valueChanged.connect(lambda _=0: None if self._loading else slot())
+        return spin
+
+    def _build_properties(self):
+        # page 0: nothing selected -> page background
+        page = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(page)
+        self.page_bg_button = ColorButton("#ffffff")
+        self.page_bg_button.changed.connect(self._on_page_bg)
+        form.addRow("Page colour", self.page_bg_button)
+        form.addRow(QtWidgets.QLabel("Select something on the canvas to edit it."))
+        self.props_stack.addWidget(page)
+
+        # page 1: selected item
+        item_page = QtWidgets.QWidget()
+        outer = QtWidgets.QVBoxLayout(item_page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.multi_label = QtWidgets.QLabel()
+        self.multi_label.hide()
+        outer.addWidget(self.multi_label)
+        common = QtWidgets.QFormLayout()
+        self.x_spin = self._spin(-5000, 10000, self._apply_common)
+        self.y_spin = self._spin(-5000, 10000, self._apply_common)
+        self.w_spin = self._spin(10, 10000, self._apply_common)
+        self.h_spin = self._spin(10, 10000, self._apply_common)
+        self.rot_spin = self._spin(-180, 180, self._apply_common)
+        self.opacity_spin = self._spin(0, 100, self._apply_common)
+        for label, spin in (("X", self.x_spin), ("Y", self.y_spin), ("Width", self.w_spin),
+                            ("Height", self.h_spin), ("Rotation", self.rot_spin), ("Opacity %", self.opacity_spin)):
+            common.addRow(label, spin)
+        self.kind_stack = QtWidgets.QStackedWidget()
+        outer.addWidget(self.kind_stack)
+        outer.addLayout(common)
+        outer.addStretch(1)
+        self.kind_stack.addWidget(self._image_props())
+        self.kind_stack.addWidget(self._text_props())
+        self.kind_stack.addWidget(self._shape_props())
+        self._size_to_current(self.kind_stack)
+        self.props_stack.addWidget(item_page)
+
+    @staticmethod
+    def _size_to_current(stack):
+        """Make a stacked widget only as tall as the page being shown."""
+        def update(index):
+            for i in range(stack.count()):
+                stack.widget(i).setSizePolicy(QtWidgets.QSizePolicy.Preferred,
+                                              QtWidgets.QSizePolicy.Preferred if i == index else QtWidgets.QSizePolicy.Ignored)
+            stack.updateGeometry()
+        stack.currentChanged.connect(update)
+        update(stack.currentIndex())
+
+    def _image_props(self):
+        widget = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(widget)
+        self.zoom_spin = QtWidgets.QDoubleSpinBox()
+        self.zoom_spin.setRange(1.0, 5.0)
+        self.zoom_spin.setSingleStep(0.1)
+        self.zoom_spin.valueChanged.connect(lambda _=0: None if self._loading else self._apply_image())
+        self.fx_slider = QtWidgets.QSlider(Qt.Horizontal)
+        self.fy_slider = QtWidgets.QSlider(Qt.Horizontal)
+        for slider in (self.fx_slider, self.fy_slider):
+            slider.setRange(0, 100)
+            slider.valueChanged.connect(lambda _=0: None if self._loading else self._apply_image())
+        self.img_radius_spin = self._spin(0, 1000, self._apply_image)
+        replace = QtWidgets.QPushButton("Replace photo...")
+        replace.clicked.connect(self.replace_selected_photo)
+        clear = QtWidgets.QPushButton("Empty this slot")
+        clear.clicked.connect(self.clear_selected_photo)
+        form.addRow("Zoom", self.zoom_spin)
+        form.addRow("Shift left/right", self.fx_slider)
+        form.addRow("Shift up/down", self.fy_slider)
+        form.addRow("Corner radius", self.img_radius_spin)
+        form.addRow(replace)
+        form.addRow(clear)
+        return widget
+
+    def _text_props(self):
+        widget = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(widget)
+        edit = QtWidgets.QPushButton("Edit text...")
+        edit.clicked.connect(lambda: self._edit_item(self.single_item()))
+        self.font_combo = QtWidgets.QFontComboBox()
+        self.font_combo.currentFontChanged.connect(lambda _=None: None if self._loading else self._apply_text())
+        self.size_spin = self._spin(8, 600, self._apply_text)
+        self.bold_check = QtWidgets.QCheckBox("Bold")
+        self.italic_check = QtWidgets.QCheckBox("Italic")
+        self.align_combo = QtWidgets.QComboBox()
+        self.align_combo.addItems(["left", "center", "right"])
+        self.align_combo.currentIndexChanged.connect(lambda _=0: None if self._loading else self._apply_text())
+        self.text_color = ColorButton("#ffffff")
+        self.color2_button = ColorButton("#ffa200")
+        self.gradient_check = QtWidgets.QCheckBox("Gradient to")
+        self.outline_color = ColorButton("#000000")
+        self.outline_spin = self._spin(0, 60, self._apply_text)
+        self.shadow_check = QtWidgets.QCheckBox("Shadow")
+        self.shadow_color_button = ColorButton("#000000")
+        self.shadow_spin = self._spin(0, 80, self._apply_text)
+        self.shadow_blur_spin = self._spin(0, 60, self._apply_text)
+        self.curve_spin = self._spin(-100, 100, self._apply_text)
+        self.spacing_spin = self._spin(-20, 100, self._apply_text)
+        self.box_check = QtWidgets.QCheckBox("Box behind")
+        self.box_color_button = ColorButton("#e5252a")
+        self.box_radius_spin = self._spin(0, 100, self._apply_text)
+        for check in (self.bold_check, self.italic_check, self.gradient_check, self.shadow_check, self.box_check):
+            check.toggled.connect(lambda _=False: None if self._loading else self._apply_text())
+        for button in (self.text_color, self.color2_button, self.outline_color, self.shadow_color_button,
+                       self.box_color_button):
+            button.changed.connect(lambda _c: self._apply_text())
+
+        def pair(first, second):
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(first)
+            row.addWidget(second)
+            return row
+
+        form.addRow(edit)
+        form.addRow("Font", self.font_combo)
+        form.addRow("Size", self.size_spin)
+        form.addRow(pair(self.bold_check, self.italic_check))
+        form.addRow("Align", self.align_combo)
+        form.addRow("Colour", self.text_color)
+        form.addRow(pair(self.gradient_check, self.color2_button))
+        form.addRow("Outline colour", self.outline_color)
+        form.addRow("Outline width", self.outline_spin)
+        form.addRow(pair(self.shadow_check, self.shadow_color_button))
+        form.addRow("Shadow distance", self.shadow_spin)
+        form.addRow("Shadow softness", self.shadow_blur_spin)
+        form.addRow("Curve", self.curve_spin)
+        form.addRow("Letter spacing", self.spacing_spin)
+        form.addRow(pair(self.box_check, self.box_color_button))
+        form.addRow("Box roundness", self.box_radius_spin)
+        return widget
+
+    def _shape_props(self):
+        widget = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(widget)
+        self.shape_color = ColorButton("#2a82da")
+        self.shape_color.changed.connect(lambda _c: self._apply_shape())
+        self.shape_radius_spin = self._spin(0, 1000, self._apply_shape)
+        self.ellipse_check = QtWidgets.QCheckBox("Circle / ellipse")
+        self.ellipse_check.toggled.connect(lambda _=False: None if self._loading else self._apply_shape())
+        self.arrow_check = QtWidgets.QCheckBox("Arrow (points right; rotate it)")
+        self.arrow_check.toggled.connect(lambda _=False: None if self._loading else self._apply_shape())
+        form.addRow("Colour", self.shape_color)
+        form.addRow("Corner radius", self.shape_radius_spin)
+        form.addRow(self.ellipse_check)
+        form.addRow(self.arrow_check)
+        return widget
+
+    # ------------------------------------------------------------------ canvas size
+    def _on_preset(self, index):
+        size = self.preset_combo.itemData(index)
+        if size is None:
+            width, ok = QtWidgets.QInputDialog.getInt(self, "Custom size", "Width (px)", self.width_px, 100, 8000)
+            if not ok:
+                return
+            height, ok = QtWidgets.QInputDialog.getInt(self, "Custom size", "Height (px)", self.height_px, 100, 8000)
+            if not ok:
+                return
+            size = (width, height)
+        self.set_canvas_size(*size)
+
+    def set_canvas_size(self, width, height):
+        self.width_px, self.height_px = int(width), int(height)
+        self.scene.set_canvas_size(self.width_px, self.height_px)
+        self.view.fit()
+        self._schedule_thumb()
+        self._changed(True)
+
+    # ------------------------------------------------------------------ undo / redo
+    def _state_key(self):
+        self.snapshot_page()
+        return json.dumps({"pages": self.pages, "w": self.width_px, "h": self.height_px}, sort_keys=True)
+
+    def _changed(self, immediate=False):
+        """Something changed: record it now, or shortly (so a run of spin-box steps is one undo)."""
+        if self._restoring or self.scene.interacting:
+            return
+        if immediate:
+            self.commit()
+        else:
+            self._commit_timer.start()
+
+    def commit(self):
+        """Record the design as a new undo step if it differs from the last one."""
+        self._commit_timer.stop()
+        if self._restoring:
+            return
+        key = self._state_key()
+        if self._history and self._history[-1][0] == key:
+            return
+        self._history.append((key, self.current))
+        del self._history[:-HISTORY_LIMIT]
+        self._future.clear()
+        self._update_history_buttons()
+
+    def _reset_history(self):
+        self._commit_timer.stop()
+        self._history, self._future = [], []
+        self.commit()
+
+    def _update_history_buttons(self):
+        self.undo_button.setEnabled(len(self._history) > 1)
+        self.redo_button.setEnabled(bool(self._future))
+
+    def undo(self):
+        self.commit()    # fold in anything still waiting to be recorded
+        if len(self._history) < 2:
+            return
+        undone = self._history.pop()
+        self._future.append(undone)
+        self._restore(self._history[-1][0], undone[1])
+
+    def redo(self):
+        if not self._future:
+            return
+        state = self._future.pop()
+        self._history.append(state)
+        self._restore(*state)
+
+    def _restore(self, key, page):
+        data = json.loads(key)
+        self._restoring = True
+        try:
+            self.pages = data["pages"]
+            resized = (data["w"], data["h"]) != (self.width_px, self.height_px)
+            self.width_px, self.height_px = data["w"], data["h"]
+            if resized:
+                self.scene.set_canvas_size(self.width_px, self.height_px)
+                self.view.fit()
+                self._sync_preset_combo()
+            self._load_page(max(0, min(page, len(self.pages) - 1)))
+            self._refresh_pages_list()
+        finally:
+            self._restoring = False
+        self._update_history_buttons()
+
+    def _sync_preset_combo(self):
+        index = self.preset_combo.count() - 1    # "Custom size..."
+        for row in range(index):
+            if self.preset_combo.itemData(row) == (self.width_px, self.height_px):
+                index = row
+                break
+        self.preset_combo.setCurrentIndex(index)
+
+    def _on_swap(self, dragged, target, start_pos):
+        """A photo slot was dropped on another: trade their pictures and send the dragged frame home."""
+        for attr in ("key", "zoom", "focus_x", "focus_y"):
+            mine, theirs = getattr(dragged, attr), getattr(target, attr)
+            setattr(dragged, attr, theirs)
+            setattr(target, attr, mine)
+        self._retitle(dragged, False)
+        self._retitle(target, False)
+        self._refresh_layers()
+        dragged.setPos(start_pos)
+        dragged.update()
+        target.update()
+        self.scene.clearSelection()
+        target.setSelected(True)
+        self._schedule_thumb()
+        self._changed(True)
+
+    # ------------------------------------------------------------------ pages ("catalog")
+    def snapshot_page(self):
+        self.pages[self.current] = {
+            "bg": self.scene.background_color(),
+            "items": [item.to_dict() for item in self.scene.content_items()],
+        }
+
+    def _load_page(self, index):
+        self.scene.clearSelection()
+        for item in self.scene.content_items():
+            self.scene.removeItem(item)
+        fill_scene(self.scene, self.pages[index])
+        self.current = index
+        self._refresh_layers()
+        self._on_selection_changed()
+
+    def goto_page(self, index):
+        if index < 0 or index == self.current or index >= len(self.pages):
+            return
+        self.snapshot_page()
+        self._load_page(index)
+
+    def add_page(self):
+        self.snapshot_page()
+        self.pages.insert(self.current + 1, {"bg": self.pages[self.current]["bg"], "items": []})
+        self._load_page(self.current + 1)
+        self._refresh_pages_list()
+        self._changed(True)
+
+    def duplicate_page(self):
+        self.snapshot_page()
+        copy = json.loads(json.dumps(self.pages[self.current]))
+        self.pages.insert(self.current + 1, copy)
+        self._load_page(self.current + 1)
+        self._refresh_pages_list()
+        self._changed(True)
+
+    def delete_page(self):
+        if len(self.pages) == 1:
+            self.pages[0] = {"bg": "#ffffff", "items": []}
+            self._load_page(0)
+        else:
+            del self.pages[self.current]
+            self._load_page(min(self.current, len(self.pages) - 1))
+        self._refresh_pages_list()
+        self._changed(True)
+
+    def _refresh_pages_list(self):
+        self.snapshot_page()
+        self.pages_list.blockSignals(True)
+        self.pages_list.clear()
+        for index in range(len(self.pages)):
+            item = QtWidgets.QListWidgetItem("Page %d" % (index + 1))
+            item.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(self._page_image(index, 72))))
+            self.pages_list.addItem(item)
+        self.pages_list.setCurrentRow(self.current)
+        self.pages_list.blockSignals(False)
+
+    def _page_image(self, index, max_side):
+        scene = PageScene(self.width_px, self.height_px, self.store)
+        fill_scene(scene, self.pages[index])
+        scale = max_side / float(max(self.width_px, self.height_px))
+        image = render_scene(scene, scale)
+        scene.deleteLater()
+        return image
+
+    def _schedule_thumb(self):
+        self._thumb_timer.start()
+
+    def _refresh_current_page_thumb(self):
+        row = self.pages_list.item(self.current)
+        if row is not None:
+            row.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(render_scene(
+                self.scene, 72.0 / max(self.width_px, self.height_px)))))
+
+    # ------------------------------------------------------------------ adding content
+    def single_item(self):
+        selected = [i for i in self.scene.selectedItems() if isinstance(i, BoxItem)]
+        return selected[0] if len(selected) == 1 else None
+
+    def _add_item(self, item):
+        item.setZValue(max([i.zValue() for i in self.scene.content_items()] + [0]) + 1)
+        self.scene.addItem(item)
+        self.scene.clearSelection()
+        item.setSelected(True)
+        self._refresh_layers()
+        self._schedule_thumb()
+        self._changed(True)
+        return item
+
+    def empty_slots(self):
+        return [i for i in self.scene.content_items() if isinstance(i, ImageItem) and i.key is None]
+
+    def use_image(self, key, at=None):
+        """Put an image into the photo slot under `at`, else the selected empty slot, else the first empty slot,
+        else add it as a new photo."""
+        if key is None:
+            return
+        self._add_library(key)
+        target = None
+        if at is not None:
+            for item in self.scene.items(at):
+                if isinstance(item, ImageItem):
+                    target = item
+                    break
+        if target is None:
+            # An empty selected slot first, then the first empty slot; filled photos are only replaced
+            # by dropping onto them or with "Replace photo".
+            selected = self.single_item()
+            slots = self.empty_slots()
+            if isinstance(selected, ImageItem) and selected.key is None:
+                target = selected
+            elif slots:
+                target = slots[0]
+        if target is not None:
+            target.key = key
+            target.update()
+            self._retitle(target)
+            self._after_change(target, True)
+            return
+        pixmap = self.store.pixmap(key)
+        if pixmap is None:
+            return
+        scale = min(self.width_px * 0.6 / pixmap.width(), self.height_px * 0.6 / pixmap.height(), 1.0)
+        item = ImageItem(pixmap.width() * scale, pixmap.height() * scale, key)
+        item.name = self.store.label(key)
+        item.setPos((self.width_px - item.w) / 2, (self.height_px - item.h) / 2)
+        self._add_item(item)
+
+    def _retitle(self, item, refresh=True):
+        """A photo layer is named after its picture's file, unless the user gave it a name."""
+        if isinstance(item, ImageItem) and not item.name_custom:
+            item.name = self.store.label(item.key) if item.key else "Photo"
+            if refresh:
+                self._refresh_layers()
+
+    # photo library (cards in the Photos panel)
+    def _card_icon(self, key, size=92):
+        image = None
+        if os.path.exists(key):
+            reader = QtGui.QImageReader(key)
+            reader.setAutoTransform(True)
+            source = reader.size()
+            if source.isValid():
+                source.scale(size * 2, size * 2, Qt.KeepAspectRatioByExpanding)
+                reader.setScaledSize(source)
+            image = reader.read()
+        else:
+            image = self.store.images.get(key)
+        if image is None or image.isNull():
+            return QtGui.QIcon()
+        scaled = image.scaled(size * 2, size * 2, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        left, top = (scaled.width() - size * 2) // 2, (scaled.height() - size * 2) // 2
+        return QtGui.QIcon(QtGui.QPixmap.fromImage(scaled.copy(left, top, size * 2, size * 2)))
+
+    def _add_library(self, key):
+        if not key or key in self.library:
+            return
+        self.library.append(key)
+        card = QtWidgets.QListWidgetItem(self.store.label(key))
+        card.setData(Qt.UserRole, key)
+        card.setToolTip(key if os.path.exists(key) else self.store.label(key))
+        card.setIcon(self._card_icon(key))
+        self.library_list.addItem(card)
+
+    def _library_menu(self, pos):
+        card = self.library_list.itemAt(pos)
+        if card is None:
+            return
+        key = card.data(Qt.UserRole)
+        menu = QtWidgets.QMenu(self)
+        menu.addAction("Use on canvas", lambda: self.use_image(key))
+        menu.addAction("Remove from list", lambda: self._remove_library(key))
+        menu.exec_(self.library_list.mapToGlobal(pos))
+
+    def _remove_library(self, key):
+        if key in self.library:
+            self.library.remove(key)
+        for row in range(self.library_list.count()):
+            if self.library_list.item(row).data(Qt.UserRole) == key:
+                self.library_list.takeItem(row)
+                break
+
+    def add_photos_dialog(self):
+        """Photos picked here go to the list in the Photos panel; click one there to put it on the canvas."""
+        paths, _filter = QtWidgets.QFileDialog.getOpenFileNames(self, "Add photos", "", IMAGE_FILTER)
+        for path in paths:
+            if QtGui.QImageReader(path).size().isValid():
+                self._add_library(os.path.normpath(path))
+
+    def _on_files_dropped(self, paths, scene_pos):
+        for path in paths:
+            key = self.store.add_path(path)
+            if key:
+                self.use_image(key, scene_pos)
+
+    def _on_keys_dropped(self, keys, scene_pos):
+        for key in keys:
+            self.use_image(key, scene_pos)
+
+    def add_text(self, text="Your text", size=72):
+        item = TextItem(self.width_px * 0.7, text)
+        item.size = size
+        item.set_text(text)
+        item.setPos(self.width_px * 0.15, self.height_px * 0.4)
+        self._add_item(item)
+
+    def add_shape(self, radius=0, ellipse=False, arrow=False):
+        item = ShapeItem(self.width_px * (0.35 if arrow else 0.4), self.height_px * (0.06 if arrow else 0.25))
+        item.radius = radius
+        item.ellipse = ellipse
+        item.arrow = arrow
+        if arrow:
+            item.color = QtGui.QColor("#ffffff")
+            item.name = "Arrow"
+        item.setPos(self.width_px * 0.3, self.height_px * 0.37)
+        self._add_item(item)
+
+    def apply_layout(self, index):
+        """Arrange the page's photos in a collage layout (existing photos fill the slots in order)."""
+        _name, cells = LAYOUTS[index]
+        photos = [i for i in self.scene.content_items() if isinstance(i, ImageItem)]
+        keys = [p.key for p in photos if p.key]
+        for photo in photos:
+            self.scene.removeItem(photo)
+        rects = layout_rects(cells, self.width_px, self.height_px, self.margin_spin.value(), self.gap_spin.value())
+        for n, rect in enumerate(rects):
+            slot = ImageItem(rect.width(), rect.height(), keys[n] if n < len(keys) else None)
+            slot.name = "Photo %d" % (n + 1)
+            slot.slot = True
+            if slot.key:
+                self._retitle(slot, False)
+            slot.setPos(rect.x(), rect.y())
+            slot.setZValue(-1000 + n)
+            self.scene.addItem(slot)
+        # Extra photos that don't fit the layout are kept as free photos on top
+        for key in keys[len(rects):]:
+            self.use_image(key)
+        self._refresh_layers()
+        self._schedule_thumb()
+        self._changed(True)
+
+    # ------------------------------------------------------------------ text styles (shared by all projects)
+    def _text_style_entries(self):
+        """(id, name, tags, style, sample, is_user) for the cards that match the filter and search."""
+        entries = [(p["id"], p["name"], p["tags"], p["style"], p["sample"], False) for p in TEXT_PRESETS]
+        entries += [(e["id"], e["name"], "", e["style"], e.get("sample", "Aa Text"), True)
+                    for e in self.templates.entries("text")]
+        mode = self.text_filter.currentIndex()
+        if mode == 1:
+            order = self.templates.data["recent_text"]
+            entries = sorted((e for e in entries if e[0] in order), key=lambda e: order.index(e[0]))
+        elif mode == 2:
+            entries = [e for e in entries if e[5]]
+        query = self.text_search.text().strip().lower()
+        if query:
+            entries = [e for e in entries if query in (e[1] + " " + e[2]).lower()]
+        return entries
+
+    def refresh_text_gallery(self):
+        self.text_gallery.clear()
+        for tid, name, _tags, style, sample, is_user in self._text_style_entries():
+            card = QtWidgets.QListWidgetItem(name + (" *" if is_user else ""))
+            card.setIcon(QtGui.QIcon(self._text_thumb(style, sample)))
+            card.setData(Qt.UserRole, tid)
+            self.text_gallery.addItem(card)
+
+    def _text_thumb(self, style, sample):
+        key = json.dumps([style, sample], sort_keys=True)
+        if key not in self.text_thumbs:
+            self.text_thumbs[key] = text_thumb_pixmap(style, sample, self.store)
+        return self.text_thumbs[key]
+
+    def _find_text_style(self, tid):
+        for tid_, name, _tags, style, sample, is_user in self._text_style_entries_all():
+            if tid_ == tid:
+                return style, sample, is_user
+        return None
+
+    def _text_style_entries_all(self):
+        entries = [(p["id"], p["name"], p["tags"], p["style"], p["sample"], False) for p in TEXT_PRESETS]
+        entries += [(e["id"], e["name"], "", e["style"], e.get("sample", "Aa Text"), True)
+                    for e in self.templates.entries("text")]
+        return entries
+
+    def _scaled_style(self, style, builtin):
+        """Built-in styles are drawn for a 1080 px canvas; scale them to this one."""
+        return scaled_text_style(style, builtin, self.width_px)
+
+    def add_text_style(self, tid):
+        found = self._find_text_style(tid)
+        if found is None:
+            return
+        style, sample, is_user = found
+        item = TextItem(self.width_px * 0.8, sample)
+        item.apply_style(self._scaled_style(style, not is_user))
+        item.set_text(sample)
+        item.setPos(self.width_px * 0.1, self.height_px * 0.4)
+        self._add_item(item)
+        self.templates.touch_recent(tid)
+        if self.text_filter.currentIndex() == 1:
+            self.refresh_text_gallery()
+
+    def apply_text_style_to_selected(self, tid):
+        item = self.single_item()
+        found = self._find_text_style(tid)
+        if not isinstance(item, TextItem) or found is None:
+            return
+        style, _sample, is_user = found
+        item.apply_style(self._scaled_style(style, not is_user))
+        item.refit()
+        self._on_selection_changed()
+        self._after_change(item, True)
+        self.templates.touch_recent(tid)
+
+    def save_text_style(self):
+        item = self.single_item()
+        if not isinstance(item, TextItem):
+            return
+        name, ok = QtWidgets.QInputDialog.getText(
+            self, "Save text style", "Style name", text="My style %d" % (len(self.templates.entries("text")) + 1))
+        if ok and name.strip():
+            sample = (item.text.strip().splitlines() or ["Aa Text"])[0][:8] or "Aa Text"
+            self.templates.add("text", {"name": name.strip(), "style": item.style_dict(), "sample": sample})
+            self.refresh_text_gallery()
+
+    def _text_style_menu(self, pos):
+        card = self.text_gallery.itemAt(pos)
+        if card is None:
+            return
+        tid = card.data(Qt.UserRole)
+        is_user = self.templates.get("text", tid) is not None
+        menu = QtWidgets.QMenu(self)
+        menu.addAction("Add as new text", lambda: self.add_text_style(tid))
+        apply = menu.addAction("Apply to selected text", lambda: self.apply_text_style_to_selected(tid))
+        apply.setEnabled(isinstance(self.single_item(), TextItem))
+        if is_user:
+            menu.addSeparator()
+            menu.addAction("Rename...", lambda: self._rename_template("text", tid))
+            menu.addAction("Delete", lambda: self._delete_template("text", tid))
+        menu.exec_(self.text_gallery.mapToGlobal(pos))
+
+    # ------------------------------------------------------------------ canvas templates (shared by all projects)
+    def _canvas_entry(self, tid):
+        return next((t for t in self.builtin_templates if t["id"] == tid), None) or self.templates.get("canvas", tid)
+
+    def refresh_templates(self):
+        self.template_list.clear()
+        for entry in self.builtin_templates + self.templates.entries("canvas"):
+            card = QtWidgets.QListWidgetItem(entry["name"])
+            card.setData(Qt.UserRole, entry["id"])
+            if entry.get("builtin"):
+                scene = PageScene(entry["w"], entry["h"], self.store)
+                fill_scene(scene, entry["page"])
+                icon = QtGui.QPixmap.fromImage(render_scene(scene, 200.0 / max(entry["w"], entry["h"]), thumbnail=True))
+                scene.deleteLater()
+                card.setIcon(QtGui.QIcon(icon))
+            else:
+                image = QtGui.QImage.fromData(base64.b64decode(entry.get("thumb", "")), "PNG")
+                if not image.isNull():
+                    card.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(image)))
+            self.template_list.addItem(card)
+
+    def _template_page(self):
+        """The current page as a reusable template: same layout and text, with the photo slots emptied."""
+        self.snapshot_page()
+        page = json.loads(json.dumps(self.pages[self.current]))
+        for data in page["items"]:
+            if data.get("kind") == "image":
+                data.update(key=None, zoom=1.0, fx=0.5, fy=0.5)
+                if not data.get("name_custom"):
+                    data["name"] = "Photo"
+        return page
+
+    def save_canvas_template(self):
+        name, ok = QtWidgets.QInputDialog.getText(
+            self, "Save template", "Template name", text="My template %d" % (len(self.templates.entries("canvas")) + 1))
+        if not ok or not name.strip():
+            return
+        buffer = QtCore.QBuffer()
+        buffer.open(QtCore.QIODevice.WriteOnly)
+        render_scene(self.scene, 200.0 / max(self.width_px, self.height_px)).save(buffer, "PNG")
+        self.templates.add("canvas", {"name": name.strip(), "w": self.width_px, "h": self.height_px,
+                                      "page": self._template_page(),
+                                      "thumb": base64.b64encode(bytes(buffer.data())).decode("ascii")})
+        self.refresh_templates()
+
+    def apply_canvas_template(self, tid):
+        """Replace this page with a template; photos already on the page move into its empty slots."""
+        entry = self._canvas_entry(tid)
+        if entry is None:
+            return
+        self.snapshot_page()
+        keys = [d["key"] for d in self.pages[self.current]["items"] if d.get("kind") == "image" and d.get("key")]
+        self._restoring = True
+        try:
+            self.pages[self.current] = json.loads(json.dumps(entry["page"]))
+            if (entry["w"], entry["h"]) != (self.width_px, self.height_px):
+                self.width_px, self.height_px = entry["w"], entry["h"]
+                self.scene.set_canvas_size(self.width_px, self.height_px)
+                self.view.fit()
+                self._sync_preset_combo()
+            self._load_page(self.current)
+            for slot in [i for i in self.scene.content_items() if isinstance(i, ImageItem) and i.key is None]:
+                if not keys:
+                    break
+                slot.key = keys.pop(0)
+                self._retitle(slot, False)
+        finally:
+            self._restoring = False
+        for key in keys:
+            self.use_image(key)
+        self._refresh_layers()
+        self._refresh_pages_list()
+        self._changed(True)
+
+    def _template_menu(self, pos):
+        card = self.template_list.itemAt(pos)
+        if card is None:
+            return
+        tid = card.data(Qt.UserRole)
+        menu = QtWidgets.QMenu(self)
+        menu.addAction("Use on this page", lambda: self.apply_canvas_template(tid))
+        if not tid.startswith("builtin:"):
+            menu.addAction("Rename...", lambda: self._rename_template("canvas", tid))
+            menu.addAction("Delete", lambda: self._delete_template("canvas", tid))
+        menu.exec_(self.template_list.mapToGlobal(pos))
+
+    def _rename_template(self, kind, tid):
+        entry = self.templates.get(kind, tid)
+        if entry is None:
+            return
+        name, ok = QtWidgets.QInputDialog.getText(self, "Rename", "Name", text=entry["name"])
+        if ok and name.strip():
+            self.templates.rename(kind, tid, name)
+            self.refresh_templates() if kind == "canvas" else self.refresh_text_gallery()
+
+    def _delete_template(self, kind, tid):
+        self.templates.delete(kind, tid)
+        self.refresh_templates() if kind == "canvas" else self.refresh_text_gallery()
+
+    # ------------------------------------------------------------------ project integration
+    def _on_rail(self, index):
+        self.flyout.setCurrentIndex(index)
+        if self._rail_names[index] == "Photos":
+            self.refresh_project_images()
+
+    def refresh_project_images(self):
+        """Add the pictures in the current project to the photo list."""
+        try:
+            from classes.query import File
+            files = File.filter()
+        except Exception:
+            log.debug("Project files unavailable", exc_info=True)
+            return
+        for file in files:
+            data = file.data
+            if data.get("media_type") != "image":
+                continue
+            path = data.get("path", "")
+            if os.path.exists(path):
+                self._add_library(os.path.normpath(path))
+
+    @staticmethod
+    def _thumb(path, size=64):
+        reader = QtGui.QImageReader(path)
+        reader.setAutoTransform(True)
+        source = reader.size()
+        if source.isValid():
+            source.scale(size * 2, size * 2, Qt.KeepAspectRatio)
+            reader.setScaledSize(source)
+        image = reader.read()
+        return QtGui.QPixmap.fromImage(image) if not image.isNull() else QtGui.QPixmap()
+
+    def _frames_folder(self):
+        if self._temp_dir is None:
+            self._temp_dir = tempfile.mkdtemp(prefix="openshot-thumb-")
+        return self._temp_dir
+
+    def _project_timing(self):
+        from classes.app import get_app
+        project = get_app().project
+        fps = project.get("fps") or {"num": 30, "den": 1}
+        rate = float(fps["num"]) / float(fps["den"] or 1)
+        # The project "duration" is padded; sample only where clips actually are
+        content_end = 0.0
+        try:
+            from classes.query import Clip
+            for clip in Clip.filter():
+                data = clip.data
+                content_end = max(content_end, float(data.get("position", 0)) + float(data.get("end", 0)) - float(data.get("start", 0)))
+        except Exception:
+            log.debug("Could not read clip extents", exc_info=True)
+        return rate, content_end or float(project.get("duration") or 0)
+
+    def _add_grabbed(self, numbers):
+        if self.main_window is None:
+            return []
+        paths = self.main_window.grab_timeline_frames(numbers, self._frames_folder())
+        keys = []
+        for path in paths:
+            image = ImageStore.load_scaled(path)
+            if image is not None:
+                keys.append(self.store.add_image(image))
+        return keys
+
+    def _show_frame(self, key, label):
+        self.store.labels[key] = label if label.startswith("Frame") else "Frame at " + label
+        item = QtWidgets.QListWidgetItem(label)
+        item.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(self.store.images[key].scaled(
+            192, 108, Qt.KeepAspectRatio, Qt.SmoothTransformation))))
+        item.setData(Qt.UserRole, key)
+        self.frames_list.addItem(item)
+
+    def grab_current_frame(self):
+        if self.main_window is None:
+            return
+        number = max(1, int(self.main_window.preview_thread.current_frame or 1))
+        keys = self._add_grabbed([number])
+        for key in keys:
+            self._show_frame(key, "Frame %d" % number)
+        if keys:
+            self.use_image(keys[0])
+
+    def sample_timeline(self, count=6):
+        if self.main_window is None:
+            return
+        rate, duration = self._project_timing()
+        last = max(1, int(duration * rate))
+        numbers = sorted({max(1, int(last * (i + 0.5) / count)) for i in range(count)})
+        self.frames_list.clear()
+        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            keys = self._add_grabbed(numbers)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        for number, key in zip(numbers, keys):
+            self._show_frame(key, "%.1fs" % (number / rate))
+
+    # ------------------------------------------------------------------ layers and selection
+    def _refresh_layers(self):
+        self.layers_list.blockSignals(True)
+        self.layers_list.clear()
+        for item in reversed(self.scene.content_items()):
+            row = QtWidgets.QListWidgetItem(item.name)
+            row.setFlags(row.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEditable)
+            row.setCheckState(Qt.Checked if item.isVisible() else Qt.Unchecked)
+            row.setData(Qt.UserRole, item)
+            row.setSelected(item.isSelected())
+            self.layers_list.addItem(row)
+        self.layers_list.blockSignals(False)
+
+    def _on_layer_selection(self):
+        if self._loading:
+            return
+        wanted = {self.layers_list.item(i).data(Qt.UserRole)
+                  for i in range(self.layers_list.count()) if self.layers_list.item(i).isSelected()}
+        self.scene.blockSignals(True)
+        for item in self.scene.content_items():
+            item.setSelected(item in wanted)
+        self.scene.blockSignals(False)
+        self._on_selection_changed(refresh_layers=False)
+
+    def _on_layer_toggled(self, row):
+        """The visibility tick or the name (edited by double-clicking) of a layer changed."""
+        item = row.data(Qt.UserRole)
+        if item is None:
+            return
+        text = row.text().strip()
+        if text != item.name:
+            if text:
+                item.name, item.name_custom = text, True
+            else:
+                item.name_custom = False
+                if isinstance(item, ImageItem):
+                    self._retitle(item, False)
+                else:
+                    item.name = item._title() if isinstance(item, TextItem) else item.LABEL
+                QtCore.QTimer.singleShot(0, self._refresh_layers)
+        visible = row.checkState() == Qt.Checked
+        if visible != item.isVisible():
+            item.setVisible(visible)
+        self._schedule_thumb()
+        self._changed(True)
+
+    def _rename_item(self, item):
+        name, ok = QtWidgets.QInputDialog.getText(self, "Rename layer", "Layer name", text=item.name)
+        if ok and name.strip():
+            item.name, item.name_custom = name.strip(), True
+            self._refresh_layers()
+            self._changed(True)
+
+    def arrange_layer(self, item, where):
+        """Move a layer to the front/back or one step forward/backward."""
+        order = self.scene.content_items()
+        index = order.index(item)
+        order.remove(item)
+        target = {"front": len(order), "back": 0, "forward": min(index + 1, len(order)),
+                  "backward": max(index - 1, 0)}[where]
+        order.insert(target, item)
+        for z, entry in enumerate(order):
+            entry.setZValue(z)
+        self._refresh_layers()
+        self._schedule_thumb()
+        self._changed(True)
+
+    def _show_item_menu(self, item, global_pos):
+        """Right-click menu for a layer (from the canvas or the layers list)."""
+        if not item.isSelected():
+            self.scene.clearSelection()
+            item.setSelected(True)
+        menu = QtWidgets.QMenu(self)
+        if isinstance(item, TextItem):
+            menu.addAction("Edit text...", lambda: self._edit_item(item))
+            menu.addAction("Save text style as template...", self.save_text_style)
+            menu.addSeparator()
+        elif isinstance(item, ImageItem):
+            menu.addAction("Replace photo...", self.replace_selected_photo)
+            if item.key:
+                menu.addAction("Empty this slot", self.clear_selected_photo)
+                menu.addAction("Reset zoom and position", lambda: self._reset_photo_view(item))
+            menu.addSeparator()
+        menu.addAction("Duplicate", self.duplicate_selected)
+        menu.addAction("Rename...", lambda: self._rename_item(item))
+        menu.addAction("Show" if not item.isVisible() else "Hide", lambda: self._toggle_visible(item))
+        arrange = menu.addMenu("Arrange")
+        for label, where in (("Bring to front", "front"), ("Bring forward", "forward"),
+                             ("Send backward", "backward"), ("Send to back", "back")):
+            arrange.addAction(label, lambda _=False, w=where: self.arrange_layer(item, w))
+        menu.addSeparator()
+        menu.addAction("Delete", self.delete_selected)
+        menu.exec_(global_pos)
+
+    def _layers_menu(self, pos):
+        row = self.layers_list.itemAt(pos)
+        if row is not None and row.data(Qt.UserRole) is not None:
+            self._show_item_menu(row.data(Qt.UserRole), self.layers_list.mapToGlobal(pos))
+
+    def _toggle_visible(self, item):
+        item.setVisible(not item.isVisible())
+        self._refresh_layers()
+        self._schedule_thumb()
+        self._changed(True)
+
+    def _reset_photo_view(self, item):
+        item.zoom, item.focus_x, item.focus_y = 1.0, 0.5, 0.5
+        item.update()
+        self._on_selection_changed()
+        self._after_change(item, True)
+
+    def move_layer(self, direction):
+        item = self.single_item()
+        if item is None:
+            return
+        order = self.scene.content_items()
+        index = order.index(item)
+        other = index + direction
+        if 0 <= other < len(order):
+            order[index], order[other] = order[other], order[index]
+            for z, entry in enumerate(order):
+                entry.setZValue(z)
+            self._refresh_layers()
+            self._schedule_thumb()
+            self._changed(True)
+
+    def delete_selected(self):
+        for item in [i for i in self.scene.selectedItems() if isinstance(i, BoxItem)]:
+            self.scene.removeItem(item)
+        self._refresh_layers()
+        self._on_selection_changed()
+        self._schedule_thumb()
+        self._changed(True)
+
+    def duplicate_selected(self):
+        for item in [i for i in self.scene.selectedItems() if isinstance(i, BoxItem)]:
+            copy = item_from_dict(item.to_dict())
+            if copy is not None:
+                copy.setPos(item.pos() + QtCore.QPointF(30, 30))
+                self._add_item(copy)
+
+    def selected_boxes(self):
+        return [i for i in self.scene.selectedItems() if isinstance(i, BoxItem)]
+
+    def _on_selection_changed(self, refresh_layers=True):
+        if refresh_layers and self.layers_list is not None:
+            self._refresh_layers()
+        boxes = self.selected_boxes()
+        item = boxes[0] if boxes else None
+        multi = len(boxes) > 1
+        same = item is not None and all(type(b) is type(item) for b in boxes)
+        self.save_style_button.setEnabled(not multi and isinstance(item, TextItem))
+        self._loading = True
+        try:
+            if item is None:
+                self.props_stack.setCurrentIndex(0)
+                self.page_bg_button.set_color(self.scene.background_color())
+                return
+            self.props_stack.setCurrentIndex(1)
+            self.multi_label.setVisible(multi)
+            if multi:
+                noun = {ImageItem: "photos", TextItem: "text items", ShapeItem: "shapes"}.get(type(item), "items") if same else "items"
+                hint = "Changes apply to all of them." if same else "Select items of the same kind to change their style together."
+                self.multi_label.setText("%d %s selected. %s" % (len(boxes), noun, hint))
+            self.kind_stack.setVisible(same)
+            self._load_common(item)
+            if multi:
+                for spin in (self.x_spin, self.y_spin, self.w_spin, self.h_spin):
+                    spin.setEnabled(False)
+            if not same:
+                return
+            if isinstance(item, ImageItem):
+                self.kind_stack.setCurrentIndex(0)
+                self.zoom_spin.setValue(item.zoom)
+                self.fx_slider.setValue(int(item.focus_x * 100))
+                self.fy_slider.setValue(int(item.focus_y * 100))
+                self.img_radius_spin.setValue(int(item.radius))
+                self._base_image = self._read_image_style()
+            elif isinstance(item, TextItem):
+                self.kind_stack.setCurrentIndex(1)
+                self.font_combo.setCurrentFont(QtGui.QFont(item.family))
+                self.size_spin.setValue(int(item.size))
+                self.bold_check.setChecked(item.bold)
+                self.italic_check.setChecked(item.italic)
+                self.align_combo.setCurrentText(item.align)
+                self.text_color.set_color(item.color)
+                self.color2_button.set_color(item.color2)
+                self.gradient_check.setChecked(item.gradient)
+                self.outline_color.set_color(item.outline_color)
+                self.outline_spin.setValue(int(item.outline_width))
+                self.shadow_check.setChecked(item.shadow)
+                self.shadow_color_button.set_color(item.shadow_color)
+                self.shadow_spin.setValue(int(item.shadow_dist))
+                self.shadow_blur_spin.setValue(int(item.shadow_blur))
+                self.curve_spin.setValue(int(item.curve))
+                self.spacing_spin.setValue(int(item.spacing))
+                self.box_check.setChecked(item.box)
+                self.box_color_button.set_color(item.box_color)
+                self.box_radius_spin.setValue(int(item.box_radius))
+                self._base_text = self._read_text_style()
+            else:
+                self.kind_stack.setCurrentIndex(2)
+                self.shape_color.set_color(item.color)
+                self.shape_radius_spin.setValue(int(item.radius))
+                self.ellipse_check.setChecked(item.ellipse)
+                self.arrow_check.setChecked(item.arrow)
+                self._base_shape = self._read_shape_style()
+        finally:
+            self._loading = False
+
+    def _load_common(self, item):
+        self.x_spin.setValue(int(item.pos().x()))
+        self.y_spin.setValue(int(item.pos().y()))
+        self.w_spin.setValue(int(item.w))
+        self.h_spin.setValue(int(item.h))
+        for spin in (self.x_spin, self.y_spin, self.w_spin):
+            spin.setEnabled(True)
+        self.h_spin.setEnabled(not isinstance(item, TextItem))
+        self.rot_spin.setValue(int(item.rotation()))
+        self.opacity_spin.setValue(int(item.opacity() * 100))
+        self._base_common = (self.rot_spin.value(), self.opacity_spin.value())
+
+    def _on_geometry_changed(self, item):
+        self._changed()
+        if self._loading or item is not self.single_item():
+            return
+        self._loading = True
+        try:
+            self._load_common(item)
+        finally:
+            self._loading = False
+        self._schedule_thumb()
+
+    # ------------------------------------------------------------------ applying property edits
+    def _after_change(self, item, immediate=False):
+        item.update()
+        self._schedule_thumb()
+        self._changed(immediate)
+
+    def _apply_common(self):
+        boxes = self.selected_boxes()
+        if not boxes:
+            return
+        if len(boxes) > 1:
+            # several items: rotate each by the same amount, give them all the same opacity
+            rotation, opacity = self.rot_spin.value(), self.opacity_spin.value()
+            for item in boxes:
+                if rotation != self._base_common[0]:
+                    item.setRotation(item.rotation() + (rotation - self._base_common[0]))
+                if opacity != self._base_common[1]:
+                    item.setOpacity(opacity / 100.0)
+            self._base_common = (rotation, opacity)
+            for item in boxes:
+                item.update()
+            self._schedule_thumb()
+            self._changed()
+            return
+        item = boxes[0]
+        item.setPos(self.x_spin.value(), self.y_spin.value())
+        if isinstance(item, TextItem):
+            item.set_size(self.w_spin.value(), item.h)
+            item.refit()
+        else:
+            item.set_size(self.w_spin.value(), self.h_spin.value())
+        item.setRotation(self.rot_spin.value())
+        item.setOpacity(self.opacity_spin.value() / 100.0)
+        self._base_common = (self.rot_spin.value(), self.opacity_spin.value())
+        self._after_change(item)
+
+    def _selected_of(self, kind):
+        return [i for i in self.selected_boxes() if isinstance(i, kind)]
+
+    @staticmethod
+    def _changed_only(now, before):
+        return {key: value for key, value in now.items() if before.get(key) != value}
+
+    def _batch_done(self, items):
+        for item in items:
+            item.update()
+        self._schedule_thumb()
+        self._changed()
+
+    def _read_image_style(self):
+        return {"zoom": self.zoom_spin.value(), "focus_x": self.fx_slider.value() / 100.0,
+                "focus_y": self.fy_slider.value() / 100.0, "radius": self.img_radius_spin.value()}
+
+    def _apply_image(self):
+        items = self._selected_of(ImageItem)
+        if not items or self._loading:
+            return
+        now = self._read_image_style()
+        changes = self._changed_only(now, self._base_image)
+        self._base_image = now
+        for item in items:
+            for key, value in changes.items():
+                setattr(item, key, value)
+        self._batch_done(items)
+
+    def _read_text_style(self):
+        return {
+            "family": self.font_combo.currentFont().family(),
+            "size": self.size_spin.value(),
+            "bold": self.bold_check.isChecked(),
+            "italic": self.italic_check.isChecked(),
+            "align": self.align_combo.currentText(),
+            "color": self.text_color.color().name(QtGui.QColor.HexArgb),
+            "gradient": self.gradient_check.isChecked(),
+            "color2": self.color2_button.color().name(QtGui.QColor.HexArgb),
+            "outline_color": self.outline_color.color().name(QtGui.QColor.HexArgb),
+            "outline_width": self.outline_spin.value(),
+            "shadow": self.shadow_check.isChecked(),
+            "shadow_color": self.shadow_color_button.color().name(QtGui.QColor.HexArgb),
+            "shadow_dist": self.shadow_spin.value(),
+            "shadow_blur": self.shadow_blur_spin.value(),
+            "curve": self.curve_spin.value(),
+            "spacing": self.spacing_spin.value(),
+            "box": self.box_check.isChecked(),
+            "box_color": self.box_color_button.color().name(QtGui.QColor.HexArgb),
+            "box_radius": self.box_radius_spin.value(),
+        }
+
+    def _apply_text(self):
+        items = self._selected_of(TextItem)
+        if not items or self._loading:
+            return
+        now = self._read_text_style()
+        changes = self._changed_only(now, self._base_text)
+        self._base_text = now
+        if not changes:
+            return
+        for item in items:
+            style = item.style_dict()
+            style.update(changes)
+            item.apply_style(style)
+            item.refit()
+        self._batch_done(items)
+
+    def _read_shape_style(self):
+        return {"color": self.shape_color.color(), "radius": self.shape_radius_spin.value(),
+                "ellipse": self.ellipse_check.isChecked(), "arrow": self.arrow_check.isChecked()}
+
+    def _apply_shape(self):
+        items = self._selected_of(ShapeItem)
+        if not items or self._loading:
+            return
+        now = self._read_shape_style()
+        changes = self._changed_only(now, self._base_shape)
+        self._base_shape = now
+        for item in items:
+            for key, value in changes.items():
+                setattr(item, key, QtGui.QColor(value) if key == "color" else value)
+        self._batch_done(items)
+
+    def _on_page_bg(self, color):
+        self.scene.set_background(color.name())
+        self._schedule_thumb()
+        self._changed()
+
+    def _edit_item(self, item):
+        if isinstance(item, TextItem):
+            text, ok = TextEditDialog.get_text(self, "Edit text", item.text)
+            if ok:
+                item.set_text(text)
+                self._refresh_layers()
+                self._after_change(item, True)
+        elif isinstance(item, ImageItem):
+            self.replace_selected_photo()
+
+    def replace_selected_photo(self):
+        item = self.single_item()
+        if not isinstance(item, ImageItem):
+            return
+        path, _filter = QtWidgets.QFileDialog.getOpenFileName(self, "Choose photo", "", IMAGE_FILTER)
+        if path:
+            key = self.store.add_path(path)
+            if key:
+                item.key = key
+                self._add_library(key)
+                self._retitle(item)
+                self._after_change(item, True)
+
+    def clear_selected_photo(self):
+        item = self.single_item()
+        if isinstance(item, ImageItem):
+            item.key = None
+            self._retitle(item)
+            self._after_change(item, True)
+
+    # ------------------------------------------------------------------ save / open / export
+    def design_dict(self):
+        self.snapshot_page()
+        used = {i["key"] for page in self.pages for i in page["items"] if i.get("key")}
+        frames = {}
+        for key in used:
+            if key.startswith("frame:") and key in self.store.images:
+                buffer = QtCore.QBuffer()
+                buffer.open(QtCore.QIODevice.WriteOnly)
+                self.store.images[key].save(buffer, "PNG")
+                frames[key] = base64.b64encode(bytes(buffer.data())).decode("ascii")
+        return {"version": 1, "width": self.width_px, "height": self.height_px, "pages": self.pages,
+                "frames": frames}
+
+    def load_design(self, data):
+        for key, encoded in data.get("frames", {}).items():
+            image = QtGui.QImage.fromData(base64.b64decode(encoded), "PNG")
+            if not image.isNull():
+                self.store.images[key] = image
+                self.store.pixmaps.pop(key, None)
+        self._restoring = True
+        try:
+            self.pages = data.get("pages") or [{"bg": "#ffffff", "items": []}]
+            self.set_canvas_size(data.get("width", self.width_px), data.get("height", self.height_px))
+            self._sync_preset_combo()
+            self.current = 0
+            self._load_page(0)
+            self._refresh_pages_list()
+        finally:
+            self._restoring = False
+        for page in self.pages:
+            for data in page.get("items", []):
+                key = data.get("key")
+                if key and os.path.exists(key):
+                    self._add_library(key)
+        self._reset_history()
+
+    def save_design(self):
+        path, _filter = QtWidgets.QFileDialog.getSaveFileName(self, "Save design", "design.osthumb",
+                                                              "Thumbnail design (*.osthumb)")
+        if not path:
+            return
+        if not path.endswith(".osthumb"):
+            path += ".osthumb"
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(self.design_dict(), handle)
+
+    def open_design(self):
+        path, _filter = QtWidgets.QFileDialog.getOpenFileName(self, "Open design", "",
+                                                              "Thumbnail design (*.osthumb)")
+        if path:
+            with open(path, encoding="utf-8") as handle:
+                self.load_design(json.load(handle))
+
+    def render_all_pages(self):
+        self.snapshot_page()
+        images = []
+        for index in range(len(self.pages)):
+            scene = PageScene(self.width_px, self.height_px, self.store)
+            fill_scene(scene, self.pages[index])
+            images.append(render_scene(scene))
+            scene.deleteLater()
+        return images
+
+    def export_page(self):
+        path, selected = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export page", "page-%d.png" % (self.current + 1), "PNG (*.png);;JPEG (*.jpg)")
+        if path:
+            self.snapshot_page()
+            render_scene(self.scene).save(path, quality=95)
+
+    def export_all_images(self):
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Export all pages to folder")
+        if not folder:
+            return
+        fmt, ok = QtWidgets.QInputDialog.getItem(self, "Format", "Image format", ["png", "jpg"], 0, False)
+        if not ok:
+            return
+        for number, image in enumerate(self.render_all_pages(), 1):
+            image.save(os.path.join(folder, "page-%02d.%s" % (number, fmt)), quality=95)
+
+    def export_pdf(self):
+        path, _filter = QtWidgets.QFileDialog.getSaveFileName(self, "Export PDF", "catalog.pdf", "PDF (*.pdf)")
+        if path:
+            self.write_pdf(path)
+
+    def write_pdf(self, path, dpi=150):
+        images = self.render_all_pages()
+        pdf = QtGui.QPdfWriter(path)
+        pdf.setResolution(dpi)
+        pdf.setPageSize(QtGui.QPageSize(QtCore.QSizeF(self.width_px / dpi * 25.4, self.height_px / dpi * 25.4),
+                                        QtGui.QPageSize.Millimeter))
+        pdf.setPageMargins(QtCore.QMarginsF(0, 0, 0, 0))
+        painter = QtGui.QPainter(pdf)
+        for number, image in enumerate(images):
+            if number:
+                pdf.newPage()
+            painter.drawImage(QtCore.QRect(0, 0, pdf.width(), pdf.height()), image)
+        painter.end()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QtCore.QTimer.singleShot(0, self.view.fit)
