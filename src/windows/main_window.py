@@ -3587,6 +3587,21 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
 
     # ---- Studio layout: Video / Thumbnail modes, one tabbed side panel, expandable preview ----
 
+    def _init_mcp(self):
+        """The AI-agent (MCP) server and its File menu entry. The server stays off until the user turns it on."""
+        from classes.mcp.manager import McpManager
+        self.mcp = McpManager(self)
+        get_app().aboutToQuit.connect(self.mcp.shutdown)
+        self.actionAIAgents = QAction(get_app()._tr("AI Agents (MCP)..."), self)
+        self.actionAIAgents.setObjectName("actionAIAgents")
+        self.actionAIAgents.setToolTip(get_app()._tr("Let AI agents use the editor and choose what they may do"))
+        self.actionAIAgents.triggered.connect(lambda checked=False: self.mcp.show_settings())
+        anchor = getattr(self, "actionSaveFrame", None)
+        if anchor is not None:
+            self.menuFile.insertAction(anchor, self.actionAIAgents)
+        else:
+            self.menuFile.addAction(self.actionAIAgents)
+
     def _init_studio_ui(self):
         """Create the Video/Thumbnail mode switch, the expand-preview button and the thumbnail page."""
         from qt_api import QtWidgets
@@ -5913,6 +5928,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         # Create dock toolbars, set initial state of items, etc
         self.setup_toolbars()
         self._init_studio_ui()
+        self._init_mcp()
         self.generation_service = GenerationService(self)
         self.proxy_service = ProxyService(self)
         self.generation_queue = GenerationQueueManager(self)

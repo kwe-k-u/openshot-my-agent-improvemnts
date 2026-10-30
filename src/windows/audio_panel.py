@@ -77,6 +77,7 @@ class AudioPanel(QtWidgets.QWidget):
         self.window = window
         self.templates = TemplateStore()
         self._jobs = set()
+        self.on_complete = None    # callback(message, error) for the next finished job (used by the MCP tools)
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
         form = QtWidgets.QFormLayout()
@@ -224,6 +225,20 @@ class AudioPanel(QtWidgets.QWidget):
                 if index >= 0:
                     combo.setCurrentIndex(index)
 
+    def use_clips(self, clip_ids):
+        """Make these clips the source (used when a script, not the user, picks the audio)."""
+        self.source.insertItem(0, "Chosen clips (%d)" % len(clip_ids), ("custom", list(clip_ids)))
+        self.source.setCurrentIndex(0)
+
+    def use_layer(self, layer):
+        for index in range(self.source.count()):
+            entry = self.source.itemData(index)
+            clip = Clip.get(id=entry[1][0]) if entry and entry[1] else None
+            if entry and entry[0] == "track" and clip and clip.data["layer"] == layer:
+                self.source.setCurrentIndex(index)
+                return True
+        return False
+
     def models(self):
         current = self.model_combo.currentText()
         self.model_combo.clear()
@@ -263,11 +278,20 @@ class AudioPanel(QtWidgets.QWidget):
 
         def finish(result, error):
             self._jobs.discard(job)
+            failure = error
             if error is not None:
                 log.warning("Audio job failed: %s", error, exc_info=error)
                 self.say("Failed: %s" % error)
             else:
-                then(result)
+                try:
+                    then(result)
+                except Exception as ex:    # pylint: disable=broad-except
+                    log.warning("Audio job could not finish: %s", ex, exc_info=True)
+                    self.say("Failed: %s" % ex)
+                    failure = ex
+            callback, self.on_complete = self.on_complete, None
+            if callback:
+                callback(self.status.text(), None if failure is None else str(failure))
 
         job.done.connect(finish)
 
