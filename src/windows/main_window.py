@@ -3638,6 +3638,22 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         self.safeZonesButton.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         self.safeZonesButton.setMenu(safe_zones.build_menu(self.safeZonesButton))
 
+        # Preview quality: render the preview at half or quarter size for smooth playback
+        from windows import preview_quality
+        self.previewQualityButton = QtWidgets.QToolButton(self)
+        self.previewQualityButton.setObjectName("previewQualityButton")
+        self.previewQualityButton.setToolTip(_("Preview quality. Lower it for smooth playback of heavy clips. Exports always use full quality."))
+        self.previewQualityButton.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.previewQualityButton.setMenu(preview_quality.build_menu(self.previewQualityButton, self))
+
+        def _preview_quality_changed():
+            self.previewQualityButton.setText(_("Preview: %s") % preview_quality.label().split()[0])
+            if getattr(self, "initialized", False):
+                self.MaxSizeChanged.emit(self.videoPreview.size())
+        preview_quality.add_listener(_preview_quality_changed)
+        self.previewQualityButton.setText(_("Preview: %s") % preview_quality.label().split()[0])
+        self.auto_optimize = preview_quality.AutoOptimize(self)
+
         # Snap clip rotation to 0 / 90 / 180 / 270 degrees (shared with the picture editor)
         from windows import angle_snap
         self.snapAnglesCheck = QtWidgets.QCheckBox(_("Snap angles"), self)

@@ -167,6 +167,10 @@ class TimelineSync(UpdateInterface):
             )
             return
 
+        # Preview quality (Full / Half / Quarter): render fewer pixels, the widget stretches the picture
+        from windows import preview_quality
+        scaled_width, scaled_height = preview_quality.scaled(scaled_width, scaled_height)
+
         # Set new max video size (Based on preview widget size and display scaling)
         previous_preview_width = self.timeline.preview_width
         previous_preview_height = self.timeline.preview_height

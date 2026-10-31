@@ -307,6 +307,7 @@ QMessageBox QDialogButtonBox#qt_msgbox_buttonbox QPushButton[dialogRole="cancel"
             settings = window.studio_toolbar_settings()
         elif toolbar is getattr(window, "videoToolbar", None) and hasattr(window, "actionExpandVideo"):
             settings = list(settings) + [{"widget": window.snapAnglesCheck}, {"widget": window.safeZonesButton},
+                                         {"widget": window.previewQualityButton},
                                          {"action": window.actionExpandVideo, "style": Qt.ToolButtonTextOnly}]
 
         # Clear toolbar without deleting actions on PySide6

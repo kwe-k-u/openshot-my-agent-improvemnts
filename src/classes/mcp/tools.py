@@ -189,7 +189,7 @@ def list_templates(ctx, args):
     from windows.thumbnail_editor import TEXT_PRESETS, TemplateStore, builtin_canvas_templates
     store = TemplateStore()
     return {
-        "video_templates": [{"id": t["id"], "name": t["name"], "clips": t["slots"], "seconds": vt.template_length(t),
+        "video_templates": [{"id": t["id"], "name": t["name"], "clips": len(t["slots"]), "seconds": vt.template_length(t),
                              "about": t["about"]} for t in vt.VIDEO_TEMPLATES]
         + [{"id": e["id"], "name": e["name"], "saved_by_user": True, "seconds": e["length"]} for e in store.entries("video")],
         "thumbnail_templates": [{"id": t["id"], "name": t["name"]} for t in builtin_canvas_templates()]
@@ -220,8 +220,6 @@ def apply_video_template(ctx, args):
     window = ctx.window
     files = [File.get(id=i) for i in args.get("file_ids", [])]
     files = [f for f in files if f]
-    if not files:
-        raise ToolError("Give file_ids of media already in the project (see openshot_list_media).")
     tid = args["template_id"]
     template = next((t for t in vt.VIDEO_TEMPLATES if t["id"] == tid), None)
     position = args.get("position")
@@ -232,7 +230,17 @@ def apply_video_template(ctx, args):
         if entry is None:
             raise ToolError("Unknown template_id; see openshot_list_templates.")
         count = vt.apply_user_template(window, entry, files, position)
-    return {"items_created": count}
+    from windows import placeholders
+    return {"items_created": count, "empty_slots": placeholders.count()}
+
+
+def fill_template_slots(ctx, args):
+    from classes.query import File
+    from windows import placeholders
+    files = [f for f in (File.get(id=i) for i in args.get("file_ids", [])) if f]
+    if not files:
+        raise ToolError("Give file_ids of media already in the project (see openshot_list_media).")
+    return {"filled": placeholders.fill(ctx.window, files), "empty_slots_left": placeholders.count()}
 
 
 def save_timeline_template(ctx, args):
@@ -488,9 +496,12 @@ def build_tools():
         _passthrough("effect.add", {}))
     add("openshot_undo", "edit", "Undo the last change.", S(), lambda ctx, a: ctx.command("history.undo"))
     add("openshot_redo", "edit", "Redo the last undone change.", S(), lambda ctx, a: ctx.command("history.redo"))
-    add("openshot_apply_video_template", "edit", "Fill a video template with project media (cut, motion, title). See openshot_list_templates.",
-        S({"template_id": STR, "file_ids": {"type": "array", "items": STR}, "title": STR, "position": NUM}, ["template_id", "file_ids"]),
+    add("openshot_apply_video_template", "edit", "Lay out a video template (cut, motion, editable titles). file_ids fill the slots in order; "
+        "slots without media become numbered placeholders (see openshot_fill_template_slots). See openshot_list_templates.",
+        S({"template_id": STR, "file_ids": {"type": "array", "items": STR}, "title": STR, "position": NUM}, ["template_id"]),
         apply_video_template)
+    add("openshot_fill_template_slots", "edit", "Pour project media into the empty template placeholders on the timeline, first to last.",
+        S({"file_ids": {"type": "array", "items": STR}}, ["file_ids"]), fill_template_slots)
     add("openshot_save_timeline_template", "edit", "Save the timeline (or just the given clips) as a reusable video template.",
         S({"name": STR, "clip_ids": {"type": "array", "items": STR}}, ["name"]), save_timeline_template)
 

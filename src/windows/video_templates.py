@@ -25,31 +25,61 @@ from windows.thumbnail_editor import (ImageStore, TEXT_PRESETS, TemplateStore, l
                                       render_text_overlay, text_thumb_pixmap)
 
 
-# ---- Video templates (CapCut style): a ready-made edit that the user's own clips and photos are poured into.
-# Each template cuts the chosen media into `slots` pieces of `slot` seconds, adds a motion effect and a way
-# of changing between pieces, and puts a title over the start.
+# ---- Video templates (CapCut style): a ready-made edit with empty slots that media is poured into.
+# Every template is a list of slots (when, how long, what motion) plus extras: editable text labels, a flash on
+# every cut, film bars with a date stamp, photo-card frames. Slots without media become numbered placeholders that
+# are filled later by dropping a clip on them. The themes follow what travel creators post on TikTok and Reels.
+def _seq(count, length, overlap=0.0, **extra):
+    step = length - overlap
+    return [dict(at=round(n * step, 3), len=length, **extra) for n in range(count)]
+
+
+def _numbered(slots, labels, style="builtin:tt-gold", gravity="top_left", size=1.6, caption=None):
+    for slot, label in zip(slots, labels):
+        slot["label"] = {"text": label, "style": style, "gravity": gravity, "size": size}
+    return slots
+
+
 VIDEO_TEMPLATES = [
-    {"id": "quick-cuts", "name": "Quick Cuts", "slots": 6, "slot": 1.5, "overlap": 0.0, "effect": "zoom_in", "zoom": 0.12,
-     "colors": ["#fe2c55", "#25f4ee"], "title": {"style": "builtin:tt-gold", "at": 0.0, "length": 2.0},
-     "about": "Six fast cuts with a push-in on each"},
-    {"id": "travel-fade", "name": "Travel Fade", "slots": 5, "slot": 3.0, "overlap": 0.8, "effect": "zoom_in", "zoom": 0.08,
-     "colors": ["#f8973a", "#1204b5"], "title": {"style": "builtin:curved", "at": 0.3, "length": 2.7},
-     "about": "Slow cross-fades with a gentle zoom and a curved title"},
-    {"id": "zoom-out", "name": "Zoom Out Reveal", "slots": 4, "slot": 2.5, "overlap": 0.0, "effect": "zoom_out", "zoom": 0.2,
-     "colors": ["#29a19c", "#3d5a80"], "title": {"style": "builtin:tt-label", "at": 0.0, "length": 2.5},
-     "about": "Each clip starts close up and pulls back"},
-    {"id": "slide-show", "name": "Slide Show", "slots": 5, "slot": 2.5, "overlap": 0.45, "effect": "slide", "zoom": 0.0,
-     "colors": ["#f3a712", "#e4572e"], "title": {"style": "builtin:tt-gold", "at": 0.0, "length": 2.0},
-     "about": "Clips slide in one after another"},
-    {"id": "photo-burst", "name": "Photo Burst", "slots": 8, "slot": 0.9, "overlap": 0.0, "effect": "zoom_in", "zoom": 0.1,
-     "colors": ["#c13584", "#f58529"], "title": None,
-     "about": "Eight very quick shots, good for photos"},
+    {"id": "where-next", "name": "Where To Next?", "colors": ["#f8973a", "#1204b5"],
+     "about": "Trip-announcement hook: whip-pan cuts with a flash on every beat and a big question on top",
+     "slots": _seq(6, 1.3, 0.0, effect="whip"), "flash": True,
+     "texts": [{"text": "WHERE TO NEXT?", "style": "builtin:eg-gold", "at": 0.0, "len": 1.9, "gravity": "top", "y": -0.18, "size": 1.5, "main": True},
+               {"text": "SAVE FOR LATER", "style": "builtin:eg-pill", "at": 6.2, "len": 1.6, "gravity": "bottom", "y": 0.2, "size": 0.8, "track": 2}]},
+    {"id": "takeoff", "name": "Takeoff", "colors": ["#1b2735", "#90a4c4"],
+     "about": "Cinematic travel intro: letterbox bars, slow drifting shots and a spaced-out title",
+     "slots": _seq(4, 3.4, 0.7, effect="drift", zoom=0.1), "film": {"bars": 0.1, "stamp": False},
+     "texts": [{"text": "TAKEOFF", "style": "builtin:eg-tracked", "at": 0.4, "len": 2.8, "gravity": "center", "y": 0.0, "size": 1.5, "main": True},
+               {"text": "NEW DESTINATION", "style": "builtin:eg-pill", "at": 0.9, "len": 2.3, "gravity": "center", "y": -0.14, "size": 0.6, "track": 2}]},
+    {"id": "passport", "name": "Passport Days", "colors": ["#1204b5", "#fffef0"],
+     "about": "Day-by-day trip recap: a DAY 1, DAY 2... badge on every clip with a quick whip between days",
+     "slots": _numbered(_seq(5, 2.2, 0.0, effect="whip", zoom=0.07),
+                        ["DAY %d" % n for n in range(1, 6)], style="builtin:eg-pill", gravity="top", size=1.2),
+     "texts": [{"text": "SAVE FOR LATER", "style": "builtin:eg-blue", "at": 9.4, "len": 1.6, "gravity": "bottom", "y": 0.2, "size": 0.8, "track": 2}]},
+    {"id": "film-diary", "name": "Film Diary", "colors": ["#c8892b", "#2b2118"],
+     "about": "Disposable-camera look: soft cross-fades, a film date stamp in the corner and thin bars",
+     "slots": _seq(5, 2.8, 0.6, effect="drift", zoom=0.06), "film": {"bars": 0.05, "stamp": True},
+     "texts": [{"text": "SUMMER MEMORIES", "style": "builtin:eg-tracked", "at": 0.3, "len": 2.4, "gravity": "bottom", "y": 0.22, "size": 1.1, "main": True}]},
+    {"id": "top-spots", "name": "Top 5 Spots", "colors": ["#fe2c55", "#ffe07a"],
+     "about": "Countdown list: a big 5, 4, 3, 2, 1 on each place with a name tag underneath",
+     "slots": _numbered(_seq(5, 2.4, 0.0, effect="zoom_in", zoom=0.1), ["5", "4", "3", "2", "1"],
+                        style="builtin:tt-gold", gravity="top_left", size=2.4),
+     "names": ["PLACE NAME"] * 5,
+     "texts": [{"text": "TOP 5 SPOTS", "style": "builtin:eg-pill", "at": 0.0, "len": 1.4, "gravity": "top", "y": 0.0, "size": 1.0, "main": True, "track": 3}]},
+    {"id": "photo-dump", "name": "Photo Dump", "colors": ["#ffffff", "#c13584"],
+     "about": "Photo-dump carousel: tilted photo cards pop in one after another",
+     "slots": [dict(s, tilt=(-4, 3, -2, 4, -3, 2)[n % 6]) for n, s in
+               enumerate(_seq(6, 2.0, 0.4, effect="pop", frame=True))],
+     "texts": [{"text": "PHOTO DUMP", "style": "builtin:eg-pill", "at": 0.0, "len": 2.2, "gravity": "top", "y": 0.0, "size": 1.1, "main": True}]},
+    {"id": "beat-flash", "name": "Beat Flash", "colors": ["#25f4ee", "#fe2c55"],
+     "about": "Ten very quick shots with a white flash on each cut, built to drop on a beat",
+     "slots": [dict(s, effect=("zoom_in", "zoom_out")[n % 2]) for n, s in enumerate(_seq(10, 0.6, 0.0, zoom=0.12))],
+     "flash": True, "texts": []},
 ]
 
 
 def template_length(template):
-    step = template["slot"] - template["overlap"]
-    return template["slot"] + step * (template["slots"] - 1)
+    return max(s["at"] + s["len"] for s in template["slots"])
 
 
 def template_icon(template, size=QtCore.QSize(100, 54)):
@@ -58,13 +88,11 @@ def template_icon(template, size=QtCore.QSize(100, 54)):
     pixmap.fill(QtGui.QColor("#262a33"))
     painter = QtGui.QPainter(pixmap)
     total, width, height = template_length(template), size.width() - 8, size.height()
-    step = template["slot"] - template["overlap"]
     painter.setPen(QtCore.Qt.NoPen)
-    for n in range(template["slots"]):
+    for n, slot in enumerate(template["slots"]):
         painter.setBrush(QtGui.QColor(template["colors"][n % 2]))
-        x = 4 + width * (n * step) / total
-        painter.drawRect(QtCore.QRectF(x, 10 + (n % 2) * 14, width * template["slot"] / total, 22))
-    if template["title"]:
+        painter.drawRect(QtCore.QRectF(4 + width * slot["at"] / total, 10 + (n % 2) * 14, max(2.0, width * slot["len"] / total - 1), 22))
+    if template["texts"]:
         painter.setBrush(QtGui.QColor("#ffffff"))
         painter.drawRect(QtCore.QRectF(8, height - 12, width * 0.4, 5))
     painter.end()
@@ -76,80 +104,220 @@ def _curve(points):
     return {"Points": [{"co": {"X": int(frame), "Y": float(value)}, "interpolation": 1} for frame, value in points]}
 
 
-def clip_motion(template, fps, length):
-    """Keyframed properties for one slot (fade-in, zoom or slide), as clip-data entries."""
+def clip_motion(slot, fps, length, index=0, overlap=0.0, base=1.0):
+    """Keyframed properties for one slot (fade-in, zoom, drift, whip-pan or pop), as clip-data entries.
+    `base` scales everything (a photo inside a card is smaller than the card)."""
     frames = max(2, int(round(length * fps)))
+    effect, zoom = slot.get("effect", "zoom_in"), slot.get("zoom", 0.1)
+    side = 1.0 if index % 2 == 0 else -1.0
     data = {}
-    overlap = int(round(template["overlap"] * fps))
-    if overlap > 0 and template["effect"] != "slide":
-        data["alpha"] = _curve([(1, 0.0), (1 + overlap, 1.0)])
-    zoom = template["zoom"]
-    if template["effect"] == "zoom_in":
-        data["scale_x"] = _curve([(1, 1.0), (frames, 1.0 + zoom)])
-        data["scale_y"] = _curve([(1, 1.0), (frames, 1.0 + zoom)])
-    elif template["effect"] == "zoom_out":
-        data["scale_x"] = _curve([(1, 1.0 + zoom), (frames, 1.0)])
-        data["scale_y"] = _curve([(1, 1.0 + zoom), (frames, 1.0)])
-    elif template["effect"] == "slide":
-        move = max(2, overlap or int(0.4 * fps))
-        data["location_x"] = _curve([(1, 1.0), (1 + move, 0.0)])
+    fade = int(round(overlap * fps))
+    if fade > 0 and effect not in ("whip", "slide", "pop"):
+        data["alpha"] = _curve([(1, 0.0), (1 + fade, 1.0)])
+
+    def zoomed(a, b):
+        data["scale_x"] = _curve([(1, a * base), (frames, b * base)])
+        data["scale_y"] = _curve([(1, a * base), (frames, b * base)])
+
+    if effect == "zoom_in":
+        zoomed(1.0, 1.0 + zoom)
+    elif effect == "zoom_out":
+        zoomed(1.0 + zoom, 1.0)
+    elif effect == "drift":
+        zoomed(1.0 + zoom, 1.0 + zoom)
+        data["location_x"] = _curve([(1, 0.03 * side), (frames, -0.03 * side)])
+    elif effect == "slide":
+        data["location_x"] = _curve([(1, 1.0), (1 + max(2, fade or int(0.4 * fps)), 0.0)])
+    elif effect == "whip":
+        move = max(2, int(0.22 * fps))
+        data["location_x"] = _curve([(1, 1.0 * side), (1 + move, 0.0)])
+        data["scale_x"] = _curve([(1, 1.18), (1 + move, 1.0), (frames, 1.0 + zoom)])
+        data["scale_y"] = _curve([(1, 1.18), (1 + move, 1.0), (frames, 1.0 + zoom)])
+    elif effect == "pop":
+        pop = max(3, int(0.3 * fps))
+        data["scale_x"] = _curve([(1, 0.5 * base), (pop, 1.0 * base), (frames, 1.04 * base)])
+        data["scale_y"] = _curve([(1, 0.5 * base), (pop, 1.0 * base), (frames, 1.04 * base)])
+        data["alpha"] = _curve([(1, 0.0), (min(pop, 1 + int(0.15 * fps)), 1.0)])
+        tilt = float(slot.get("tilt", 0.0))
+        data["rotation"] = _curve([(1, tilt * 2.5), (pop, tilt)])
+    elif base != 1.0:
+        zoomed(1.0, 1.0)
     return data
 
 
+_GRAVITY = {"top_left": 0, "top": 1, "center": 4, "bottom": 7}
+
+
+def _text_clip(window, spec, position, layer, length):
+    """An editable text clip (the same kind the Text tools make) in one of our styles."""
+    import openshot
+    from classes.direct_text import new_text_clip, save_text_asset
+    from windows.audio_panel import native_caption_style
+    app = get_app()
+    width, height = int(app.project.get("width") or 1920), int(app.project.get("height") or 1080)
+    preset = next((p for p in TEXT_PRESETS if p["id"] == spec["style"]), TEXT_PRESETS[0])
+    style = native_caption_style(preset["style"], width, height, spec["text"])
+    size = float(spec.get("size", 1.0))
+    style["font_size"] = max(16, round(style["font_size"] * size))
+    style["height"] = max(64, round(style["height"] * max(size, 1.0)))
+    data = new_text_clip(style, info.TITLE_PATH, position, layer, length)
+    data["id"] = app.project.generate_id()
+    data["gravity"] = getattr(openshot, "GRAVITY_" + spec.get("gravity", "center").upper(), openshot.GRAVITY_CENTER)
+    data["title"] = spec["text"].split("\n")[0]
+    data["location_y"]["Points"][0]["co"]["Y"] = float(spec.get("y", 0.0))
+    asset = save_text_asset(data["direct_text"])
+    data["file_id"] = asset.id
+    data["reader"] = copy.deepcopy(asset.data)
+    window.timeline.update_clip_data(data, only_basic_props=False, ignore_reader=False)
+    return data["id"]
+
+
+def _overlay_png(name, width, height, paint):
+    """A transparent picture in the project's shape, made once and reused. paint(painter, w, h) draws on it."""
+    folder = os.path.join(info.USER_PATH, "title_overlays")
+    path = os.path.join(folder, "%s-%dx%d.png" % (name, width, height))
+    if not os.path.exists(path):
+        os.makedirs(folder, exist_ok=True)
+        image = QtGui.QImage(width, height, QtGui.QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        painter = QtGui.QPainter(image)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        paint(painter, width, height)
+        painter.end()
+        image.save(path, "PNG")
+    return path
+
+
+def _paint_card(painter, w, h):
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QtGui.QColor("#ffffff"))
+    painter.drawRoundedRect(QtCore.QRectF(0, 0, w, h), min(w, h) * 0.02, min(w, h) * 0.02)
+
+
+def _paint_flash(painter, w, h):
+    painter.fillRect(QtCore.QRectF(0, 0, w, h), QtGui.QColor("#ffffff"))
+
+
+def _film_path(width, height, bars, stamp):
+    import datetime
+    text = datetime.date.today().strftime("%d %m '%y")
+
+    def paint(painter, w, h):
+        painter.fillRect(QtCore.QRectF(0, 0, w, h * bars), QtGui.QColor("#000000"))
+        painter.fillRect(QtCore.QRectF(0, h * (1 - bars), w, h * bars), QtGui.QColor("#000000"))
+        if stamp:
+            font = QtGui.QFont("Courier New")
+            font.setBold(True)
+            font.setPixelSize(int(min(w, h) * 0.045))
+            painter.setFont(font)
+            rect = QtCore.QRectF(w * 0.05, h * (1 - bars) - min(w, h) * 0.1, w * 0.9, min(w, h) * 0.07)
+            painter.setPen(QtGui.QColor(255, 120, 20, 90))
+            painter.drawText(rect.translated(2, 2), Qt.AlignRight | Qt.AlignVCenter, text)
+            painter.setPen(QtGui.QColor("#ff9a2e"))
+            painter.drawText(rect, Qt.AlignRight | Qt.AlignVCenter, text)
+    return _overlay_png("film-%d-%s-%s" % (int(bars * 100), "d" if stamp else "n", text.replace(" ", "").replace("'", "")),
+                        width, height, paint)
+
+
 def apply_video_template(window, template, files, title_text, position=None):
-    """Put `files` (cycled to fill the slots) on the timeline following `template`. One undo step.
-    Returns the number of items created (0 if nothing could be added)."""
+    """Lay `template` out on the timeline at the playhead. Slots get `files` in order; slots with no media
+    left become numbered placeholders to drop clips on. One undo step. Returns the number of items created."""
     from qt_api import QPointF
     from classes.query import Clip
+    from windows import placeholders
     app = get_app()
-    layers = window.top_unlocked_layers(3)
-    if not files or not layers:
-        return 0
     fps_info = app.project.get("fps")
     fps = float(fps_info["num"]) / float(fps_info["den"])
+    width, height = int(app.project.get("width") or 1920), int(app.project.get("height") or 1080)
     if position is None:
         position = max(0, window.preview_thread.current_frame - 1) / fps
-    media_layers = layers[1:3] if len(layers) >= 3 else layers[-1:] * 2
-    text_layer = layers[0]
-    step = template["slot"] - template["overlap"]
+    slots = template["slots"]
+    framed = any(s.get("frame") for s in slots)
+    texts = template.get("texts", [])
+    names = template.get("names")
+    roles = (["frameA", "mediaA", "frameB", "mediaB"] if framed else ["mediaA", "mediaB"])
+    if template.get("flash") or template.get("film"):
+        roles.append("fx")
+    if any(t.get("track", 1) == 1 for t in texts) or any("label" in s for s in slots):
+        roles.append("text1")
+    if names or any(t.get("track") == 2 for t in texts):
+        roles.append("text2")
+    if any(t.get("track") == 3 for t in texts):
+        roles.append("text3")
+    layers = dict(zip(roles, _layers_for(window, len(roles))))
     previous_transaction, previous_ids = app.updates.transaction_id, window.timeline.item_ids
     app.updates.transaction_id = str(uuid.uuid4())
     window.timeline.item_ids = []
+    placeholders.suspended = True
     created = []
-    try:
-        for n in range(template["slots"]):
-            file = files[n % len(files)]
-            item = window.timeline.addClip(file.id, QPointF(position + n * step, 0),
-                                           media_layers[n % len(media_layers)], call_manual_move=False)
-            if not item:
-                continue
-            clip = Clip.get(id=item["id"])
-            data = clip.data
-            source_start = float(data.get("start", 0.0))
-            available = float(data.get("end", 0.0)) - source_start
-            is_still = (data.get("reader") or {}).get("media_type") == "image" or available <= 0
-            length = template["slot"] if is_still else min(template["slot"], max(available, 1.0 / fps))
-            data["end"] = source_start + length
-            data["scale"] = 0    # crop to fill the frame
-            data.update(clip_motion(template, fps, length))
-            clip.save()
+
+    def picture(path, at, length, layer):
+        item = window.add_picture_to_timeline(path, position + at, layer, length, own_transaction=False)
+        if item:
             created.append(item["id"])
-        title = template.get("title")
-        if title and created:
-            from windows.thumbnail_editor import TEXT_PRESETS, render_text_overlay
-            preset = next((p for p in TEXT_PRESETS if p["id"] == title["style"]), TEXT_PRESETS[0])
-            path = os.path.join(info.USER_PATH, "title_overlays", "%s-%s.png" % (template["id"], uuid.uuid4().hex[:8]))
-            width = int(app.project.get("width") or 1920)
-            if render_text_overlay(preset["style"], title_text or preset["sample"], True, width, path):
-                item = window.add_picture_to_timeline(path, position + title["at"], text_layer, title["length"],
-                                                      own_transaction=False)
+        return item
+
+    try:
+        files = list(files or [])
+        for n, slot in enumerate(slots):
+            pair = "A" if n % 2 == 0 else "B"
+            layer = layers["media" + pair]
+            length = slot["len"]
+            overlap = 0.0 if n == 0 else max(0.0, slots[n - 1]["at"] + slots[n - 1]["len"] - slot["at"])
+            base = 0.74 if slot.get("frame") else 1.0
+            motion = clip_motion(slot, fps, length, n, overlap, base)
+            if slot.get("frame"):
+                picture(_overlay_png("card", width, height, _paint_card), slot["at"], length, layers["frame" + pair])
+                created_card = Clip.get(id=created[-1])
+                created_card.data.update(clip_motion(dict(slot), fps, length, n, overlap, 0.82))
+                created_card.save()
+            if n < len(files):
+                item = window.timeline.addClip(files[n].id, QPointF(position + slot["at"], 0), layer, call_manual_move=False)
+                if not item:
+                    continue
+                clip = Clip.get(id=item["id"])
+                data = clip.data
+                begin = float(data.get("start", 0.0))
+                available = float(data.get("end", 0.0)) - begin
+                is_still = (data.get("reader") or {}).get("media_type") == "image" or available <= 0
+                data["end"] = begin + (length if is_still else min(length, max(available, 1.0 / fps)))
+                data["scale"] = 0    # crop to fill the frame
+                data.update(motion)
+                clip.save()
+                created.append(item["id"])
+            else:
+                item = picture(placeholders.slate_path(n + 1, width, height), slot["at"], length, layer)
                 if item:
-                    created.append(item["id"])
+                    static = ({"scale_x": _curve([(1, base)]), "scale_y": _curve([(1, base)]),
+                               "rotation": _curve([(1, float(slot.get("tilt", 0.0)))])} if slot.get("frame") else None)
+                    placeholders.mark(Clip.get(id=item["id"]), n + 1, motion, static)
+            label = slot.get("label")
+            if label:
+                created.append(_text_clip(window, dict(label), position + slot["at"], layers["text1"], length))
+            if names:
+                created.append(_text_clip(window, {"text": names[n % len(names)], "style": "builtin:eg-pill", "gravity": "bottom",
+                                                   "y": 0.2, "size": 0.9}, position + slot["at"], layers["text2"], length))
+            if template.get("flash") and n > 0:
+                flash = picture(_overlay_png("flash", width, height, _paint_flash), slot["at"], 0.25, layers["fx"])
+                if flash:
+                    flash_clip = Clip.get(id=flash["id"])
+                    flash_clip.data["alpha"] = _curve([(1, 0.85), (max(2, int(0.25 * fps)), 0.0)])
+                    flash_clip.save()
+        film = template.get("film")
+        if film:
+            picture(_film_path(width, height, film["bars"], film["stamp"]), 0.0, template_length(template), layers["fx"])
+        for text in texts:
+            spec = dict(text)
+            if spec.get("main") and title_text:
+                spec["text"] = title_text
+            layer = layers[{1: "text1", 2: "text2", 3: "text3"}[spec.get("track", 1)]]
+            created.append(_text_clip(window, spec, position + spec["at"], layer, spec["len"]))
         if created:
             window.addSelection(created[0], "clip", clear_existing=True)
             window.timeline.geometry.mark_dirty()
             window.timeline.update()
     finally:
+        placeholders.suspended = False
         app.updates.transaction_id = previous_transaction
         window.timeline.item_ids = previous_ids
     return len(created)
@@ -180,6 +348,8 @@ def save_timeline_template(window, name, clip_ids=None):
         length = float(data["end"]) - float(data["start"])
         item = {"offset": float(data["position"]) - t0, "length": length, "rank": ranks[data["layer"]],
                 "props": {k: copy.deepcopy(data[k]) for k in MOTION_KEYS if k in data}}
+        if data.get("placeholder"):    # an empty slot keeps the motion the real media will get
+            item["props"] = copy.deepcopy(data["placeholder"].get("props") or {})
         if _is_text(data):
             item.update(kind="text", style=copy.deepcopy(data["direct_text"]))
         else:
@@ -234,19 +404,28 @@ def apply_user_template(window, entry, files, position=None):
     if position is None:
         position = max(0, window.preview_thread.current_frame - 1) / fps
     layers = _layers_for(window, max(entry.get("ranks", 1), 1))
-    media = [i for i in entry["items"] if i["kind"] == "media"]
-    if media and not files:
-        return 0
+    from windows import placeholders
+    width, height = int(project.get("width") or 1920), int(project.get("height") or 1080)
+    files = list(files or [])
     previous_transaction, previous_ids = app.updates.transaction_id, window.timeline.item_ids
     app.updates.transaction_id = str(uuid.uuid4())
     window.timeline.item_ids = []
+    placeholders.suspended = True
     created, slot = [], 0
     try:
         for item in entry["items"]:
             layer = layers[min(item["rank"], len(layers) - 1)]
             at = position + item["offset"]
+            if item["kind"] == "media" and slot >= len(files):
+                slot += 1
+                made = window.add_picture_to_timeline(placeholders.slate_path(slot, width, height), at, layer,
+                                                      item["length"], own_transaction=False)
+                if made:
+                    placeholders.mark(Clip.get(id=made["id"]), slot, item["props"])
+                    created.append(made["id"])
+                continue
             if item["kind"] == "media":
-                file = files[slot % len(files)]
+                file = files[slot]
                 slot += 1
                 made = window.timeline.addClip(file.id, QPointF(at, 0), layer, call_manual_move=False)
                 if not made:
@@ -273,6 +452,7 @@ def apply_user_template(window, entry, files, position=None):
             window.timeline.geometry.mark_dirty()
             window.timeline.update()
     finally:
+        placeholders.suspended = False
         app.updates.transaction_id = previous_transaction
         window.timeline.item_ids = previous_ids
     return len(created)
@@ -293,9 +473,10 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
                                 "Move and resize it in the preview. Styles you save in Thumbnail mode show here too.")
         hint.setWordWrap(True)
         col.addWidget(hint)
-        self.text_input = QtWidgets.QLineEdit("Your title")
-        self.text_input.setPlaceholderText("Title text")
-        self.text_input.setToolTip("The words used on the title you add")
+        self.text_input = QtWidgets.QLineEdit()
+        self.text_input.setPlaceholderText("Title text (optional)")
+        self.text_input.setToolTip("The words used on the title you add. Left empty, a template uses its own title; "
+                                   "titles are normal text clips, so you can also edit them on the timeline.")
         col.addWidget(self.text_input)
         self.tabs = QtWidgets.QTabWidget()
         col.addWidget(self.tabs, 1)
@@ -312,12 +493,16 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
         video_page = QtWidgets.QWidget()
         video_col = QtWidgets.QVBoxLayout(video_page)
         video_col.setContentsMargins(0, 6, 0, 0)
-        video_hint = QtWidgets.QLabel("Select your clips or photos in Project Files (in the order you want), "
-                                      "then click a template. They are cut, moved and titled for you at the playhead. "
-                                      "Everything stays editable on the timeline.")
+        video_hint = QtWidgets.QLabel("Click a template to lay it out at the playhead. Select clips or photos in Project "
+                                      "Files first to fill the slots in order; any slot left empty becomes a numbered "
+                                      "placeholder you drop a clip onto later. Everything stays editable.")
         video_hint.setWordWrap(True)
         video_col.addWidget(video_hint)
         video_col.addWidget(self.video_list, 1)
+        fill_button = QtWidgets.QPushButton("Fill empty slots with selected media")
+        fill_button.setToolTip("Pours the clips selected in Project Files into the template placeholders, first to last")
+        fill_button.clicked.connect(self.fill_empty_slots)
+        video_col.addWidget(fill_button)
         save_button = QtWidgets.QPushButton("Save my timeline as a template...")
         save_button.setToolTip("Saves the selected timeline clips (or all of them) with their timing, motion and text")
         save_button.clicked.connect(self.save_template)
@@ -352,7 +537,7 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
     def refresh_video_templates(self):
         self.video_list.clear()
         for template in VIDEO_TEMPLATES:
-            card = QtWidgets.QListWidgetItem("%s\n%d clips, %.0f s" % (template["name"], template["slots"], template_length(template)))
+            card = QtWidgets.QListWidgetItem("%s\n%d clips, %.0f s" % (template["name"], len(template["slots"]), template_length(template)))
             card.setIcon(QtGui.QIcon(template_icon(template)))
             card.setToolTip(template["about"])
             card.setData(Qt.UserRole, template["id"])
@@ -401,20 +586,35 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
         files = self.window.selected_files()
         entry = self.templates.get("video", tid)
         if entry is not None:
-            if entry["items"] and any(i["kind"] == "media" for i in entry["items"]) and not files:
-                self.window.statusBar.showMessage("Select your clips or photos in Project Files first, then click the template.", 6000)
-                return
             added = apply_user_template(self.window, entry, files)
-            self.window.statusBar.showMessage("Added %s: %d items on the timeline." % (entry["name"], added), 5000)
+            self.window.statusBar.showMessage(self.added_message(entry["name"], added, files), 6000)
             return
         if template is None:
             return
-        if not files:
-            self.window.statusBar.showMessage("Select your clips or photos in Project Files first, then click a template.", 6000)
-            return
         added = apply_video_template(self.window, template, files, self.text_input.text().strip())
         self.window.statusBar.showMessage(
-            "Added %s: %d items on the timeline." % (template["name"], added) if added else "Could not add the template.", 5000)
+            self.added_message(template["name"], added, files) if added else "Could not add the template.", 6000)
+
+    @staticmethod
+    def added_message(name, added, files):
+        from windows import placeholders
+        empty = placeholders.count()
+        message = "Added %s: %d items on the timeline." % (name, added)
+        if empty:
+            message += " %d empty slot%s: drop a clip on %s, or select media and press Fill empty slots." % (
+                empty, "" if empty == 1 else "s", "it" if empty == 1 else "them")
+        return message
+
+    def fill_empty_slots(self):
+        from windows import placeholders
+        files = self.window.selected_files()
+        if not placeholders.count():
+            self.window.statusBar.showMessage("There are no empty template slots on the timeline.", 5000)
+        elif not files:
+            self.window.statusBar.showMessage("Select clips or photos in Project Files first, then press Fill empty slots.", 6000)
+        else:
+            done = placeholders.fill(self.window, files)
+            self.window.statusBar.showMessage("Filled %d empty slot%s." % (done, "" if done == 1 else "s"), 5000)
 
     def showEvent(self, event):
         super().showEvent(event)

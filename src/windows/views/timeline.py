@@ -4789,6 +4789,12 @@ class TimelineView(updates.UpdateInterface, ViewClass):
         if auto_transition:
             new_clip["_auto_transition"] = True
 
+        # Dropped onto a template placeholder? Take its slot (position, length, motion) and replace it.
+        from windows import placeholders
+        slot = placeholders.adopt(new_clip)
+        if slot is not None:
+            slot.delete()
+
         # Add the clip to the timeline
         self._ensure_layers_exist([track])
         self.update_clip_data(new_clip, only_basic_props=False, ignore_refresh=ignore_refresh)
