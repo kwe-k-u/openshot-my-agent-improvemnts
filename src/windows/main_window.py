@@ -397,6 +397,11 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         app = get_app()
         _ = app._tr  # Get translation function
 
+        # An unsaved thumbnail design gets its own prompt
+        editor = getattr(self, "thumbnail_editor", None)
+        if editor is not None and not editor.confirm_new_design(self):
+            return
+
         # Do we have unsaved changes?
         if app.project.needs_save():
             ret = QMessageBox.question(
@@ -435,6 +440,10 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         # Refresh files views
         self.refreshFilesSignal.emit()
         log.info("New Project created.")
+
+        # Start a blank thumbnail design too (saved templates are kept: they live in the user folder)
+        if editor is not None:
+            editor.new_design()
 
         # Set Window title
         self.SetWindowTitle()
@@ -3708,16 +3717,31 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             self.thumbnailPage.hide()
 
     def _set_video_undo_shortcuts(self, enabled):
-        """The thumbnail editor keeps its own undo history, so the video editor's Undo/Redo keys step aside."""
+        """The thumbnail editor has its own keys (undo, delete, copy, paste, zoom...). While it is showing, the video
+        editor's actions give those keys up, otherwise both would claim them and neither would fire."""
         saved = getattr(self, "_saved_undo_keys", None)
         if enabled and saved:
-            for action, keys in saved.items():
-                action.setShortcuts(keys)
+            for target, keys in saved.items():
+                if isinstance(target, QShortcut):
+                    target.setKey(keys)
+                else:
+                    target.setShortcuts(keys)
             self._saved_undo_keys = None
         elif not enabled and not saved:
-            self._saved_undo_keys = {action: action.shortcuts() for action in (self.actionUndo, self.actionRedo)}
-            for action in self._saved_undo_keys:
-                action.setShortcuts([])
+            from windows.thumbnail_editor import EDITOR_SHORTCUT_KEYS
+            taken = {QKeySequence(key).toString() for key in EDITOR_SHORTCUT_KEYS}
+            saved = {}
+            for action in self.findChildren(QAction):
+                keys = action.shortcuts()
+                if any(key.toString() in taken for key in keys):
+                    saved[action] = keys
+                    action.setShortcuts([key for key in keys if key.toString() not in taken])
+            editor = getattr(self, "thumbnail_editor", None)
+            for shortcut in self.findChildren(QShortcut):
+                if shortcut.parent() is not editor and shortcut.key().toString() in taken:
+                    saved[shortcut] = shortcut.key()
+                    shortcut.setKey(QKeySequence())
+            self._saved_undo_keys = saved
 
     def _position_thumbnail_page(self):
         page = getattr(self, "thumbnailPage", None)
