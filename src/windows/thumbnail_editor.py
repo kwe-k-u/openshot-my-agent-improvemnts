@@ -1277,18 +1277,24 @@ class _InlineListMixin:
             self.hidePopup()
             return
         host = self.window()
+        from windows.editor_widgets import RoundedItemDelegate
+        previews = isinstance(self, QtWidgets.QFontComboBox)
+        row_height = 32 if previews else 30
         listing = QtWidgets.QListWidget(host)
         listing.setFocusPolicy(Qt.NoFocus)
         listing.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        listing.setStyleSheet("QListWidget { border: 1px solid #2f8cff; background: #141923; color: #ffffff; }"
-                              "QListWidget::item { padding: 5px 8px; }"
-                              "QListWidget::item:selected, QListWidget::item:hover { background: #26405f; }")
+        listing.setMouseTracking(True)
+        listing.setUniformItemSizes(True)
+        listing.setStyleSheet("QListWidget { border: 1px solid #2f8cff; border-radius: 10px; background: #141923;"
+                              " outline: 0; padding: 3px; }")
+        listing.setItemDelegate(RoundedItemDelegate(listing, preview_fonts=previews, row_height=row_height))
         for i in range(self.count()):
             listing.addItem(self.itemText(i))
         listing.setCurrentRow(self.currentIndex())
+        listing.scrollToItem(listing.currentItem(), QtWidgets.QAbstractItemView.PositionAtCenter)
         rows = max(1, min(self.count(), self.MAX_ROWS))
-        height = rows * listing.sizeHintForRow(0) + 4 if self.count() else 24
-        width = max(self.width(), 180)
+        height = rows * row_height + 10 if self.count() else 24
+        width = max(self.width(), 260 if previews else 180)
         origin = self.mapTo(host, QtCore.QPoint(0, self.height()))
         if origin.y() + height > host.height():
             origin = self.mapTo(host, QtCore.QPoint(0, -height))
@@ -1376,7 +1382,8 @@ class ColorButton(QtWidgets.QPushButton):
 
     def __init__(self, color="#ffffff", parent=None):
         super().__init__(parent)
-        self.setFixedWidth(56)
+        self.setMinimumWidth(48)
+        self.setCursor(Qt.PointingHandCursor)
         self._color = QtGui.QColor(color)
         self._paint()
         self.clicked.connect(self._pick)
@@ -1391,11 +1398,14 @@ class ColorButton(QtWidgets.QPushButton):
     def _paint(self):
         # Scoped by object name so the colour never leaks into dialogs opened from this button
         self.setObjectName("colorSwatchButton")
-        self.setStyleSheet("QPushButton#colorSwatchButton { background-color: %s; border: 1px solid #888; min-height: 20px; }"
+        self.setStyleSheet("QPushButton#colorSwatchButton { background-color: %s; border: 1px solid rgba(255, 255, 255, 70);"
+                           " border-radius: 7px; min-height: 22px; padding: 0; }"
+                           "QPushButton#colorSwatchButton:hover { border: 2px solid #ffffff; }"
                            % self._color.name())
 
     def _pick(self):
-        color = QtWidgets.QColorDialog.getColor(self._color, self.window(), "Choose colour")
+        from windows.editor_widgets import ColorPickerDialog
+        color = ColorPickerDialog.get_color(self._color, self.window(), "Choose colour")
         if color.isValid():
             self.set_color(color)
             self.changed.emit(color)
@@ -1875,13 +1885,20 @@ class ThumbnailEditor(QtWidgets.QWidget):
         return strip
 
     def _build_side_panel(self):
+        from windows import editor_widgets as ew
         side = QtWidgets.QWidget()
-        side.setMinimumWidth(220)
+        side.setObjectName("sidePane")
+        side.setMinimumWidth(250)
+        side.setStyleSheet(ew.pane_stylesheet())
         col = QtWidgets.QVBoxLayout(side)
         col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(6)
 
-        col.addWidget(QtWidgets.QLabel("Layers"))
+        layers_title = QtWidgets.QLabel("LAYERS")
+        layers_title.setObjectName("paneTitle")
+        col.addWidget(layers_title)
         self.layers_list = QtWidgets.QListWidget()
+        self.layers_list.setObjectName("layersList")
         self.layers_list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.layers_list.itemSelectionChanged.connect(self._on_layer_selection)
         self.layers_list.itemChanged.connect(self._on_layer_toggled)
@@ -1889,6 +1906,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self.layers_list.customContextMenuRequested.connect(self._layers_menu)
         col.addWidget(self.layers_list, 1)
         buttons = QtWidgets.QHBoxLayout()
+        buttons.setSpacing(6)
         for text, slot in (("Up", lambda: self.move_layer(1)), ("Down", lambda: self.move_layer(-1)),
                            ("Copy", self.duplicate_selected), ("Delete", self.delete_selected)):
             button = QtWidgets.QPushButton(text)
@@ -1896,12 +1914,18 @@ class ThumbnailEditor(QtWidgets.QWidget):
             buttons.addWidget(button)
         col.addLayout(buttons)
 
-        col.addWidget(QtWidgets.QLabel("Properties"))
+        props_title = QtWidgets.QLabel("PROPERTIES")
+        props_title.setObjectName("paneTitle")
+        col.addWidget(props_title)
         self.props_stack = QtWidgets.QStackedWidget()
         self._build_properties()
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        scroll.viewport().setAutoFillBackground(False)
+        self.props_stack.setAutoFillBackground(False)
         scroll.setWidget(self.props_stack)
         col.addWidget(scroll, 3)
         return side
@@ -1910,39 +1934,53 @@ class ThumbnailEditor(QtWidgets.QWidget):
         spin = QtWidgets.QSpinBox()
         spin.setRange(low, high)
         spin.setSingleStep(step)
+        spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
         spin.valueChanged.connect(lambda _=0: None if self._loading else slot())
         return spin
 
     def _build_properties(self):
+        from windows.editor_widgets import Card, SliderField
         # page 0: nothing selected -> page background
         page = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(page)
+        page_col = QtWidgets.QVBoxLayout(page)
+        page_col.setContentsMargins(0, 0, 0, 0)
+        page_col.setSpacing(8)
         self.page_bg_button = ColorButton("#ffffff")
         self.page_bg_button.changed.connect(self._on_page_bg)
-        form.addRow("Page colour", self.page_bg_button)
-        form.addRow(QtWidgets.QLabel("Select something on the canvas to edit it."))
+        page_card = Card("Page")
+        page_card.add_labeled("Background colour", self.page_bg_button)
+        page_col.addWidget(page_card)
+        hint = QtWidgets.QLabel("Select something on the canvas to edit it.")
+        hint.setObjectName("hintLabel")
+        page_col.addWidget(hint)
+        page_col.addStretch(1)
         self.props_stack.addWidget(page)
 
         # page 1: selected item
         item_page = QtWidgets.QWidget()
         outer = QtWidgets.QVBoxLayout(item_page)
         outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(8)
         self.multi_label = QtWidgets.QLabel()
+        self.multi_label.setObjectName("hintLabel")
         self.multi_label.hide()
         outer.addWidget(self.multi_label)
-        common = QtWidgets.QFormLayout()
         self.x_spin = self._spin(-5000, 10000, self._apply_common)
         self.y_spin = self._spin(-5000, 10000, self._apply_common)
         self.w_spin = self._spin(10, 10000, self._apply_common)
         self.h_spin = self._spin(10, 10000, self._apply_common)
         self.rot_spin = self._spin(-180, 180, self._apply_common)
         self.opacity_spin = self._spin(0, 100, self._apply_common)
-        for label, spin in (("X", self.x_spin), ("Y", self.y_spin), ("Width", self.w_spin),
-                            ("Height", self.h_spin), ("Rotation", self.rot_spin), ("Opacity %", self.opacity_spin)):
-            common.addRow(label, spin)
+        for prefix, spin in (("X  ", self.x_spin), ("Y  ", self.y_spin), ("W  ", self.w_spin), ("H  ", self.h_spin)):
+            spin.setPrefix(prefix)
+        common = Card("Position and size")
+        for spin in (self.x_spin, self.y_spin, self.w_spin, self.h_spin):
+            common.add(spin, span=1)
+        common.add(SliderField("Rotation", self.rot_spin, "°"))
+        common.add(SliderField("Opacity", self.opacity_spin, "%"))
+        outer.addWidget(common)
         self.kind_stack = QtWidgets.QStackedWidget()
         outer.addWidget(self.kind_stack)
-        outer.addLayout(common)
         outer.addStretch(1)
         self.kind_stack.addWidget(self._image_props())
         self.kind_stack.addWidget(self._text_props())
@@ -1961,9 +1999,18 @@ class ThumbnailEditor(QtWidgets.QWidget):
         stack.currentChanged.connect(update)
         update(stack.currentIndex())
 
-    def _image_props(self):
+    @staticmethod
+    def _cards_page(*cards):
         widget = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(widget)
+        column = QtWidgets.QVBoxLayout(widget)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(8)
+        for card in cards:
+            column.addWidget(card)
+        return widget
+
+    def _image_props(self):
+        from windows.editor_widgets import Card, SliderField
         self.zoom_spin = QtWidgets.QDoubleSpinBox()
         self.zoom_spin.setRange(1.0, 5.0)
         self.zoom_spin.setSingleStep(0.1)
@@ -1978,30 +2025,42 @@ class ThumbnailEditor(QtWidgets.QWidget):
         replace.clicked.connect(self.replace_selected_photo)
         clear = QtWidgets.QPushButton("Empty this slot")
         clear.clicked.connect(self.clear_selected_photo)
-        form.addRow("Zoom", self.zoom_spin)
-        form.addRow("Shift left/right", self.fx_slider)
-        form.addRow("Shift up/down", self.fy_slider)
-        form.addRow("Corner radius", self.img_radius_spin)
-        form.addRow(replace)
-        form.addRow(clear)
-        return widget
+        card = Card("Photo")
+        card.add(SliderField("Zoom", self.zoom_spin, "×"))
+        card.add(SliderField("Shift left / right", self.fx_slider, "%"))
+        card.add(SliderField("Shift up / down", self.fy_slider, "%"))
+        card.add(SliderField("Corner radius", self.img_radius_spin, " px"))
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.setSpacing(6)
+        buttons.addWidget(replace)
+        buttons.addWidget(clear)
+        card.add_layout(buttons)
+        return self._cards_page(card)
 
     def _text_props(self):
-        widget = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(widget)
+        from windows.editor_widgets import Card, SliderField
         edit = QtWidgets.QPushButton("Edit text...")
         edit.clicked.connect(lambda: self._edit_item(self.single_item()))
         self.font_combo = InlineFontComboBox()
         self.font_combo.currentFontChanged.connect(lambda _=None: None if self._loading else self._apply_text())
         self.size_spin = self._spin(8, 600, self._apply_text)
-        self.bold_check = QtWidgets.QCheckBox("Bold")
-        self.italic_check = QtWidgets.QCheckBox("Italic")
+        self.size_spin.setSuffix(" px")
+        self.bold_check = QtWidgets.QPushButton("B")
+        self.italic_check = QtWidgets.QPushButton("I")
+        for toggle, bold, italic in ((self.bold_check, True, False), (self.italic_check, False, True)):
+            toggle.setCheckable(True)
+            toggle.setObjectName("toggleButton")
+            toggle.setToolTip("Bold" if bold else "Italic")
+            face = toggle.font()
+            face.setBold(bold)
+            face.setItalic(italic)
+            toggle.setFont(face)
         self.align_combo = InlineComboBox()
         self.align_combo.addItems(["left", "center", "right"])
         self.align_combo.currentIndexChanged.connect(lambda _=0: None if self._loading else self._apply_text())
         self.text_color = ColorButton("#ffffff")
         self.color2_button = ColorButton("#ffa200")
-        self.gradient_check = QtWidgets.QCheckBox("Gradient to")
+        self.gradient_check = QtWidgets.QCheckBox("Fade to")
         self.outline_color = ColorButton("#000000")
         self.outline_spin = self._spin(0, 60, self._apply_text)
         self.shadow_check = QtWidgets.QCheckBox("Shadow")
@@ -2019,33 +2078,45 @@ class ThumbnailEditor(QtWidgets.QWidget):
                        self.box_color_button):
             button.changed.connect(lambda _c: self._apply_text())
 
-        def pair(first, second):
-            row = QtWidgets.QHBoxLayout()
-            row.addWidget(first)
-            row.addWidget(second)
-            return row
+        text_card = Card("Text")
+        text_card.add(edit)
+        text_card.add_labeled("Font", self.font_combo)
+        text_card.add_pair("Size", self.size_spin, "Align", self.align_combo)
+        style_row = QtWidgets.QHBoxLayout()
+        style_row.setSpacing(6)
+        style_row.addWidget(self.bold_check)
+        style_row.addWidget(self.italic_check)
+        style_row.addStretch(1)
+        text_card.add_layout(style_row)
 
-        form.addRow(edit)
-        form.addRow("Font", self.font_combo)
-        form.addRow("Size", self.size_spin)
-        form.addRow(pair(self.bold_check, self.italic_check))
-        form.addRow("Align", self.align_combo)
-        form.addRow("Colour", self.text_color)
-        form.addRow(pair(self.gradient_check, self.color2_button))
-        form.addRow("Outline colour", self.outline_color)
-        form.addRow("Outline width", self.outline_spin)
-        form.addRow(pair(self.shadow_check, self.shadow_color_button))
-        form.addRow("Shadow distance", self.shadow_spin)
-        form.addRow("Shadow softness", self.shadow_blur_spin)
-        form.addRow("Curve", self.curve_spin)
-        form.addRow("Letter spacing", self.spacing_spin)
-        form.addRow(pair(self.box_check, self.box_color_button))
-        form.addRow("Box roundness", self.box_radius_spin)
-        return widget
+        colour_card = Card("Colour")
+        colour_card.add_labeled("Fill", self.text_color)
+        fade_row = QtWidgets.QHBoxLayout()
+        fade_row.setSpacing(8)
+        fade_row.addWidget(self.gradient_check)
+        fade_row.addWidget(self.color2_button, 1)
+        colour_card.add_layout(fade_row)
+
+        outline_card = Card("Outline")
+        outline_card.add_labeled("Colour", self.outline_color)
+        outline_card.add(SliderField("Width", self.outline_spin, " px"))
+
+        shadow_card = Card(check=self.shadow_check)
+        shadow_card.add_labeled("Colour", self.shadow_color_button)
+        shadow_card.add(SliderField("Distance", self.shadow_spin, " px"))
+        shadow_card.add(SliderField("Softness", self.shadow_blur_spin, " px"))
+
+        shape_card = Card("Spacing and curve")
+        shape_card.add(SliderField("Curve", self.curve_spin))
+        shape_card.add(SliderField("Letter spacing", self.spacing_spin))
+
+        box_card = Card(check=self.box_check)
+        box_card.add_labeled("Colour", self.box_color_button)
+        box_card.add(SliderField("Roundness", self.box_radius_spin))
+        return self._cards_page(text_card, colour_card, outline_card, shadow_card, shape_card, box_card)
 
     def _shape_props(self):
-        widget = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(widget)
+        from windows.editor_widgets import Card, SliderField
         self.shape_color = ColorButton("#2a82da")
         self.shape_color.changed.connect(lambda _c: self._apply_shape())
         self.shape_radius_spin = self._spin(0, 1000, self._apply_shape)
@@ -2053,11 +2124,12 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self.ellipse_check.toggled.connect(lambda _=False: None if self._loading else self._apply_shape())
         self.arrow_check = QtWidgets.QCheckBox("Arrow (points right; rotate it)")
         self.arrow_check.toggled.connect(lambda _=False: None if self._loading else self._apply_shape())
-        form.addRow("Colour", self.shape_color)
-        form.addRow("Corner radius", self.shape_radius_spin)
-        form.addRow(self.ellipse_check)
-        form.addRow(self.arrow_check)
-        return widget
+        card = Card("Shape")
+        card.add_labeled("Colour", self.shape_color)
+        card.add(SliderField("Corner radius", self.shape_radius_spin, " px"))
+        card.add(self.ellipse_check)
+        card.add(self.arrow_check)
+        return self._cards_page(card)
 
     # ------------------------------------------------------------------ canvas size
     def _on_preset(self, index):
@@ -2969,12 +3041,19 @@ class ThumbnailEditor(QtWidgets.QWidget):
             self._changed()
             return
         item = boxes[0]
-        item.setPos(self.x_spin.value(), self.y_spin.value())
-        if isinstance(item, TextItem):
-            item.set_size(self.w_spin.value(), item.h)
-            item.refit()
-        else:
-            item.set_size(self.w_spin.value(), self.h_spin.value())
+        # Moving or resizing makes the item report a geometry change, which would copy its old rotation and
+        # opacity back into these spin boxes before they are applied; hold that off while applying.
+        was_loading = self._loading
+        self._loading = True
+        try:
+            item.setPos(self.x_spin.value(), self.y_spin.value())
+            if isinstance(item, TextItem):
+                item.set_size(self.w_spin.value(), item.h)
+                item.refit()
+            else:
+                item.set_size(self.w_spin.value(), self.h_spin.value())
+        finally:
+            self._loading = was_loading
         item.setRotation(self.rot_spin.value())
         item.setOpacity(self.opacity_spin.value() / 100.0)
         self._base_common = (self.rot_spin.value(), self.opacity_spin.value())
