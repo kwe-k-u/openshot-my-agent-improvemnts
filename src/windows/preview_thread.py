@@ -49,7 +49,7 @@ class PreviewParent(QObject, UpdateInterface):
         """ This method is invoked by the UpdateManager each time a change happens (i.e UpdateInterface) """
 
         # Ignore changes that don't affect libopenshot
-        if action and len(action.key) >= 1 and action.key[0].lower() in ["files", "history", "markers", "layers", "scale", "profile", "sample_rate", "export_settings", "settings", "brand_guide", "file_folders"]:
+        if action and len(action.key) >= 1 and action.key[0].lower() in ["files", "history", "markers", "layers", "scale", "profile", "sample_rate", "export_settings", "settings", "brand_guide", "file_folders", "photo_design"]:
             return
 
         if not getattr(self, "_use_timeline_sync_max", True):

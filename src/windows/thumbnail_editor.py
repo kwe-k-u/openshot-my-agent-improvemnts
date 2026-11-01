@@ -4043,6 +4043,10 @@ class ThumbnailEditor(QtWidgets.QWidget):
                     self._add_library(key)
         self._reset_history()
 
+    def mark_saved(self):
+        self.commit()
+        self._clean_key = self._state_key()
+
     def save_design(self):
         path, _filter = QtWidgets.QFileDialog.getSaveFileName(self, "Save design", "design.osthumb",
                                                               "Thumbnail design (*.osthumb)")

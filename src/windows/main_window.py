@@ -161,7 +161,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             self._pending_close_geometry = save_geometry()
 
         # Prompt user to save (if needed)
-        if app.project.needs_save():
+        if self.project_needs_save():
             log.info('Prompt user to save project')
             # Translate object
             _ = app._tr
@@ -397,13 +397,10 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         app = get_app()
         _ = app._tr  # Get translation function
 
-        # An unsaved thumbnail design gets its own prompt
         editor = getattr(self, "thumbnail_editor", None)
-        if editor is not None and not editor.confirm_new_design(self):
-            return
 
         # Do we have unsaved changes?
-        if app.project.needs_save():
+        if self.project_needs_save():
             ret = QMessageBox.question(
                 self,
                 _("Unsaved Changes"),
@@ -602,6 +599,41 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             return
         self.proxy_service.delete_internal_project_proxy_files()
 
+    def project_needs_save(self):
+        """Unsaved video changes, or unsaved photo editor pages (they are saved inside the project)."""
+        if get_app().project.needs_save():
+            return True
+        editor = getattr(self, "thumbnail_editor", None)
+        return editor is not None and editor.is_dirty()
+
+    def ensure_thumbnail_editor(self):
+        """The photo editor is built on first use; this builds it without switching to it."""
+        if self.thumbnail_editor is None:
+            from windows.thumbnail_editor import ThumbnailEditor
+            self.thumbnail_editor = ThumbnailEditor(self, self.thumbnailPage)
+            self.thumbnailPage.layout().addWidget(self.thumbnail_editor)
+        return self.thumbnail_editor
+
+    def store_photo_design(self):
+        """Copy the photo editor design into the project data (straight into the store: it is not a timeline change)."""
+        project = get_app().project
+        editor = getattr(self, "thumbnail_editor", None)
+        if editor is None:
+            return    # never opened this session: keep whatever the project already holds
+        try:
+            project._data["photo_design"] = editor.design_dict()
+            editor.mark_saved()
+        except Exception:
+            log.error("Could not store the photo editor pages in the project", exc_info=1)
+
+    def restore_photo_design(self):
+        design = get_app().project._data.get("photo_design")
+        editor = getattr(self, "thumbnail_editor", None)
+        if design and design.get("pages"):
+            self.ensure_thumbnail_editor().load_design(json.loads(json.dumps(design)))
+        elif editor is not None:
+            editor.new_design()
+
     def _refresh_clear_menu_action_states(self):
         has_internal_optimized = bool(getattr(self, "proxy_service", None) and self.proxy_service.has_internal_project_proxy_files())
         self.actionClearOptimizedFiles.setEnabled(has_internal_optimized)
@@ -616,6 +648,9 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
                 # Update history in project data
                 s = app.get_settings()
                 app.updates.save_history(app.project, s.get("history-limit"))
+
+                # The photo editor pages travel with the project
+                self.store_photo_design()
 
                 # Save recovery file
                 self.save_recovery(file_path)
@@ -749,7 +784,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         QCoreApplication.processEvents()
 
         # Do we have unsaved changes?
-        if interactive and app.project.needs_save():
+        if interactive and self.project_needs_save():
             ret = QMessageBox.question(
                 self,
                 _("Unsaved Changes"),
@@ -786,6 +821,9 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
 
                 # Reset undo/redo history
                 app.updates.load_history(app.project)
+
+                # Photo editor pages saved with this project
+                self.restore_photo_design()
 
                 # Refresh files views
                 self.refreshFilesSignal.emit()
@@ -883,7 +921,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             )
 
         # Do we have unsaved changes?
-        if app.project.needs_save():
+        if self.project_needs_save():
             ret = QMessageBox.question(
                 self,
                 _("Unsaved Changes"),
@@ -3712,10 +3750,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         (self.actionModeThumbnail if mode == "thumbnail" else self.actionModeVideo).setChecked(True)
         self._set_video_undo_shortcuts(mode != "thumbnail")
         if mode == "thumbnail":
-            if self.thumbnail_editor is None:
-                from windows.thumbnail_editor import ThumbnailEditor
-                self.thumbnail_editor = ThumbnailEditor(self, self.thumbnailPage)
-                self.thumbnailPage.layout().addWidget(self.thumbnail_editor)
+            self.ensure_thumbnail_editor()
             self._position_thumbnail_page()
             self.thumbnailPage.show()
             self.thumbnailPage.raise_()
@@ -4233,7 +4268,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
 
         # Determine if the project needs saving (has any unsaved changes)
         save_indicator = ""
-        if app.project.needs_save():
+        if self.project_needs_save():
             save_indicator = "*"
             self.actionSave.setEnabled(True)
         else:
