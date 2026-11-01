@@ -16,12 +16,18 @@ from qt_api import QtCore, QtWidgets
 from classes import info
 from classes.logger import log
 
-LEVELS = (("Full quality", 1.0, "Sharpest picture, slowest on heavy clips"),
-          ("Half resolution", 0.5, "Four times fewer pixels to draw"),
-          ("Quarter resolution", 0.25, "Sixteen times fewer pixels: fastest, softer picture"))
+# (menu text, short side of the preview in pixels or 0 for "as large as the preview window", tooltip)
+LEVELS = (("Full (window size)", 0, "Sharpest picture, slowest on heavy clips"),
+          ("1080p", 1080, "1920 x 1080 for a landscape project"),
+          ("720p", 720, "1280 x 720 for a landscape project"),
+          ("540p", 540, "960 x 540 for a landscape project"),
+          ("480p", 480, "854 x 480 for a landscape project"),
+          ("360p", 360, "640 x 360 for a landscape project"),
+          ("240p", 240, "426 x 240: fastest for heavy clips, soft picture"),
+          ("144p", 144, "256 x 144: draft quality"))
 MIN_SIDE = 96    # never render the preview smaller than this
 
-state = {"factor": 1.0, "auto_optimize": False}
+state = {"height": 0, "auto_optimize": False}
 _listeners = []
 
 
@@ -33,8 +39,11 @@ def load():
     try:
         with open(_path(), encoding="utf-8") as handle:
             saved = json.load(handle)
-        if saved.get("factor") in [level[1] for level in LEVELS]:
-            state["factor"] = float(saved["factor"])
+        if saved.get("height") in [level[1] for level in LEVELS]:
+            state["height"] = int(saved["height"])
+        elif saved.get("factor") in (0.5, 0.25):    # older settings: Half / Quarter
+            state["height"] = 540 if saved["factor"] == 0.5 else 270
+            state["height"] = min((level[1] for level in LEVELS if level[1]), key=lambda v: abs(v - state["height"]))
         state["auto_optimize"] = bool(saved.get("auto_optimize", False))
     except (OSError, ValueError, AttributeError):
         pass
@@ -49,24 +58,27 @@ def save():
         log.warning("Could not save the preview quality", exc_info=True)
 
 
-def factor():
-    return state["factor"]
+def target_height():
+    return state["height"]
 
 
 def scaled(width, height):
-    """The size to render the preview at, given the size of the preview widget."""
-    k = state["factor"]
-    if k >= 1.0:
-        return width, height
+    """The size to render the preview at, given the size of the preview widget.
+
+    A level such as 720p fixes the short side of the picture (the height of a landscape project, the width of a
+    portrait one). It never renders more pixels than the preview widget has."""
+    target = state["height"]
     smallest = min(width, height) or 1
-    k = max(k, min(1.0, MIN_SIDE / float(smallest)))
+    if target <= 0 or target >= smallest:
+        return width, height
+    k = max(target, MIN_SIDE) / float(smallest)
     return max(1, round(width * k)), max(1, round(height * k))
 
 
-def set_factor(value):
-    if state["factor"] == value:
+def set_height(value):
+    if state["height"] == value:
         return
-    state["factor"] = float(value)
+    state["height"] = int(value)
     save()
     for listener in list(_listeners):
         listener()
@@ -82,8 +94,8 @@ def add_listener(listener):
 
 
 def label():
-    for name, k, _tip in LEVELS:
-        if k == state["factor"]:
+    for name, value, _tip in LEVELS:
+        if value == state["height"]:
             return name
     return LEVELS[0][0]
 
@@ -141,12 +153,12 @@ class AutoOptimize:
 def build_menu(button, window):
     menu = QtWidgets.QMenu(button)
     group = QtGui_ActionGroup(menu)
-    for name, k, tip in LEVELS:
+    for name, height, tip in LEVELS:
         action = menu.addAction(name)
         action.setCheckable(True)
         action.setToolTip(tip)
-        action.setChecked(state["factor"] == k)
-        action.triggered.connect(lambda _checked=False, value=k: set_factor(value))
+        action.setChecked(state["height"] == height)
+        action.triggered.connect(lambda _checked=False, value=height: set_height(value))
         group.addAction(action)
     menu.addSeparator()
     optimize = menu.addAction("Optimize large videos now (proxies)")

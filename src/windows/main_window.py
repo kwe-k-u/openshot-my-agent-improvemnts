@@ -3602,6 +3602,12 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         else:
             self.menuFile.addAction(self.actionAIAgents)
 
+    def _init_localsend(self):
+        """The LocalSend window (File menu): receive files from, and send exports to, other devices."""
+        from windows.localsend_dialog import LocalSendManager
+        self.localsend = LocalSendManager(self)
+        self.localsend.add_menu_action(self.menuFile, getattr(self, "actionSaveFrame", None))
+
     def _init_studio_ui(self):
         """Create the Video/Thumbnail mode switch, the expand-preview button and the thumbnail page."""
         from qt_api import QtWidgets
@@ -4626,6 +4632,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         self.actionTransitionsShowAll.setChecked(True)
         self.transitionsToolbar.addAction(self.actionTransitionsShowAll)
         self.transitionsToolbar.addAction(self.actionTransitionsShowCommon)
+        from windows import favorites
+        favorites.add_toolbar_buttons(self, self.transitionsToolbar, "transitions")
         self.transitionsFilter = QLineEdit(self.transitionsToolbar)
         self.transitionsFilter.setObjectName("transitionsFilter")
         self.transitionsFilter.setPlaceholderText(_("Filter"))
@@ -4646,6 +4654,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         self.effectsToolbar.addAction(self.actionEffectsShowAll)
         self.effectsToolbar.addAction(self.actionEffectsShowVideo)
         self.effectsToolbar.addAction(self.actionEffectsShowAudio)
+        favorites.add_toolbar_buttons(self, self.effectsToolbar, "effects")
         self.effectsFilter.setObjectName("effectsFilter")
         self.effectsFilter.setPlaceholderText(_("Filter"))
         self.effectsFilter.setClearButtonEnabled(True)
@@ -5945,6 +5954,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         self.setup_toolbars()
         self._init_studio_ui()
         self._init_mcp()
+        self._init_localsend()
         self.generation_service = GenerationService(self)
         self.proxy_service = ProxyService(self)
         self.generation_queue = GenerationQueueManager(self)

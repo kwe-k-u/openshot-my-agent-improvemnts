@@ -4084,6 +4084,14 @@ class TimelineView(updates.UpdateInterface, ViewClass):
         menu.addAction(self.window.actionAddTrackAbove)
         menu.addAction(self.window.actionAddTrackBelow)
         menu.addAction(self.window.actionRenameTrack)
+        from windows import track_types
+        type_menu = menu.addMenu(_("Track type"))
+        current_type = track.data.get("track_type") or "any"
+        for key, name, _short in track_types.TYPES:
+            type_action = type_menu.addAction(_(name))
+            type_action.setCheckable(True)
+            type_action.setChecked(key == current_type)
+            type_action.triggered.connect(partial(track_types.set_type, track, key))
         if found_gap:
             # Add 'Remove Gap' Menu
             log.info(f"Found gap at {first_gap_start}")
@@ -4785,6 +4793,8 @@ class TimelineView(updates.UpdateInterface, ViewClass):
 
         # Use the passed position and track directly
         new_clip["position"] = position.x()
+        from windows import track_types
+        track = track_types.route(new_clip, track)
         new_clip["layer"] = track
         if auto_transition:
             new_clip["_auto_transition"] = True
@@ -4865,6 +4875,9 @@ class TimelineView(updates.UpdateInterface, ViewClass):
         snap_to_grid = lambda t: round(t * fps_float) / fps_float
         duration = snap_to_grid(get_app().get_settings().get("default-transition-length"))
         file_path = os.path.normpath(str(file_path))
+        if not defer_reader:
+            from windows import favorites
+            favorites.touch("transitions", file_path)
 
         # Defer expensive SVG raster reader creation during drag-preview.
         reader_json = self._get_transition_reader_json(file_path, create=not defer_reader)
@@ -4938,6 +4951,9 @@ class TimelineView(updates.UpdateInterface, ViewClass):
 
     # Add Effect
     def addEffect(self, effect_names, event_position):
+        from windows import favorites
+        for effect_name in effect_names or []:
+            favorites.touch("effects", effect_name)
         if ViewClass == TimelineWidget:
             self._add_effect_qwidget(effect_names, event_position)
             return

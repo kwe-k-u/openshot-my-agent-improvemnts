@@ -458,6 +458,61 @@ def apply_user_template(window, entry, files, position=None):
     return len(created)
 
 
+def _hints_path():
+    return os.path.join(info.USER_PATH, "dismissed_hints.json")
+
+
+def hint_dismissed(key):
+    import json
+    try:
+        with open(_hints_path(), "r", encoding="utf-8") as handle:
+            return key in json.load(handle)
+    except (OSError, ValueError):
+        return False
+
+
+def dismiss_hint(key):
+    import json
+    try:
+        try:
+            with open(_hints_path(), "r", encoding="utf-8") as handle:
+                keys = json.load(handle)
+        except (OSError, ValueError):
+            keys = []
+        if key not in keys:
+            keys.append(key)
+        with open(_hints_path(), "w", encoding="utf-8") as handle:
+            json.dump(keys, handle)
+    except OSError:
+        log.warning("Could not save the dismissed hint", exc_info=True)
+
+
+class HintBar(QtWidgets.QFrame):
+    """A line of help text with a close button; once closed it stays closed."""
+
+    def __init__(self, key, text, parent=None):
+        super().__init__(parent)
+        self.key = key
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(6, 4, 2, 4)
+        label = QtWidgets.QLabel(text)
+        label.setWordWrap(True)
+        row.addWidget(label, 1)
+        close = QtWidgets.QToolButton()
+        close.setText("×")
+        close.setAutoRaise(True)
+        close.setToolTip("Hide this tip")
+        close.clicked.connect(self.dismiss)
+        row.addWidget(close, 0, Qt.AlignTop)
+        self.setObjectName("hintBar")
+        self.setStyleSheet("QFrame#hintBar { background: rgba(255, 255, 255, 18); border-radius: 4px; }")
+        self.setVisible(not hint_dismissed(key))
+
+    def dismiss(self):
+        dismiss_hint(self.key)
+        self.hide()
+
+
 class VideoTemplatesPanel(QtWidgets.QWidget):
     def __init__(self, window, parent=None):
         super().__init__(parent)
@@ -469,10 +524,9 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
         self._built = False
         col = QtWidgets.QVBoxLayout(self)
         col.setContentsMargins(6, 6, 6, 6)
-        hint = QtWidgets.QLabel("Click a title style to put it on the timeline at the playhead. "
-                                "Move and resize it in the preview. Styles you save in Thumbnail mode show here too.")
-        hint.setWordWrap(True)
-        col.addWidget(hint)
+        col.addWidget(HintBar("templates-title-styles",
+                              "Click a title style to put it on the timeline at the playhead. "
+                              "Move and resize it in the preview. Styles you save in Thumbnail mode show here too."))
         self.text_input = QtWidgets.QLineEdit()
         self.text_input.setPlaceholderText("Title text (optional)")
         self.text_input.setToolTip("The words used on the title you add. Left empty, a template uses its own title; "
@@ -493,20 +547,26 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
         video_page = QtWidgets.QWidget()
         video_col = QtWidgets.QVBoxLayout(video_page)
         video_col.setContentsMargins(0, 6, 0, 0)
-        video_hint = QtWidgets.QLabel("Click a template to lay it out at the playhead. Select clips or photos in Project "
-                                      "Files first to fill the slots in order; any slot left empty becomes a numbered "
-                                      "placeholder you drop a clip onto later. Everything stays editable.")
-        video_hint.setWordWrap(True)
-        video_col.addWidget(video_hint)
+        video_col.addWidget(HintBar("templates-video",
+                                    "Click a template to lay it out at the playhead. Select clips or photos in Project "
+                                    "Files first to fill the slots in order; any slot left empty becomes a numbered "
+                                    "placeholder you drop a clip onto later. Everything stays editable."))
         video_col.addWidget(self.video_list, 1)
-        fill_button = QtWidgets.QPushButton("Fill empty slots with selected media")
-        fill_button.setToolTip("Pours the clips selected in Project Files into the template placeholders, first to last")
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.setSpacing(6)
+        fill_button = QtWidgets.QPushButton("Fill slots")
+        fill_button.setToolTip("Pours the clips selected in Project Files into the empty template placeholders, first to last")
         fill_button.clicked.connect(self.fill_empty_slots)
-        video_col.addWidget(fill_button)
-        save_button = QtWidgets.QPushButton("Save my timeline as a template...")
+        save_button = QtWidgets.QPushButton("Save as template...")
         save_button.setToolTip("Saves the selected timeline clips (or all of them) with their timing, motion and text")
         save_button.clicked.connect(self.save_template)
-        video_col.addWidget(save_button)
+        picture = QtWidgets.QPushButton("Picture templates...")
+        picture.setToolTip("Open the picture templates in Thumbnail mode")
+        picture.clicked.connect(self.open_picture_templates)
+        for button in (fill_button, save_button, picture):
+            button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+            buttons.addWidget(button)
+        video_col.addLayout(buttons)
         self.tabs.addTab(video_page, "Video templates")
         title_page = QtWidgets.QWidget()
         title_col = QtWidgets.QVBoxLayout(title_page)
@@ -530,9 +590,6 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
         self.gallery.setWordWrap(True)
         self.gallery.itemClicked.connect(lambda item: self.add_title(item.data(Qt.UserRole)))
         title_col.addWidget(self.gallery, 1)
-        picture = QtWidgets.QPushButton("Picture templates (Thumbnail mode)...")
-        picture.clicked.connect(self.open_picture_templates)
-        col.addWidget(picture)
 
     def refresh_video_templates(self):
         self.video_list.clear()

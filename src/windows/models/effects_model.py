@@ -71,6 +71,13 @@ class EffectsProxyModel(QSortFilterProxyModel):
         return super().data(index, role)
 
     def filterAcceptsRow(self, sourceRow, sourceParent):
+        """Recent / Favourites toggle first, then the usual filters"""
+        from windows import favorites
+        if not favorites.accepts("effects", self.sourceModel(), sourceRow, sourceParent):
+            return False
+        return self._accepts_row(sourceRow, sourceParent)
+
+    def _accepts_row(self, sourceRow, sourceParent):
         """Filter for common transitions and text filter"""
 
         if not get_app().window.actionEffectsShowAll.isChecked():

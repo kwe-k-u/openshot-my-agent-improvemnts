@@ -327,6 +327,15 @@ class TrackInteractionMixin:
             self.update()
 
     def _track_display_label(self, track):
+        label = self._track_base_label(track)
+        if label and track is not None and isinstance(track.data, dict):
+            from windows import track_types
+            tag = track_types.tag(track.data.get("track_type"))
+            if tag:
+                label = "%s · %s" % (label, tag)
+        return label
+
+    def _track_base_label(self, track):
         if not track or not isinstance(track.data, dict):
             return ""
         label = track.data.get("label")

@@ -323,7 +323,8 @@ class AudioPanel(QtWidgets.QWidget):
                 return track.data["number"]
         number = max([t.data["number"] for t in Track.filter()] + [0]) + 1000000
         track = Track()
-        track.data = {"number": number, "y": 0, "label": label, "lock": False}
+        track.data = {"number": number, "y": 0, "label": label, "lock": False,
+                      "track_type": {CAPTIONS_LABEL: "text", CLEANED_LABEL: "audio"}.get(label, "any")}
         track.save()
         return number
 

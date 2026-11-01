@@ -48,6 +48,8 @@ class TransitionsTreeView(QTreeView):
         app.context_menu_object = "transitions"
 
         menu = StyledContextMenu(parent=self)
+        from windows import favorites
+        favorites.add_menu_action(menu, self, "transitions", event)
         add_bound_action(menu, self.win, "actionThumbnailView", app._tr("Thumbnail View"), "actionThumbnailView_trigger")
         menu.show_at(event)
 

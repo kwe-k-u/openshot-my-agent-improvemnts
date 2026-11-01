@@ -1261,6 +1261,36 @@ def render_scene(scene, scale=1.0, thumbnail=False, transparent=False):
     return image
 
 
+class _PopupGuard(QtCore.QObject):
+    """Keeps a combo box's list open when the mouse release that follows the opening click lands on it."""
+    GRACE_MS = 350
+
+    def __init__(self, combo):
+        super().__init__(combo)
+        self._opened = QtCore.QElapsedTimer()
+        view = combo.view()
+        self._targets = (view, view.viewport(), view.window())
+        for target in self._targets:
+            target.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind == QtCore.QEvent.Show and watched is self._targets[2]:
+            self._opened.start()
+        elif (kind == QtCore.QEvent.MouseButtonRelease and self._opened.isValid()
+                and self._opened.elapsed() < self.GRACE_MS):
+            return True
+        return False
+
+
+def stabilize_combos(widget):
+    """Put a popup guard on every combo box under `widget`."""
+    for combo in widget.findChildren(QtWidgets.QComboBox):
+        if not combo.property("popupGuarded"):
+            combo.setProperty("popupGuarded", True)
+            _PopupGuard(combo)
+
+
 class ColorButton(QtWidgets.QPushButton):
     changed = pyqtSignal(QtGui.QColor)
 
@@ -1279,11 +1309,13 @@ class ColorButton(QtWidgets.QPushButton):
         self._paint()
 
     def _paint(self):
-        self.setStyleSheet("QPushButton { background-color: %s; border: 1px solid #888; min-height: 20px; }"
+        # Scoped by object name so the colour never leaks into dialogs opened from this button
+        self.setObjectName("colorSwatchButton")
+        self.setStyleSheet("QPushButton#colorSwatchButton { background-color: %s; border: 1px solid #888; min-height: 20px; }"
                            % self._color.name())
 
     def _pick(self):
-        color = QtWidgets.QColorDialog.getColor(self._color, self, "Choose colour")
+        color = QtWidgets.QColorDialog.getColor(self._color, self.window(), "Choose colour")
         if color.isValid():
             self.set_color(color)
             self.changed.emit(color)
@@ -1451,8 +1483,18 @@ class ThumbnailEditor(QtWidgets.QWidget):
         centre_widget = QtWidgets.QWidget()
         centre = QtWidgets.QVBoxLayout(centre_widget)
         centre.setContentsMargins(0, 0, 0, 0)
-        centre.addWidget(self.view, 1)
-        centre.addWidget(self._build_pages_strip())
+        # the pages strip can be made taller or shorter by dragging the divider above it
+        centre_split = QtWidgets.QSplitter(Qt.Vertical)
+        centre_split.setChildrenCollapsible(False)
+        centre_split.addWidget(self.view)
+        strip = self._build_pages_strip()
+        strip.setMinimumHeight(60)
+        centre_split.addWidget(strip)
+        centre_split.setStretchFactor(0, 1)
+        centre_split.setStretchFactor(1, 0)
+        centre.addWidget(centre_split, 1)
+        centre_split.setSizes([700, 112])
+        self.centre_splitter = centre_split
         # the left panel, the canvas and the right panel can be resized by dragging the dividers
         splitter = QtWidgets.QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -1464,11 +1506,20 @@ class ThumbnailEditor(QtWidgets.QWidget):
         splitter.setStretchFactor(2, 0)
         splitter.setSizes([250, 800, 260])
         self.splitter = splitter
+        # visible, easy-to-grab dividers (the default ones are a hairline in the dark theme)
+        handle_style = ("QSplitter::handle { background: #2b3445; border-radius: 2px; }"
+                        "QSplitter::handle:hover { background: #2f8cff; }"
+                        "QSplitter::handle:horizontal { margin: 0 1px; }"
+                        "QSplitter::handle:vertical { margin: 1px 0; }")
+        for split in (splitter, centre_split):
+            split.setHandleWidth(7)
+            split.setStyleSheet(handle_style)
         body.addWidget(splitter, 1)
         layout.addLayout(body, 1)
 
         for label in self.findChildren(QtWidgets.QLabel):
             label.setWordWrap(True)
+        stabilize_combos(self)
         for keys, slot in ((("Ctrl+Z",), self.undo), (("Ctrl+Y", "Ctrl+Shift+Z"), self.redo)):
             for key in keys:
                 shortcut = QShortcut(QKeySequence(key), self)
@@ -1730,7 +1781,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self.pages_list.setWrapping(False)
         self.pages_list.setIconSize(QtCore.QSize(72, 72))
         self.pages_list.setMovement(QtWidgets.QListView.Static)
-        self.pages_list.setFixedHeight(108)
+        self.pages_list.setMinimumHeight(60)
+        self.pages_list.setMaximumHeight(16777215)
+        self.pages_list.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
         self.pages_list.currentRowChanged.connect(self.goto_page)
         row.addWidget(self.pages_list, 1)
         col = QtWidgets.QVBoxLayout()
