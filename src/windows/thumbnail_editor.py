@@ -1261,6 +1261,82 @@ def render_scene(scene, scale=1.0, thumbnail=False, transparent=False):
     return image
 
 
+class _InlineListMixin:
+    """A combo box whose list is a plain child widget of the window instead of a popup window.
+
+    Popup windows are dismissed whenever the system moves activation or the mouse release lands oddly; this list
+    only closes when an item is chosen, the user clicks elsewhere, or Escape is pressed."""
+    MAX_ROWS = 10
+
+    def showPopup(self):
+        if getattr(self, "_inline_list", None) is not None:
+            self.hidePopup()
+            return
+        host = self.window()
+        listing = QtWidgets.QListWidget(host)
+        listing.setFocusPolicy(Qt.NoFocus)
+        listing.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        listing.setStyleSheet("QListWidget { border: 1px solid #2f8cff; background: #141923; color: #ffffff; }"
+                              "QListWidget::item { padding: 5px 8px; }"
+                              "QListWidget::item:selected, QListWidget::item:hover { background: #26405f; }")
+        for i in range(self.count()):
+            listing.addItem(self.itemText(i))
+        listing.setCurrentRow(self.currentIndex())
+        rows = max(1, min(self.count(), self.MAX_ROWS))
+        height = rows * listing.sizeHintForRow(0) + 4 if self.count() else 24
+        width = max(self.width(), 180)
+        origin = self.mapTo(host, QtCore.QPoint(0, self.height()))
+        if origin.y() + height > host.height():
+            origin = self.mapTo(host, QtCore.QPoint(0, -height))
+        listing.setGeometry(origin.x(), max(0, origin.y()), min(width, host.width() - origin.x()), height)
+        listing.itemClicked.connect(lambda item: self._choose(listing.row(item)))
+        listing.show()
+        listing.raise_()
+        self._inline_list = listing
+        QtWidgets.QApplication.instance().installEventFilter(self)
+
+    def hidePopup(self):
+        listing = getattr(self, "_inline_list", None)
+        if listing is None:
+            return
+        self._inline_list = None
+        QtWidgets.QApplication.instance().removeEventFilter(self)
+        listing.hide()
+        listing.deleteLater()
+
+    def _choose(self, row):
+        self.hidePopup()
+        if 0 <= row < self.count():
+            self.setCurrentIndex(row)
+            self.activated.emit(row)
+
+    def eventFilter(self, watched, event):
+        listing = getattr(self, "_inline_list", None)
+        if listing is not None:
+            kind = event.type()
+            if kind == QtCore.QEvent.MouseButtonPress:
+                target = watched if isinstance(watched, QtWidgets.QWidget) else None
+                inside = target is not None and (target is listing or listing.isAncestorOf(target))
+                if not inside and target is not self and not self.isAncestorOf(target or self):
+                    self.hidePopup()
+            elif kind == QtCore.QEvent.KeyPress and event.key() == Qt.Key_Escape:
+                self.hidePopup()
+                return True
+        return super().eventFilter(watched, event)
+
+    def hideEvent(self, event):
+        self.hidePopup()
+        super().hideEvent(event)
+
+
+class InlineComboBox(_InlineListMixin, QtWidgets.QComboBox):
+    pass
+
+
+class InlineFontComboBox(_InlineListMixin, QtWidgets.QFontComboBox):
+    pass
+
+
 class _PopupGuard(QtCore.QObject):
     """Keeps a combo box's list open when the mouse release that follows the opening click lands on it."""
     GRACE_MS = 350
@@ -1519,7 +1595,6 @@ class ThumbnailEditor(QtWidgets.QWidget):
 
         for label in self.findChildren(QtWidgets.QLabel):
             label.setWordWrap(True)
-        stabilize_combos(self)
         for keys, slot in ((("Ctrl+Z",), self.undo), (("Ctrl+Y", "Ctrl+Shift+Z"), self.redo)):
             for key in keys:
                 shortcut = QShortcut(QKeySequence(key), self)
@@ -1536,7 +1611,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
     def _build_header(self):
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Canvas"))
-        self.preset_combo = QtWidgets.QComboBox()
+        self.preset_combo = InlineComboBox()
         for name, w, h in CANVAS_PRESETS:
             self.preset_combo.addItem("%s  (%d x %d)" % (name, w, h), (w, h))
         self.preset_combo.addItem("Custom size...", None)
@@ -1745,7 +1820,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self.text_search.setClearButtonEnabled(True)
         self.text_search.textChanged.connect(lambda _t: self.refresh_text_gallery())
         col.addWidget(self.text_search)
-        self.text_filter = QtWidgets.QComboBox()
+        self.text_filter = InlineComboBox()
         self.text_filter.addItems(["All styles", "Recently used", "My saved styles"])
         self.text_filter.currentIndexChanged.connect(lambda _i: self.refresh_text_gallery())
         col.addWidget(self.text_filter)
@@ -1912,12 +1987,12 @@ class ThumbnailEditor(QtWidgets.QWidget):
         form = QtWidgets.QFormLayout(widget)
         edit = QtWidgets.QPushButton("Edit text...")
         edit.clicked.connect(lambda: self._edit_item(self.single_item()))
-        self.font_combo = QtWidgets.QFontComboBox()
+        self.font_combo = InlineFontComboBox()
         self.font_combo.currentFontChanged.connect(lambda _=None: None if self._loading else self._apply_text())
         self.size_spin = self._spin(8, 600, self._apply_text)
         self.bold_check = QtWidgets.QCheckBox("Bold")
         self.italic_check = QtWidgets.QCheckBox("Italic")
-        self.align_combo = QtWidgets.QComboBox()
+        self.align_combo = InlineComboBox()
         self.align_combo.addItems(["left", "center", "right"])
         self.align_combo.currentIndexChanged.connect(lambda _=0: None if self._loading else self._apply_text())
         self.text_color = ColorButton("#ffffff")
