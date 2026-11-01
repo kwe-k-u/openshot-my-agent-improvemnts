@@ -1244,6 +1244,9 @@ def render_scene(scene, scale=1.0, thumbnail=False, transparent=False):
     scene.exporting = not thumbnail     # previews keep the empty-slot blocks
     scene.thumbnail = thumbnail
     selected = scene.selectedItems()
+    # The selection is only hidden while painting; without blocking the signal the properties panel flips to
+    # its empty page and back, which also closes any dropdown the user has open in it.
+    was_blocked = scene.blockSignals(True)
     scene.clearSelection()
     width, height = int(scene.canvas.width() * scale), int(scene.canvas.height() * scale)
     image = QtGui.QImage(max(width, 1), max(height, 1),
@@ -1258,6 +1261,7 @@ def render_scene(scene, scale=1.0, thumbnail=False, transparent=False):
     scene.thumbnail = False
     for item in selected:
         item.setSelected(True)
+    scene.blockSignals(was_blocked)
     return image
 
 
