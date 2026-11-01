@@ -158,10 +158,51 @@ class Card(QtWidgets.QFrame):
         self._row += 1
 
 
-class SliderField(QtWidgets.QWidget):
-    """A label with its value on one line and a slider under it, kept in step with a spin box (or a bare slider)."""
+class SnapSlider(QtWidgets.QSlider):
+    """A slider whose handle clings to chosen values (e.g. 0) when dragged near them, with a small tick on the groove."""
 
-    def __init__(self, text, control, suffix="", parent=None):
+    PULL = 0.025  # fraction of the range within which the handle snaps
+
+    def __init__(self, orientation=Qt.Horizontal, parent=None):
+        super().__init__(orientation, parent)
+        self.snaps = []
+        self.valueChanged.connect(self._pull)
+
+    def set_snaps(self, values):
+        self.snaps = sorted(values)
+        self.update()
+
+    def _pull(self, value):
+        if not self.snaps or not (self.isSliderDown() or self.hasFocus()):
+            return
+        reach = max(1, int(round((self.maximum() - self.minimum()) * self.PULL)))
+        near = min(self.snaps, key=lambda s: abs(s - value))
+        if near != value and abs(near - value) <= reach:
+            self.setValue(near)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.snaps or self.maximum() <= self.minimum():
+            return
+        painter = QtGui.QPainter(self)
+        painter.setPen(QtGui.QColor(255, 255, 255, 90))
+        span = self.maximum() - self.minimum()
+        usable = self.width() - 14
+        for snap in self.snaps:
+            if snap <= self.minimum() or snap >= self.maximum():
+                continue
+            x = 7 + int(round(usable * (snap - self.minimum()) / float(span)))
+            painter.drawLine(x, 1, x, 3)
+            painter.drawLine(x, self.height() - 4, x, self.height() - 2)
+        painter.end()
+
+
+class SliderField(QtWidgets.QWidget):
+    """A label with its value on one line and a slider under it, kept in step with a spin box (or a bare slider).
+
+    snaps: values (in the control's units) the slider clings to while dragging."""
+
+    def __init__(self, text, control, suffix="", parent=None, snaps=None):
         super().__init__(parent)
         box = QtWidgets.QVBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
@@ -179,7 +220,7 @@ class SliderField(QtWidgets.QWidget):
             control.valueChanged.connect(lambda v: self.readout.setText("%d%s" % (v, suffix)))
             head.addWidget(self.readout)
         else:
-            self.slider = QtWidgets.QSlider(Qt.Horizontal)
+            self.slider = SnapSlider(Qt.Horizontal)
             self._scale = 10 ** control.decimals() if isinstance(control, QtWidgets.QDoubleSpinBox) else 1
             self.slider.setRange(int(round(control.minimum() * self._scale)), int(round(control.maximum() * self._scale)))
             self.slider.setValue(int(round(control.value() * self._scale)))
@@ -191,9 +232,13 @@ class SliderField(QtWidgets.QWidget):
             head.addWidget(control)
             self.slider.valueChanged.connect(self._slider_moved)
             control.valueChanged.connect(self._spin_moved)
+        if snaps and isinstance(self.slider, SnapSlider):
+            scale = getattr(self, "_scale", 1)
+            self.slider.set_snaps([int(round(v * scale)) for v in snaps])
         box.addWidget(self.slider)
 
     def _slider_moved(self, value):
+        value = self.slider.value()  # may differ from the signal's value when the slider snapped
         self.control.setValue(value / float(self._scale) if self._scale != 1 else value)
 
     def _spin_moved(self, value):

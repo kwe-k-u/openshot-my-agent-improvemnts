@@ -1976,8 +1976,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
         common = Card("Position and size")
         for spin in (self.x_spin, self.y_spin, self.w_spin, self.h_spin):
             common.add(spin, span=1)
-        common.add(SliderField("Rotation", self.rot_spin, "°"))
-        common.add(SliderField("Opacity", self.opacity_spin, "%"))
+        common.add(SliderField("Rotation", self.rot_spin, "°", snaps=(-180, -135, -90, -45, 0, 45, 90, 135, 180)))
+        common.add(SliderField("Opacity", self.opacity_spin, "%", snaps=(0, 25, 50, 75, 100)))
         outer.addWidget(common)
         self.kind_stack = QtWidgets.QStackedWidget()
         outer.addWidget(self.kind_stack)
@@ -2010,15 +2010,16 @@ class ThumbnailEditor(QtWidgets.QWidget):
         return widget
 
     def _image_props(self):
-        from windows.editor_widgets import Card, SliderField
+        from windows.editor_widgets import Card, SliderField, SnapSlider
         self.zoom_spin = QtWidgets.QDoubleSpinBox()
         self.zoom_spin.setRange(1.0, 5.0)
         self.zoom_spin.setSingleStep(0.1)
         self.zoom_spin.valueChanged.connect(lambda _=0: None if self._loading else self._apply_image())
-        self.fx_slider = QtWidgets.QSlider(Qt.Horizontal)
-        self.fy_slider = QtWidgets.QSlider(Qt.Horizontal)
+        self.fx_slider = SnapSlider(Qt.Horizontal)
+        self.fy_slider = SnapSlider(Qt.Horizontal)
         for slider in (self.fx_slider, self.fy_slider):
             slider.setRange(0, 100)
+            slider.set_snaps([50])
             slider.valueChanged.connect(lambda _=0: None if self._loading else self._apply_image())
         self.img_radius_spin = self._spin(0, 1000, self._apply_image)
         replace = QtWidgets.QPushButton("Replace photo...")
@@ -2026,7 +2027,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
         clear = QtWidgets.QPushButton("Empty this slot")
         clear.clicked.connect(self.clear_selected_photo)
         card = Card("Photo")
-        card.add(SliderField("Zoom", self.zoom_spin, "×"))
+        card.add(SliderField("Zoom", self.zoom_spin, "×", snaps=(1.0, 2.0, 3.0)))
         card.add(SliderField("Shift left / right", self.fx_slider, "%"))
         card.add(SliderField("Shift up / down", self.fy_slider, "%"))
         card.add(SliderField("Corner radius", self.img_radius_spin, " px"))
@@ -2107,8 +2108,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
         shadow_card.add(SliderField("Softness", self.shadow_blur_spin, " px"))
 
         shape_card = Card("Spacing and curve")
-        shape_card.add(SliderField("Curve", self.curve_spin))
-        shape_card.add(SliderField("Letter spacing", self.spacing_spin))
+        shape_card.add(SliderField("Curve", self.curve_spin, snaps=(0,)))
+        shape_card.add(SliderField("Letter spacing", self.spacing_spin, snaps=(0,)))
 
         box_card = Card(check=self.box_check)
         box_card.add_labeled("Colour", self.box_color_button)
