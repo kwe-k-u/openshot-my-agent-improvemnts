@@ -342,6 +342,11 @@ class PageScene(QtWidgets.QGraphicsScene):
         target = selected[0] if len(selected) == 1 and selected[0].isVisible() and not self.exporting else None
         if target is not None and target is self.crop_item:
             target = None            # cropping has its own handles
+        old = self.overlay.target
+        if old is not None and old is not target and getattr(old, "gesture", None) is not None:
+            old.end_gesture()        # selection moved mid-gesture: don't leave the angle badge behind
+        if target is None or getattr(target, "gesture", None) is None:
+            self.set_angle_label(None)
         self.overlay.attach(target)
 
     def _leave_crop_if_deselected(self):
@@ -1957,6 +1962,12 @@ class CanvasView(QtWidgets.QGraphicsView):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+        scene = self.scene()
+        target = scene.overlay.target if scene is not None else None
+        if target is not None and target.gesture is not None:
+            target.end_gesture()
+        elif scene is not None and scene.angle_label is not None:
+            scene.set_angle_label(None)
 
     def keyPressEvent(self, event):
         key = event.key()
@@ -2036,6 +2047,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self._temp_dir = None
         self._history = []     # [(state json, page being edited)], newest last
         self._future = []
+        self._phist = {}       # per-page undo lists: page uid -> [page state json], newest last
+        self._pfuture = {}
         self._clean_key = None      # the design as last saved, opened or started new
         self._copied_payload = None
         self._copied_page = None
@@ -2178,14 +2191,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
         zones.setMenu(safe_zones.build_menu(zones))
         row.addWidget(zones)
         safe_zones.add_listener(self.scene.update)
-        export = QtWidgets.QToolButton()
-        export.setText("Export")
-        export.setPopupMode(QtWidgets.QToolButton.InstantPopup)
-        menu = QtWidgets.QMenu(export)
-        menu.addAction("This page as image...", self.export_page)
-        menu.addAction("All pages as images...", self.export_all_images)
-        menu.addAction("All pages as one PDF...", self.export_pdf)
-        export.setMenu(menu)
+        export = QtWidgets.QPushButton("Export")
+        export.setToolTip("Export pictures or a video, and see the progress of every export")
+        export.clicked.connect(self._open_export_center)
         row.addWidget(export)
         return row
 
@@ -2693,8 +2701,29 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self._changed(True)
 
     # ------------------------------------------------------------------ undo / redo
+    def _page_uid(self, index):
+        page = self.pages[index]
+        if not page.get("uid"):
+            page["uid"] = uuid.uuid4().hex[:10]
+        return page["uid"]
+
+    def _page_key(self, index):
+        page = self.pages[index]
+        return json.dumps({"bg": page["bg"], "items": page["items"]}, sort_keys=True)
+
+    @staticmethod
+    def undo_scope():
+        """'global' (one list for the design) or 'page' (each page has its own), from Preferences."""
+        try:
+            from classes.app import get_app
+            return "page" if get_app().get_settings().get("thumbnail-undo-scope") == "page" else "global"
+        except Exception:    # pylint: disable=broad-except
+            return "global"
+
     def _state_key(self):
         self.snapshot_page()
+        for index in range(len(self.pages)):
+            self._page_uid(index)
         return json.dumps({"pages": self.pages, "w": self.width_px, "h": self.height_px}, sort_keys=True)
 
     def _changed(self, immediate=False):
@@ -2712,25 +2741,62 @@ class ThumbnailEditor(QtWidgets.QWidget):
         if self._restoring:
             return
         key = self._state_key()
-        if self._history and self._history[-1][0] == key:
-            return
-        self._history.append((key, self.current))
-        del self._history[:-HISTORY_LIMIT]
-        self._future.clear()
+        if not (self._history and self._history[-1][0] == key):
+            self._history.append((key, self.current))
+            del self._history[:-HISTORY_LIMIT]
+            self._future.clear()
+        self._sync_pages()
         self._update_history_buttons()
+
+    def _sync_pages(self):
+        """Give every page's own undo list its current state (both kinds of list are always kept up to date)."""
+        for index in range(len(self.pages)):
+            uid, key = self._page_uid(index), self._page_key(index)
+            hist = self._phist.setdefault(uid, [])
+            if not hist or hist[-1] != key:
+                hist.append(key)
+                del hist[:-HISTORY_LIMIT]
+                self._pfuture.pop(uid, None)
+
+    def _sync_global(self):
+        key = self._state_key()
+        if not (self._history and self._history[-1][0] == key):
+            self._history.append((key, self.current))
+            del self._history[:-HISTORY_LIMIT]
+            self._future.clear()
 
     def _reset_history(self):
         self._commit_timer.stop()
         self._history, self._future = [], []
+        self._phist, self._pfuture = {}, {}
         self.commit()
         self._clean_key = self._history[-1][0] if self._history else None
 
     def _update_history_buttons(self):
-        self.undo_button.setEnabled(len(self._history) > 1)
-        self.redo_button.setEnabled(bool(self._future))
+        if not hasattr(self, "undo_button"):
+            return
+        if self.undo_scope() == "page" and self.pages:
+            uid = self._page_uid(self.current)
+            self.undo_button.setEnabled(len(self._phist.get(uid, [])) > 1)
+            self.redo_button.setEnabled(bool(self._pfuture.get(uid)))
+            self.undo_button.setToolTip("Undo on this page")
+            self.redo_button.setToolTip("Redo on this page")
+        else:
+            self.undo_button.setEnabled(len(self._history) > 1)
+            self.redo_button.setEnabled(bool(self._future))
+            self.undo_button.setToolTip("Undo")
+            self.redo_button.setToolTip("Redo")
 
     def undo(self):
         self.commit()    # fold in anything still waiting to be recorded
+        if self.undo_scope() == "page":
+            uid = self._page_uid(self.current)
+            hist = self._phist.get(uid, [])
+            if len(hist) < 2:
+                return
+            self._pfuture.setdefault(uid, []).append(hist.pop())
+            self._apply_page(self.current, hist[-1])
+            return
         if len(self._history) < 2:
             return
         undone = self._history.pop()
@@ -2738,11 +2804,35 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self._restore(self._history[-1][0], undone[1])
 
     def redo(self):
+        if self.undo_scope() == "page":
+            uid = self._page_uid(self.current)
+            future = self._pfuture.get(uid)
+            if not future:
+                return
+            key = future.pop()
+            self._phist.setdefault(uid, []).append(key)
+            self._apply_page(self.current, key)
+            return
         if not self._future:
             return
         state = self._future.pop()
         self._history.append(state)
         self._restore(*state)
+
+    def _apply_page(self, index, key):
+        """Put one page back to a recorded state without touching the other pages."""
+        data = json.loads(key)
+        self._restoring = True
+        try:
+            uid = self._page_uid(index)
+            self.pages[index] = {"bg": data["bg"], "items": data["items"], "uid": uid}
+            if index == self.current:
+                self._load_page(index)
+            self._refresh_pages_list()
+        finally:
+            self._restoring = False
+        self._sync_global()
+        self._update_history_buttons()
 
     def _restore(self, key, page):
         data = json.loads(key)
@@ -2759,6 +2849,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
             self._refresh_pages_list()
         finally:
             self._restoring = False
+        self._sync_pages()
         self._update_history_buttons()
 
     def _sync_preset_combo(self):
@@ -2788,10 +2879,13 @@ class ThumbnailEditor(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------ pages ("catalog")
     def snapshot_page(self):
+        uid = self.pages[self.current].get("uid")
         self.pages[self.current] = {
             "bg": self.scene.background_color(),
             "items": [item.to_dict() for item in self.scene.content_items()],
         }
+        if uid:
+            self.pages[self.current]["uid"] = uid
 
     def _load_page(self, index):
         self.scene.clearSelection()
@@ -2801,6 +2895,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self.current = index
         self._refresh_layers()
         self._on_selection_changed()
+        self._update_history_buttons()
 
     def goto_page(self, index):
         if index < 0 or index == self.current or index >= len(self.pages):
@@ -2818,6 +2913,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
     def duplicate_page(self):
         self.snapshot_page()
         copy = json.loads(json.dumps(self.pages[self.current]))
+        copy["uid"] = uuid.uuid4().hex[:10]
         self.pages.insert(self.current + 1, copy)
         self._load_page(self.current + 1)
         self._refresh_pages_list()
@@ -3220,10 +3316,15 @@ class ThumbnailEditor(QtWidgets.QWidget):
         tid = card.data(Qt.UserRole)
         menu = QtWidgets.QMenu(self)
         menu.addAction("Use on this page", lambda: self.apply_canvas_template(tid))
+        menu.addAction("Design / brand guide...", lambda: self._template_guide(tid, card.text()))
         if not tid.startswith("builtin:"):
             menu.addAction("Rename...", lambda: self._rename_template("canvas", tid))
             menu.addAction("Delete", lambda: self._delete_template("canvas", tid))
         menu.exec_(self.template_list.mapToGlobal(pos))
+
+    def _template_guide(self, tid, name):
+        from windows.brand_guide_dialog import edit_template_guide
+        edit_template_guide(self, tid, name.rstrip(" *"))
 
     def _rename_template(self, kind, tid):
         entry = self.templates.get(kind, tid)
@@ -3598,7 +3699,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
     # a fresh design (File > New project). Saved templates and text styles live in the user's folder and stay.
     def is_dirty(self):
         self.commit()
-        return bool(self._history) and self._history[-1][0] != self._clean_key
+        return bool(self._history) and self._state_key() != self._clean_key
 
     def confirm_new_design(self, parent=None):
         """Offer to save the design before it is cleared. True when it is fine to go ahead."""
@@ -3952,7 +4053,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(self.design_dict(), handle)
         self.commit()
-        self._clean_key = self._history[-1][0] if self._history else None
+        self._clean_key = self._state_key()
         return True
 
     def open_design(self):
@@ -3961,6 +4062,21 @@ class ThumbnailEditor(QtWidgets.QWidget):
         if path:
             with open(path, encoding="utf-8") as handle:
                 self.load_design(json.load(handle))
+
+    def _open_export_center(self):
+        from classes.app import get_app
+        get_app().window.show_export_center("pictures")
+
+    def render_page_image(self, index):
+        """One page as an image (the page being edited is taken from the live scene)."""
+        if index == self.current:
+            self.snapshot_page()
+            return render_scene(self.scene)
+        scene = PageScene(self.width_px, self.height_px, self.store)
+        fill_scene(scene, self.pages[index])
+        image = render_scene(scene)
+        scene.deleteLater()
+        return image
 
     def render_all_pages(self):
         self.snapshot_page()
@@ -3995,7 +4111,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
             self.write_pdf(path)
 
     def write_pdf(self, path, dpi=150):
-        images = self.render_all_pages()
+        self.write_pdf_images(self.render_all_pages(), path, dpi)
+
+    def write_pdf_images(self, images, path, dpi=150):
         pdf = QtGui.QPdfWriter(path)
         pdf.setResolution(dpi)
         pdf.setPageSize(QtGui.QPageSize(QtCore.QSizeF(self.width_px / dpi * 25.4, self.height_px / dpi * 25.4),

@@ -128,6 +128,14 @@ class FileFilterProxyModel(QSortFilterProxyModel):
         from qt_api import isdeleted, get_proxy_filter_regex, regex_is_empty, regex_matches
         files_filter = get_app().window.filesFilter
         filter_text = "" if isdeleted(files_filter) else files_filter.text()
+        # Only the files in the folder being viewed (a text search looks in every folder)
+        if not filter_text:
+            bar = getattr(get_app().window, "file_folders", None)
+            if bar is not None:
+                id_index = self.sourceModel().index(sourceRow, 5, sourceParent)
+                file_id = self.sourceModel().data(id_index)
+                if self.model_owner.folder_of(file_id) != bar.current:
+                    return False
         if get_app().window.actionFilesShowVideo.isChecked() \
                 or get_app().window.actionFilesShowAudio.isChecked() \
                 or get_app().window.actionFilesShowImage.isChecked() \
@@ -307,9 +315,30 @@ class FilesModel(QObject, updates.UpdateInterface):
                 # Clear existing items. For full project loads, batch updates for faster UI rebuild.
                 self.update_model(clear=True, progressive_ui=False)
 
+    def refresh_folder_cache(self):
+        """file id -> folder path, read once so filtering thousands of rows stays quick."""
+        try:
+            self._folders = {f.data["id"]: (f.data.get("folder", "") or "") for f in File.filter()}
+        except Exception:    # pylint: disable=broad-except
+            self._folders = {}
+
+    def folder_of(self, file_id):
+        folders = getattr(self, "_folders", None)
+        if folders is None:
+            self.refresh_folder_cache()
+            folders = self._folders
+        return folders.get(file_id, self._new_file_folder())
+
+    @staticmethod
+    def _new_file_folder():
+        """New imports land in the folder being viewed."""
+        bar = getattr(get_app().window, "file_folders", None)
+        return bar.current if bar is not None else ""
+
     def update_model(self, clear=True, delete_file_id=None, update_file_id=None, progressive_ui=True):
         log.debug("updating files model.")
         app = get_app()
+        self.refresh_folder_cache()
 
         self.ignore_updates = True
 
@@ -435,6 +464,11 @@ class FilesModel(QObject, updates.UpdateInterface):
         if not progressive_ui:
             get_app().window.resize_contents()
 
+        # Keep the folder bar and its filter in step (undo / redo / imports change which folder files are in)
+        bar = getattr(app.window, "file_folders", None)
+        if bar is not None:
+            QTimer.singleShot(0, bar.refresh)
+
         # Emit signal when model is updated
         self.ModelRefreshed.emit()
         self._rebuild_generation_placeholders()
@@ -546,7 +580,9 @@ class FilesModel(QObject, updates.UpdateInterface):
                     # Log our not-an-image-sequence import
                     log.info("Imported media file {}".format(filepath))
 
-                # Save file
+                # Save file (into the folder being viewed)
+                if self._new_file_folder():
+                    new_file.data["folder"] = self._new_file_folder()
                 new_file.save()
                 scroll_to_files.append(new_file)
 
@@ -684,6 +720,8 @@ class FilesModel(QObject, updates.UpdateInterface):
 
             new_file = File()
             new_file.data = file_data
+            if self._new_file_folder():
+                new_file.data["folder"] = self._new_file_folder()
             new_file.save()
             log.info("Imported media file {}".format(filepath))
             return new_file

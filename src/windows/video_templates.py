@@ -623,13 +623,22 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
 
     def video_menu(self, pos):
         card = self.video_list.itemAt(pos)
-        entry = self.templates.get("video", card.data(Qt.UserRole)) if card else None
+        if card is None:
+            return
+        entry = self.templates.get("video", card.data(Qt.UserRole))
+        menu = QtWidgets.QMenu(self)
+        guide = menu.addAction("Design / brand guide...")
+        rename = delete = None
+        if entry is not None:
+            rename = menu.addAction("Rename...")
+            delete = menu.addAction("Delete")
+        chosen = menu.exec_(self.video_list.mapToGlobal(pos))
+        if chosen is guide:
+            from windows.brand_guide_dialog import edit_template_guide
+            edit_template_guide(self, card.data(Qt.UserRole), card.text().rstrip(" *"))
+            return
         if entry is None:
             return
-        menu = QtWidgets.QMenu(self)
-        rename = menu.addAction("Rename...")
-        delete = menu.addAction("Delete")
-        chosen = menu.exec_(self.video_list.mapToGlobal(pos))
         if chosen is rename:
             name, ok = QtWidgets.QInputDialog.getText(self, "Rename template", "Name", text=entry["name"])
             if ok:

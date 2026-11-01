@@ -416,6 +416,9 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
                 # User canceled prompt
                 return
 
+        from classes.agent_activity import get_activity
+        get_activity().reset()
+
         # Stop preview thread
         self.SpeedSignal.emit(0)
         self.PauseSignal.emit()
@@ -1106,15 +1109,16 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             log.info('canceled')
 
     def actionExportVideo_trigger(self, checked=True):
-        # show window
-        from windows.export import Export
-        win = Export()
-        # Run the dialog event loop - blocking interaction on this window during this time
-        result = win.exec_()
-        if result == QDialog.Accepted:
-            log.info('Export Video add confirmed')
-        else:
-            log.info('Export Video add cancelled')
+        self.show_export_center("video")
+
+    def show_export_center(self, tab="video"):
+        """The one Export window: video and pictures, with the status of every export."""
+        from qt_api import isdeleted
+        from windows.export_center import ExportCenter
+        center = getattr(self, "export_center", None)
+        if center is None or isdeleted(center):
+            center = self.export_center = ExportCenter(self)
+        center.show_tab(tab)
 
     def actionExportEDL_trigger(self, checked=True):
         """Export EDL File"""
@@ -1793,9 +1797,10 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         s = app.get_settings()
         _ = app._tr
 
-        # Prepare to use the status bar
-        self.statusBar = QStatusBar()
-        self.setStatusBar(self.statusBar)
+        # Prepare to use the status bar (the one made at start-up carries the agent and task buttons)
+        if not isinstance(getattr(self, "statusBar", None), QStatusBar):
+            self.statusBar = QStatusBar()
+            self.setStatusBar(self.statusBar)
 
         # Determine path for saved frame - Default export path
         recommended_path = s.getDefaultPath(s.actionType.SAVE)
@@ -3696,6 +3701,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             {"action": self.actionModeVideo, "style": Qt.ToolButtonTextOnly, "stylesheet": "QToolButton { padding: 4px 14px; border-bottom: 2px solid transparent; } QToolButton:checked { border-bottom: 2px solid #0078FF; font-weight: bold; }"},
             {"action": self.actionModeThumbnail, "style": Qt.ToolButtonTextOnly, "stylesheet": "QToolButton { padding: 4px 14px; border-bottom: 2px solid transparent; } QToolButton:checked { border-bottom: 2px solid #0078FF; font-weight: bold; }"},
             {"expand": True},
+        ] + [{"widget": w} for w in getattr(getattr(self, "studio_status", None), "toolbar_widgets", [])] + [
             {"action": self.actionSave, "style": Qt.ToolButtonTextBesideIcon},
             {"action": self.actionExportVideo, "style": Qt.ToolButtonTextBesideIcon},
         ]
@@ -4987,6 +4993,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         # Show our currently-enabled project files view
         self.filesView.show()
         self.files_model.update_model()
+        from windows import file_folders
+        file_folders.install(self)
         self.filesView.setFocus()
         if self.filesView == self.filesTreeView:
             self.filesTreeView.refresh_view()
@@ -6099,6 +6107,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         # Set up status bar
         self.statusBar = QStatusBar()
         self.setStatusBar(self.statusBar)
+        from windows.studio_status import install as install_studio_status
+        install_studio_status(self)
 
         # Process events before continuing
         # TODO: Figure out why this is needed for a backup recovery to correctly show up on the timeline

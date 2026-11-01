@@ -1831,6 +1831,26 @@
   },
   {
     "category": "General",
+    "title": "Photo editor undo / redo",
+    "restart": false,
+    "setting": "thumbnail-undo-scope",
+    "value": "global",
+    "type": "dropdown",
+    "values": [
+      {"value": "global", "name": "One list for the whole design"},
+      {"value": "page", "name": "Separate list for each page"}
+    ]
+  },
+  {
+    "category": "General",
+    "title": "Show agent activity in the status bar",
+    "restart": false,
+    "setting": "agent-status-bar",
+    "value": true,
+    "type": "bool"
+  },
+  {
+    "category": "General",
     "title": "Timeline keyboard version",
     "restart": false,
     "setting": "timeline-keyboard-version",

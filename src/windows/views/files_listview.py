@@ -287,6 +287,10 @@ class FilesListView(QListView):
                 action.triggered.connect(lambda: get_app().window.actionProfileEdit_trigger(file_profile, duplicate=True))
             menu.addMenu(profile_menu)
 
+            folders = getattr(self.win, "file_folders", None)
+            if folders is not None:
+                picked = self.win.files_model.selected_file_ids() or [file_id]
+                folders.move_selected_menu(menu, picked if file_id in picked else [file_id])
             add_bound_action(menu, self.win, "actionFile_Properties", _("File Properties"), "actionFile_Properties_trigger")
             menu.addSeparator()
             add_bound_action(menu, self.win, "actionRemove_from_Project", _("Remove from Project"), "actionRemove_from_Project_trigger")

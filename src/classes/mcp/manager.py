@@ -124,10 +124,21 @@ class Gateway:
                 return self._deny(agent, name, args, "Path not allowed (%s): %s" % (where, path))
         ask = sorted(c for c, m in modes.items() if m == "ask")
 
+        activity = self.ctx.activity
+
         def run_here():
             if ask and not self.approve(agent, tool, args, ask):
                 return ("denied", None)
-            return ("ok", tool.handler(self.ctx, args))
+            step = activity.begin(self.ctx, agent, tool, args)
+            activity.focus(self.ctx, tool, args)
+            call_args = dict(args, _agent_id=agent.get("id", "")) if name == "openshot_agent_undo" else args
+            try:
+                result = tool.handler(self.ctx, call_args)
+            except BaseException:
+                activity.end(step)
+                raise
+            activity.end(step, isinstance(result, Deferred))
+            return ("ok", result)
 
         try:
             state, data = self.bridge.call(run_here)

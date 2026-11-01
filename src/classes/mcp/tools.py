@@ -7,6 +7,7 @@
 """
 
 import base64
+import contextlib
 import copy
 import json
 import os
@@ -101,6 +102,33 @@ class Context:
             window.set_ui_mode(previous)
         return window.thumbnail_editor
 
+    @property
+    def activity(self):
+        from classes.agent_activity import get_activity
+        return get_activity(self.app)
+
+
+@contextlib.contextmanager
+def on_page(ctx, args):
+    """The photo editor with the page the agent asked for (1-based `page`) showing. When nobody is following the
+    agent, the page the user was on is put back afterwards."""
+    editor = ctx.thumbnail_editor()
+    page = args.get("page")
+    previous, count = editor.current, len(editor.pages)
+    if page is not None:
+        number = int(page) - 1
+        if not 0 <= number < count:
+            raise ToolError("page must be between 1 and %d" % count)
+        if number != editor.current:
+            editor.goto_page(number)
+    try:
+        yield editor
+    finally:
+        if page is not None and not ctx.activity.follow and editor.current != previous \
+                and len(editor.pages) == count and previous < count:
+            editor.snapshot_page()
+            editor.goto_page(previous)
+
 
 # ---------------------------------------------------------------- observe
 def project_info(ctx, args):
@@ -108,6 +136,9 @@ def project_info(ctx, args):
     info = dict(reply.get("data") or reply)
     info["revision"] = reply.get("revision")
     info["ui_mode"] = getattr(ctx.window, "ui_mode", "video")
+    from classes import brand_guide
+    if brand_guide.project_guide(ctx.app) or brand_guide.template_guides():
+        info["brand_guide"] = "The user wrote a design / brand guide. Read it with openshot_brand_guide before editing and follow it."
     try:
         info["playhead_seconds"] = round(max(0, ctx.window.preview_thread.current_frame - 1) / ctx.fps, 3)
     except Exception:    # pylint: disable=broad-except
@@ -349,22 +380,28 @@ def thumbnail_get(ctx, args):
         pages.append({"background": page["bg"], "items": [
             {k: v for k, v in item.items() if k in ("kind", "name", "x", "y", "w", "h", "rot", "opacity", "text", "key", "color", "size")}
             for item in page["items"]]})
-    return {"width": editor.width_px, "height": editor.height_px, "current_page": editor.current, "pages": pages}
+    return {"width": editor.width_px, "height": editor.height_px, "current_page": editor.current + 1,
+            "page_count": len(pages), "pages": pages, "note": "page numbers start at 1; pass page to the other thumbnail tools"}
 
 
 def thumbnail_set_canvas(ctx, args):
-    ctx.thumbnail_editor().set_canvas_size(int(args["width"]), int(args["height"]))
+    with on_page(ctx, args) as editor:
+        editor.set_canvas_size(int(args["width"]), int(args["height"]))
     return {"width": int(args["width"]), "height": int(args["height"])}
 
 
 def thumbnail_apply_template(ctx, args):
-    editor = ctx.thumbnail_editor()
-    editor.apply_canvas_template(args["template_id"])
+    with on_page(ctx, args) as editor:
+        editor.apply_canvas_template(args["template_id"])
     return thumbnail_get(ctx, {})
 
 
 def thumbnail_add(ctx, args):
-    editor = ctx.thumbnail_editor()
+    with on_page(ctx, args) as editor:
+        return _thumbnail_add(editor, args)
+
+
+def _thumbnail_add(editor, args):
     kind = args["kind"]
     if kind == "text":
         if args.get("style_id"):
@@ -409,7 +446,11 @@ def _place(item, args):
 
 
 def thumbnail_update(ctx, args):
-    editor = ctx.thumbnail_editor()
+    with on_page(ctx, args) as editor:
+        return _thumbnail_update(editor, args)
+
+
+def _thumbnail_update(editor, args):
     items = editor.scene.content_items()
     index = int(args["index"])
     if not 0 <= index < len(items):
@@ -430,8 +471,12 @@ def thumbnail_update(ctx, args):
 
 def thumbnail_export(ctx, args):
     from windows.thumbnail_editor import render_scene
-    editor = ctx.thumbnail_editor()
-    editor.snapshot_page()
+    with on_page(ctx, args) as editor:
+        editor.snapshot_page()
+        return _thumbnail_export(editor, args, render_scene)
+
+
+def _thumbnail_export(editor, args, render_scene):
     path = args["path"]
     if not path.lower().endswith((".png", ".jpg", ".jpeg")):
         raise ToolError("path must end in .png or .jpg")
@@ -442,9 +487,13 @@ def thumbnail_export(ctx, args):
 
 
 def thumbnail_preview(ctx, args):
+    with on_page(ctx, args) as editor:
+        return _thumbnail_preview(editor, args)
+
+
+def _thumbnail_preview(editor, args):
     from qt_api import QtCore
     from windows.thumbnail_editor import render_scene
-    editor = ctx.thumbnail_editor()
     editor.snapshot_page()
     width = max(200, min(1000, int(args.get("max_width") or 540)))
     image = render_scene(editor.scene, width / float(editor.width_px))
@@ -452,6 +501,85 @@ def thumbnail_preview(ctx, args):
     buffer.open(QtCore.QIODevice.WriteOnly)
     image.save(buffer, "PNG")
     return Image(bytes(buffer.data()), "Thumbnail page %d" % (editor.current + 1))
+
+
+def thumbnail_page(ctx, args):
+    action = args["action"]
+    with on_page(ctx, args) as editor:
+        if action == "add":
+            editor.add_page()
+        elif action == "duplicate":
+            editor.duplicate_page()
+        elif action == "delete":
+            if len(editor.pages) == 1:
+                raise ToolError("A design needs at least one page.")
+            editor.delete_page()
+        elif action == "background":
+            if not args.get("color"):
+                raise ToolError("color is required, e.g. #101820")
+            editor.scene.set_background(args["color"])
+            editor._changed(True)
+        else:
+            raise ToolError("action must be add, duplicate, delete or background")
+        editor.snapshot_page()
+        return {"pages": len(editor.pages), "current_page": editor.current + 1}
+
+
+def ui_state(ctx, args):
+    window = ctx.window
+    editor = window.thumbnail_editor
+    state = {"mode": getattr(window, "ui_mode", "video"), "follow_agent": ctx.activity.follow}
+    if editor is not None:
+        editor.snapshot_page()
+        state["thumbnail"] = {"open": True, "current_page": editor.current + 1, "pages": [
+            {"page": i + 1, "items": len(p["items"]), "background": p["bg"]} for i, p in enumerate(editor.pages)]}
+    else:
+        state["thumbnail"] = {"open": False}
+    return state
+
+
+def ui_switch(ctx, args):
+    window = ctx.window
+    mode = args.get("mode")
+    if mode not in (None, "video", "thumbnail"):
+        raise ToolError("mode must be video or thumbnail")
+    if mode == "thumbnail" or (mode is None and args.get("page") is not None):
+        ctx.thumbnail_editor()
+        if getattr(window, "ui_mode", "video") != "thumbnail":
+            window.set_ui_mode("thumbnail")
+        if args.get("page") is not None:
+            editor = window.thumbnail_editor
+            number = int(args["page"]) - 1
+            if not 0 <= number < len(editor.pages):
+                raise ToolError("page must be between 1 and %d" % len(editor.pages))
+            editor.goto_page(number)
+    elif mode == "video" and getattr(window, "ui_mode", "video") != "video":
+        window.set_ui_mode("video")
+    return ui_state(ctx, {})
+
+
+def agent_history(ctx, args):
+    return {"steps": ctx.activity.as_list()}
+
+
+def agent_undo(ctx, args):
+    activity = ctx.activity
+    agent_id = args["_agent_id"]
+    try:
+        if args.get("all"):
+            count = activity.undo_all(agent_id)
+        elif args.get("to_step") is not None:
+            count = activity.revert_from(int(args["to_step"]), agent_id)
+        else:
+            count = activity.undo_last(agent_id, int(args.get("steps") or 1))
+    except ValueError as ex:
+        raise ToolError(str(ex))
+    return {"undone": count, "remaining": len(activity.active_steps())}
+
+
+def brand_guide_get(ctx, args):
+    from classes import brand_guide
+    return brand_guide.for_agent(ctx.app, args.get("scope") or "all")
 
 
 # ---------------------------------------------------------------- raw command
@@ -520,18 +648,30 @@ def build_tools():
     add("openshot_duck_music", "audio", "Lower the music track while the voice (the chosen audio) is speaking.",
         S(dict(src, music_layer=INT, level_percent=INT), ["music_layer"]), duck_music)
 
+    add("openshot_ui_state", "observe", "Which parts of the editor are open: the mode showing (video or thumbnail), the photo editor's pages and "
+        "whether the user is following you.", S(), ui_state)
+    add("openshot_ui_switch", "observe", "Move the editor to the video timeline or to a page of the photo editor so the user can see it (pages start at 1). "
+        "You do not need to switch to edit a page: the thumbnail tools take a page argument.", S({"mode": STR, "page": INT}), ui_switch)
+    add("openshot_brand_guide", "observe", "The design / brand guide the user wrote for this project and its template: what the video or pictures should look like. "
+        "Read it before you edit and follow it. scope: all, project or template.", S({"scope": STR}), brand_guide_get)
+    add("openshot_agent_history", "observe", "What AI agents changed, in order, with step numbers (see openshot_agent_undo).", S(), agent_history)
+    add("openshot_agent_undo", "observe", "Take back your own recent changes: steps=N (default 1), to_step=<id> (undo that step and everything after it) or all=true. "
+        "It only undoes AI changes, and refuses if someone else changed things after.",
+        S({"steps": INT, "to_step": INT, "all": BOOL}), agent_undo)
+    add("openshot_thumbnail_page", "thumbnail", "Add, duplicate or delete a page of the photo editor, or set a page background colour.",
+        S({"action": STR, "page": INT, "color": STR}, ["action"]), thumbnail_page)
     add("openshot_thumbnail_get", "observe", "The current thumbnail design: canvas size, pages and items with numbers for updating.", S(), thumbnail_get)
-    add("openshot_thumbnail_preview", "observe", "The current thumbnail page as a picture.", S({"max_width": INT}), thumbnail_preview)
+    add("openshot_thumbnail_preview", "observe", "The current thumbnail page as a picture.", S({"max_width": INT, "page": INT}), thumbnail_preview)
     add("openshot_thumbnail_set_canvas", "thumbnail", "Set the thumbnail canvas size in pixels (e.g. 1080x1920 for TikTok).",
-        S({"width": INT, "height": INT}, ["width", "height"]), thumbnail_set_canvas)
-    add("openshot_thumbnail_apply_template", "thumbnail", "Apply a thumbnail template to the current page.", S({"template_id": STR}, ["template_id"]), thumbnail_apply_template)
+        S({"width": INT, "height": INT, "page": INT}, ["width", "height"]), thumbnail_set_canvas)
+    add("openshot_thumbnail_apply_template", "thumbnail", "Apply a thumbnail template to the current page.", S({"template_id": STR, "page": INT}, ["template_id"]), thumbnail_apply_template)
     add("openshot_thumbnail_add", "thumbnail", "Add text, a shape or a photo to the thumbnail page. photo needs a path in the allowed folders.",
         S({"kind": STR, "text": STR, "style_id": STR, "size": INT, "path": STR, "x": NUM, "y": NUM, "width": NUM, "height": NUM,
-           "rotation": NUM, "opacity": NUM, "color": STR, "radius": INT, "ellipse": BOOL, "arrow": BOOL}, ["kind"]),
+           "rotation": NUM, "opacity": NUM, "color": STR, "radius": INT, "ellipse": BOOL, "arrow": BOOL, "page": INT}, ["kind"]),
         thumbnail_add, paths=lambda a: [a["path"]] if a.get("path") else [])
     add("openshot_thumbnail_update", "thumbnail", "Change or delete an item (index from openshot_thumbnail_get).",
         S({"index": INT, "text": STR, "x": NUM, "y": NUM, "width": NUM, "height": NUM, "rotation": NUM, "opacity": NUM,
-           "color": STR, "delete": BOOL}, ["index"]), thumbnail_update)
+           "color": STR, "delete": BOOL, "page": INT}, ["index"]), thumbnail_update)
 
     add("openshot_export_video", "export", "Export the project to a video file (output in an allowed folder). Use wait=true to wait for it to finish.",
         S({"output": STR, "preset": STR, "profile": STR, "quality": STR, "start_frame": INT, "end_frame": INT, "wait": BOOL}, ["output"]),
@@ -539,7 +679,7 @@ def build_tools():
     add("openshot_save_project", "export", "Save the project as an .osp file in an allowed folder.",
         S({"path": STR, "overwrite": BOOL}, ["path"]), _passthrough("project.save", {}), paths=lambda a: [a.get("path", "")])
     add("openshot_thumbnail_export", "export", "Save the current thumbnail page as a .png or .jpg in an allowed folder.",
-        S({"path": STR, "overwrite": BOOL}, ["path"]), thumbnail_export, paths=lambda a: [a.get("path", "")])
+        S({"path": STR, "overwrite": BOOL, "page": INT}, ["path"]), thumbnail_export, paths=lambda a: [a.get("path", "")])
 
     add("openshot_command", "raw", "Run any editor command by name (see openshot_list_commands). Each command still needs its own permission.",
         S({"method": STR, "params": {"type": "object"}}, ["method"]), raw_command, paths=raw_paths, needs=raw_needs)

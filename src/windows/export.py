@@ -106,7 +106,18 @@ class Export(QDialog):
         self.buttonBox.addButton(self.export_button, QDialogButtonBox.AcceptRole)
         self.buttonBox.addButton(self.cancel_button, QDialogButtonBox.RejectRole)
         self.close_button.setVisible(False)
+        self.background_button = QPushButton(_('Run in background'))
+        self.background_button.setToolTip(_('Hide this window and keep exporting. Open it again from the Tasks button in the status bar.'))
+        self.background_button.clicked.connect(self.run_in_background)
+        self.buttonBox.addButton(self.background_button, QDialogButtonBox.ActionRole)
+        self.background_button.setVisible(False)
         self.exporting = False
+        self.backgrounded = False
+        self.task = None
+        self._last_error = None
+        self.ExportStarted.connect(self._task_started)
+        self.ExportFrame.connect(self._task_progress)
+        self.ExportEnded.connect(self._task_ended)
         # Created when an export ends, as a third tab (success summary or error)
         self.result_tab = None
         self.export_elapsed = None
@@ -371,6 +382,53 @@ class Export(QDialog):
         self.progressExportVideo.setValue(int(current_frame))
         self.progressExportVideo.setFormat(percentage_string)
         self.setWindowTitle("%s %s" % (percentage_string, title_message))
+
+    def run_in_background(self):
+        self.backgrounded = True
+        (self.host if getattr(self, "host", None) is not None else self).hide()
+        try:
+            get_app().window.statusBar.showMessage(get_app()._tr("Exporting in the background - open the Tasks button to see it"), 6000)
+        except Exception:    # pylint: disable=broad-except
+            pass
+
+    def _task_started(self, path, start_frame, end_frame):
+        from classes.task_hub import get_hub
+        self.task = get_hub().add("video", "Exporting " + os.path.basename(path), on_open=self.bring_back,
+                                  on_cancel=self.cancel_export)
+        get_hub().update(self.task, state="running", progress=0.0, path=path)
+        self.background_button.setVisible(True)
+
+    def _task_progress(self, title_message, start_frame, end_frame, current_frame, _format):
+        if self.task is not None and end_frame > start_frame:
+            from classes.task_hub import get_hub
+            get_hub().update(self.task, progress=(current_frame - start_frame) / float(end_frame - start_frame),
+                             detail=title_message.strip())
+
+    def _task_ended(self, path):
+        self.background_button.setVisible(False)
+        if self.task is None:
+            return
+        from classes.task_hub import get_hub
+        if self._last_error:
+            get_hub().update(self.task, state="failed", detail=str(self._last_error))
+        elif not self.exporting:
+            get_hub().update(self.task, state="cancelled", detail="Cancelled")
+        else:
+            get_hub().update(self.task, state="done", detail="Finished", path=path)
+
+    def bring_back(self):
+        self.backgrounded = False
+        host = getattr(self, "host", None)
+        if host is not None:
+            host.show_tab("video")
+            return
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def cancel_export(self):
+        """Stop a running export (from the Task Center): the frame loop sees the flag and winds up."""
+        self.exporting = False
 
     def updateChannels(self, *_args):
         """Update the # of channels to match the channel layout"""
@@ -979,6 +1037,7 @@ class Export(QDialog):
                 return
 
         # Start fresh after a previous export from this dialog
+        self._last_error = None
         self.clear_export_result()
         self.cancel_button.setVisible(True)
         self.close_button.setVisible(False)
@@ -1251,6 +1310,7 @@ class Export(QDialog):
             # Show friendly error
             friendly_error = error_type_str.split("> ")[0].replace("<", "")
             export_error = friendly_error
+            self._last_error = friendly_error
 
             # The finished dialog shows errors in its own tab; otherwise prompt
             if not (self.s.get("show_finished_window") and self.exporting):
@@ -1294,8 +1354,12 @@ class Export(QDialog):
                 self.show_export_result(export_file_path, mode, export_error)
             self.prepare_next_export()
 
-            # Raise the window
-            self.show()
+            # Raise the window, unless the export was sent to the background
+            if self.backgrounded:
+                get_app().window.statusBar.showMessage(
+                    _("Export finished: %s") % os.path.basename(export_file_path) if export_succeeded else _("Export did not finish"), 10000)
+            elif getattr(self, "host", None) is None:
+                self.show()
             if export_succeeded:
                 self.celebrate_export()
         else:
