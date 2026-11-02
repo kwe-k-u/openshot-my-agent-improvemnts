@@ -17,7 +17,7 @@ from qt_api import QtCore, QtWidgets, QObject, pyqtSignal, pyqtSlot
 from classes import info
 from classes.logger import log
 from classes.mcp import permissions
-from classes.mcp.server import McpServer
+from classes.mcp.server import McpServer, RemoteMcpServer
 from classes.mcp.tools import Context, Deferred, Image, ToolError, build_tools
 
 WAIT_SECONDS = 3600    # longest a tool call may take (speech to text can be slow)
@@ -199,7 +199,7 @@ class McpManager(QObject):
         self.audit = permissions.AuditLog(os.path.join(os.path.dirname(path), "mcp_audit.log"))
         self.bridge = Bridge()
         self.gateway = Gateway(get_app(), self.store, self.audit, self.bridge)
-        self.server = McpServer(self.gateway)
+        self.server = RemoteMcpServer(self.gateway)
         self.error = ""
         self.apply()
 
@@ -208,7 +208,14 @@ class McpManager(QObject):
         self.error = ""
         try:
             if self.store.data["enabled"] and not self.server.running:
-                self.server.start(self.store.data["port"])
+                try:
+                    self.server.start(self.store.data["port"])
+                except OSError as ex:
+                    if isinstance(self.server, McpServer):
+                        raise
+                    log.warning("MCP worker process unavailable (%s); serving from the editor process", ex)
+                    self.server = McpServer(self.gateway)
+                    self.server.start(self.store.data["port"])
             elif not self.store.data["enabled"] and self.server.running:
                 self.server.stop()
         except OSError as ex:

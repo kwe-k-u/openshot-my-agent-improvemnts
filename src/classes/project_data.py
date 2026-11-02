@@ -1098,7 +1098,7 @@ class ProjectDataStore(JsonDataStore, UpdateInterface):
         save_data = self._data
         if backup_only:
             save_data = dict(self._data, runtime_assets_path=os.path.dirname(info.TITLE_PATH))
-        self.write_to_file(
+        self._write_project(
             file_path,
             save_data,
             path_mode="ignore" if backup_only else "relative",
@@ -1120,6 +1120,21 @@ class ProjectDataStore(JsonDataStore, UpdateInterface):
 
             self.add_to_recent_files(file_path)
             self.has_unsaved_changes = False
+
+    def _write_project(self, file_path, data, path_mode, previous_path):
+        """Write the project file in the project worker process (JSON, relative paths, safe replace). In this
+        process only when that worker cannot be started or the target is not a normal file path."""
+        from qt_api import is_content_uri
+        if not is_content_uri(file_path):
+            from classes.worker_process import WorkerError, get_worker
+            try:
+                get_worker("project").call("write_project", file_path, data, path_mode, previous_path, timeout=600)
+                return
+            except WorkerError as ex:
+                if not ex.unavailable:
+                    raise
+                log.warning("Project worker unavailable (%s); writing in the editor process", ex)
+        self.write_to_file(file_path, data, path_mode=path_mode, previous_path=previous_path)
 
     @staticmethod
     def _paths_match(path_a, path_b):

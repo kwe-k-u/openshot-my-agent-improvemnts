@@ -225,6 +225,7 @@ class FileFilterProxyModel(QSortFilterProxyModel):
 
 class FilesModel(QObject, updates.UpdateInterface):
     ModelRefreshed = pyqtSignal()
+    ScanFinished = pyqtSignal(object)       # a folder scan in the media worker came back (queued to the UI thread)
     PLACEHOLDER_PREFIX = "__genjob__:"
     PROJECT_FILE_THUMB_ATTEMPTS = 3
 
@@ -919,6 +920,19 @@ class FilesModel(QObject, updates.UpdateInterface):
         immediately must leave background=False."""
         media_paths = []
 
+        if background:
+            # Folders are walked by the media worker process; the import carries on when the list comes back
+            if not getattr(self, "_scan_connected", False):
+                self.ScanFinished.connect(self._after_scan)
+                self._scan_connected = True
+            paths = [uri.toLocalFile() for uri in qurl_list]
+            request = {"paths": paths, "quiet": import_quietly, "prevent_image_seq": prevent_image_seq,
+                       "transaction_id": transaction_id}
+            from classes.worker_process import get_worker
+            get_worker("media").submit(
+                "scan", paths, on_done=lambda result, error, r=request: self.ScanFinished.emit((r, result, error)))
+            return
+
         # Transaction — use caller's transaction_id when provided so the
         # caller can group file imports with subsequent operations (e.g.
         # clip creation on timeline drop) into a single undo step.
@@ -960,6 +974,33 @@ class FilesModel(QObject, updates.UpdateInterface):
                                     transaction_id=transaction_id)
         else:
             self.add_files(media_paths, quiet=import_quietly, prevent_image_seq=prevent_image_seq)
+        if owns_transaction:
+            get_app().updates.transaction_id = None
+
+    def _after_scan(self, payload):
+        """UI thread: the media worker listed the files; start the (also off-thread) import."""
+        from classes.worker_process import WorkerError
+        request, result, error = payload
+        if error is not None:
+            if isinstance(error, WorkerError) and error.unavailable:
+                log.warning("Media worker unavailable (%s); listing the files in the editor process", error)
+                self.process_urls([QUrl.fromLocalFile(p) for p in request["paths"]], request["quiet"],
+                                  request["prevent_image_seq"], request["transaction_id"], background=False)
+            else:
+                log.warning("Could not list the files to import: %s", error)
+            return
+        files, projects, had_dir = result
+        if projects:
+            get_app().window.OpenProjectSignal.emit(projects[0])
+            return
+        if not files:
+            return
+        owns_transaction = request["transaction_id"] is None
+        transaction_id = request["transaction_id"] or str(uuid.uuid4())
+        get_app().updates.transaction_id = transaction_id
+        log.debug("Importing file list: {}".format(files))
+        self.import_files_async(files, quiet=request["quiet"] or had_dir,
+                                prevent_image_seq=request["prevent_image_seq"], transaction_id=transaction_id)
         if owns_transaction:
             get_app().updates.transaction_id = None
 

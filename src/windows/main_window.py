@@ -174,7 +174,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
                 QMessageBox.Cancel | QMessageBox.No | QMessageBox.Yes)
             if ret == QMessageBox.Yes:
                 # Save project
-                self.actionSave_trigger()
+                self.actionSave_trigger(wait=True)
                 event.accept()
             elif ret == QMessageBox.Cancel:
                 # Show tutorial again, if any
@@ -408,7 +408,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
                 QMessageBox.Cancel | QMessageBox.No | QMessageBox.Yes)
             if ret == QMessageBox.Yes:
                 # Save project
-                self.actionSave_trigger()
+                self.actionSave_trigger(wait=True)
             elif ret == QMessageBox.Cancel:
                 # User canceled prompt
                 return
@@ -682,6 +682,16 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         app = get_app()
         s = app.get_settings()
         max_files = s.get("recovery-limit")
+        if os.path.exists(file_path):
+            from classes.worker_process import WorkerError, get_worker
+            try:
+                get_worker("project").call("recovery_zip", file_path, info.RECOVERY_PATH, max_files, timeout=300)
+                return
+            except WorkerError as ex:
+                log.warning("Project worker unavailable (%s); making the recovery zip in the editor process", ex)
+            except Exception:
+                log.error("Recovery zip failed in the project worker", exc_info=True)
+                return
         daily_limit = int(max_files * 0.7)
         historical_limit = max_files - daily_limit  # Remaining for previous days
 
@@ -792,7 +802,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
                 QMessageBox.Cancel | QMessageBox.No | QMessageBox.Yes)
             if ret == QMessageBox.Yes:
                 # Save project
-                self.actionSave_trigger()
+                self.actionSave_trigger(wait=True)
             elif ret == QMessageBox.Cancel:
                 # User canceled prompt
                 return
@@ -929,7 +939,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
                 QMessageBox.Cancel | QMessageBox.No | QMessageBox.Yes)
             if ret == QMessageBox.Yes:
                 # Save project first, then open
-                self.actionSave_trigger()
+                self.actionSave_trigger(wait=True)
                 _show_open_dialog()
             elif ret == QMessageBox.Cancel:
                 return
@@ -938,7 +948,9 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         else:
             _show_open_dialog()
 
-    def actionSave_trigger(self):
+    def actionSave_trigger(self, checked=False, wait=False):
+        """Save. The work is done off the UI thread (the writing itself in the project worker process) so the
+        editor stays usable; callers that must have the file on disk before going on pass wait=True."""
         app = get_app()
         s = app.get_settings()
         _ = app._tr
@@ -948,7 +960,10 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         if file_path:
             s.setDefaultPath(s.actionType.SAVE, file_path)
             file_path = ensure_extension(file_path, ".osp")
-            self.save_project(file_path)
+            if wait:
+                self.save_project(file_path)
+            else:
+                threading.Thread(target=self.save_project, args=(file_path,), daemon=True, name="save-project").start()
             return
 
         # No existing path — ask the user where to save.
@@ -959,7 +974,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             if not path:
                 return
             s.setDefaultPath(s.actionType.SAVE, path)
-            self.save_project(ensure_extension(path, ".osp"))
+            threading.Thread(target=self.save_project, args=(ensure_extension(path, ".osp"),), daemon=True,
+                             name="save-project").start()
 
         show_save_file_dialog(
             self,
@@ -1008,7 +1024,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         else:
             # No saved project found
             log.info("Creating backup of project file: %s", info.BACKUP_FILE)
-            app.project.save(info.BACKUP_FILE, backup_only=True)
+            threading.Thread(target=app.project.save, args=(info.BACKUP_FILE,), kwargs={"backup_only": True},
+                             daemon=True, name="save-backup").start()
 
         self.last_auto_save_data_version = current_data_version
 
@@ -3666,6 +3683,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         """The LocalSend window (File menu): receive files from, and send exports to, other devices."""
         from windows.localsend_dialog import LocalSendManager
         self.localsend = LocalSendManager(self)
+        from classes.worker_process import shutdown_all
+        get_app().aboutToQuit.connect(shutdown_all)
         self.localsend.add_menu_action(self.menuFile, getattr(self, "actionSaveFrame", None))
 
     def _init_studio_ui(self):

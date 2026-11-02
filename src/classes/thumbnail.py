@@ -265,6 +265,18 @@ def GenerateThumbnail(file_path, thumb_path, thumbnail_frame, width, height, mas
     if not os.path.exists(parent_path):
         os.mkdir(parent_path)
 
+    # The media worker process decodes the frame and writes the picture; this process only waits (on a server thread)
+    from classes.worker_process import WorkerError, get_worker
+    try:
+        return get_worker("media").call(
+            "thumbnail", file_path, thumb_path, thumbnail_frame, width, height, mask, overlay, scale,
+            THUMBNAIL_DECODE_SCALE, proxy_source, os.path.join(info.IMAGES_PATH, "NotFound.svg"), timeout=120)
+    except WorkerError as ex:
+        if not ex.unavailable:
+            log.warning("Thumbnail worker failed: %s", ex)
+        else:
+            log.warning("Media worker unavailable (%s); making the thumbnail in the editor process", ex)
+
     thumb_width = round(width * scale)
     thumb_height = round(height * scale)
     decode_width = max(thumb_width, round(thumb_width * THUMBNAIL_DECODE_SCALE))

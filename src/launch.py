@@ -73,6 +73,14 @@ if sys.argv[1:2] == ["--import-worker"]:
         from classes.import_worker import worker_main
     sys.exit(worker_main(sys.argv[2:]))
 
+# Generic worker processes (thumbnails, waveforms, proxies, project saving, captions, MCP server front).
+if sys.argv[1:2] == ["--worker"]:
+    if __package__:
+        from .classes.worker_process import serve as worker_serve
+    else:
+        from classes.worker_process import serve as worker_serve
+    sys.exit(worker_serve(sys.argv[2:]))
+
 # LocalSend worker: file transfers run in their own process, away from the editor.
 if sys.argv[1:2] == ["--localsend-worker"]:
     if __package__:

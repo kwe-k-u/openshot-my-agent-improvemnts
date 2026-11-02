@@ -168,7 +168,20 @@ def parse_srt(text):
 
 def transcribe(source, model="ggml-base.bin", language="auto", start=0.0, length=0.0):
     """[(start, end, text)] spoken in a time range of `source` (times from the start of the range), by the
-    whisper filter of ffmpeg. Returns None when ffmpeg or the speech model is missing."""
+    whisper filter of ffmpeg. Returns None when ffmpeg or the speech model is missing.
+    Runs in the captions worker process; in this process only if that cannot be started."""
+    from classes.worker_process import WorkerError, get_worker
+    try:
+        return get_worker("captions").call("transcribe", source, model, language, start, length, timeout=3700)
+    except WorkerError as ex:
+        if not ex.unavailable:
+            raise
+        log.warning("Captions worker unavailable (%s); transcribing in the editor process", ex)
+    return transcribe_here(source, model, language, start, length)
+
+
+def transcribe_here(source, model="ggml-base.bin", language="auto", start=0.0, length=0.0):
+    """transcribe(), in the calling process."""
     ffmpeg = find_ffmpeg()
     model_path = os.path.join(MODEL_FOLDER, model)
     if not ffmpeg or not os.path.isfile(model_path):

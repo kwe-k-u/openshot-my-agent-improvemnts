@@ -722,6 +722,9 @@ class ProxyService(QObject):
          try:
              self._raise_if_canceled(file_id)
              max_width, max_height = self._max_optimize_bounds()
+             remote = self._build_proxy_in_worker(file_id, file_data, source_path, output_path, max_width, max_height)
+             if remote is not None:
+                 return remote
              fast = self._build_proxy_with_ffmpeg(file_id, file_data, source_path, output_path, max_width, max_height)
              if fast is not None:
                  return fast
@@ -815,6 +818,43 @@ class ProxyService(QObject):
                  pass
              raise
 
+         return result
+
+     def _build_proxy_in_worker(self, file_id, file_data, source_path, output_path, max_width, max_height):
+         """Make the proxy in the proxy worker process. None when that process cannot be used."""
+         from classes.worker_process import WorkerError, get_worker
+         try:
+             width, height = int(file_data.get("width", 0) or 0), int(file_data.get("height", 0) or 0)
+             target = self._scaled_dimensions(width, height, max_width, max_height) if width > 0 and height > 0 else (0, 0)
+         except Exception:
+             target = (0, 0)
+         done, box, ids = threading.Event(), {}, []
+         worker = get_worker("proxy")
+         try:
+             worker.submit("proxy_build", source_path, output_path, target[0], target[1], max_width, max_height,
+                           on_done=lambda result, error: (box.update(result=result, error=error), done.set()),
+                           progress=lambda percent: self._update_progress(file_id, int(percent)), job_ids=ids)
+         except Exception:
+             return None
+         while not done.wait(0.25):
+             try:
+                 self._raise_if_canceled(file_id)
+             except _ProxyJobCanceled:
+                 for job_id in ids:
+                     worker.cancel(job_id)
+                 done.wait(30)
+                 raise
+         error = box.get("error")
+         if isinstance(error, WorkerError) and error.unavailable:
+             log.warning("Proxy worker unavailable (%s); converting in the editor process", error)
+             return None
+         if error is not None:
+             if "canceled" in str(error):
+                 raise _ProxyJobCanceled()
+             raise RuntimeError(str(error).split(chr(10))[0])
+         self._raise_if_canceled(file_id)
+         result = box["result"]
+         result["id"] = str(file_id or "")
          return result
 
      def _build_proxy_with_ffmpeg(self, file_id, file_data, source_path, output_path, max_width, max_height):

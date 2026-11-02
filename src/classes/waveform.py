@@ -195,24 +195,36 @@ def get_waveform_thread(file_id, clip_list, transaction_id):
             )
 
         # Open file and access audio data (if audio data is found, otherwise return)
-        temp_clip = openshot.Clip(file_data["path"])
-        if temp_clip.Reader().info.has_audio == False:
-            log.info(f"file: {file_data['path']} has no audio_data. Skipping")
-            return
+        # (the media worker process opens the file; only the fallback below opens it here)
 
         # Show waiting cursor on the GUI thread
         get_app().window.WaitCursorSignal.emit(True)
         try:
             # Extract peak and RMS waveform envelopes for all channels.
-            waveformer = openshot.AudioWaveformer(temp_clip.Reader())
             sample_rate = configured_waveform_sample_rate()
-            file_audio_data = waveformer.ExtractSamples(channel, sample_rate, False)
-            samples_vectors = file_audio_data.vectors()
-            max_samples_vector = samples_vectors[0]  # max sample value dataset
-            rms_samples_vector = samples_vectors[1]  # average RMS sample value dataset
+            try:
+                # The media worker process decodes the audio; this thread just waits for the envelopes
+                from classes.worker_process import WorkerError, get_worker
+                extracted = get_worker("media").call("waveform", file_data["path"], channel, sample_rate, timeout=3600)
+                if extracted is None:
+                    return
+                max_samples_vector, rms_samples_vector = extracted
+            except WorkerError as ex:
+                if not ex.unavailable:
+                    raise
+                log.warning("Media worker unavailable (%s); reading the audio in the editor process", ex)
+                temp_clip = openshot.Clip(file_data["path"])
+                if temp_clip.Reader().info.has_audio == False:
+                    log.info(f"file: {file_data['path']} has no audio_data. Skipping")
+                    return
+                waveformer = openshot.AudioWaveformer(temp_clip.Reader())
+                file_audio_data = waveformer.ExtractSamples(channel, sample_rate, False)
+                samples_vectors = file_audio_data.vectors()
+                max_samples_vector = samples_vectors[0]  # max sample value dataset
+                rms_samples_vector = samples_vectors[1]  # average RMS sample value dataset
 
-            # Clear data
-            file_audio_data.clear()
+                # Clear data
+                file_audio_data.clear()
 
             # Update file with audio data (only if all channels requested)
             if channel == -1:
