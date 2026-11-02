@@ -1348,6 +1348,14 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         """Preview the source selected in the focused browser or timeline."""
         log.info('actionPreview_File_trigger')
 
+        if clip_id is None and getattr(self, "ui_mode", "video") == "thumbnail" and self.thumbnail_editor is not None:
+            # In the photo editor the Project Files page puts a picture on the canvas instead of previewing it
+            picked = self.files_model.current_file() or (self.files_model.selected_files() or [None])[0]
+            path = picked.data.get("path") if picked is not None else None
+            if path and picked.data.get("media_type") == "image":
+                self.thumbnail_editor.use_image(self.thumbnail_editor.store.add_path(path))
+                return
+
         focus = self.focusWidget()
         source_position = None
         source_clip_id = None
@@ -3750,12 +3758,14 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         (self.actionModeThumbnail if mode == "thumbnail" else self.actionModeVideo).setChecked(True)
         self._set_video_undo_shortcuts(mode != "thumbnail")
         if mode == "thumbnail":
-            self.ensure_thumbnail_editor()
+            self.ensure_thumbnail_editor().attach_project_files()
             self._position_thumbnail_page()
             self.thumbnailPage.show()
             self.thumbnailPage.raise_()
         else:
             self.thumbnailPage.hide()
+            if self.thumbnail_editor is not None:
+                self.thumbnail_editor.detach_project_files()
 
     def _set_video_undo_shortcuts(self, enabled):
         """The thumbnail editor has its own keys (undo, delete, copy, paste, zoom...). While it is showing, the video

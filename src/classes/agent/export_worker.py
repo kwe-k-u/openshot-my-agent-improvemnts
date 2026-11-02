@@ -58,7 +58,7 @@ def main(directory):
         data = spec['project']
         apply_engine_settings(config)
         timeline = make_timeline(data)
-        timeline.SetMaxSize(data['width'], data['height'])
+        timeline.SetMaxSize(*(spec.get('max_size') or (data['width'], data['height'])))
         timeline.ApplyMapperToClips()
         fps = data['fps']
         if sequence:

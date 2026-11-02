@@ -2026,6 +2026,72 @@ class CanvasView(QtWidgets.QGraphicsView):
             event.acceptProposedAction()
 
 
+class PageStrip(QtWidgets.QListWidget):
+    """The pages along the bottom. Drag a page to a new place to reorder; the line shows where it will land."""
+
+    page_moved = QtCore.pyqtSignal(int, int)      # from row, to row (the row the page ends up in)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropMode(QtWidgets.QAbstractItemView.DragDrop)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self._drop_x = None
+
+    def _insert_row(self, pos):
+        """Which gap (0..count) a position along the strip is closest to."""
+        for row in range(self.count()):
+            rect = self.visualItemRect(self.item(row))
+            if pos.x() < rect.center().x():
+                return row
+        return self.count()
+
+    def _gap_x(self, gap):
+        if not self.count():
+            return 0
+        if gap >= self.count():
+            return self.visualItemRect(self.item(self.count() - 1)).right() + 2
+        return self.visualItemRect(self.item(gap)).left() - 2
+
+    def dragEnterEvent(self, event):
+        if event.source() is self:
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if event.source() is self:
+            self._drop_x = self._gap_x(self._insert_row(event.pos()))
+            self.viewport().update()
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self._drop_x = None
+        self.viewport().update()
+
+    def dropEvent(self, event):
+        # Reordering is done by the editor (it owns the pages), not by Qt moving the list rows
+        gap = self._insert_row(event.pos())
+        self._drop_x = None
+        self.viewport().update()
+        source = self.currentRow()
+        event.setDropAction(Qt.IgnoreAction)
+        event.ignore()
+        if source < 0:
+            return
+        target = gap - 1 if gap > source else gap
+        if target != source:
+            self.page_moved.emit(source, target)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._drop_x is not None:
+            painter = QtGui.QPainter(self.viewport())
+            painter.fillRect(QtCore.QRect(int(self._drop_x) - 1, 2, 3, self.viewport().height() - 4),
+                             QtGui.QColor("#0078FF"))
+            painter.end()
+
+
 class ThumbnailEditor(QtWidgets.QWidget):
     """Canvas, side panels, layers/properties and the page strip."""
 
@@ -2318,19 +2384,28 @@ class ThumbnailEditor(QtWidgets.QWidget):
         col = QtWidgets.QVBoxLayout(panel)
         col.setContentsMargins(0, 0, 0, 0)
         add = QtWidgets.QPushButton("Add photos from computer...")
+        add.setToolTip("Pictures are added to the project, so they are saved with it")
         add.clicked.connect(self.add_photos_dialog)
         col.addWidget(add)
-        col.addWidget(QtWidgets.QLabel("From your project. Click a photo to use it, or drag it onto the canvas. You can also drop pictures or folders here from Explorer."))
-        self.library_list = self._card_list((92, 92), drag=True)
+        col.addWidget(QtWidgets.QLabel("This is the Project Files page, showing pictures only. Double-click a photo "
+                                       "to put it on the canvas, or drag it onto a frame."))
+        # The real Project Files page is moved in here while this editor is showing (see attach_project_files)
+        self.files_host = QtWidgets.QVBoxLayout()
+        self.files_host.setContentsMargins(0, 0, 0, 0)
+        col.addLayout(self.files_host, 1)
+        self.library_caption = QtWidgets.QLabel("Pictures used in this design:")
+        self.library_caption.setWordWrap(True)
+        col.addWidget(self.library_caption)
+        self.library_list = self._card_list((64, 64), drag=True)
+        self.library_list.setMaximumHeight(120)
         self.library_list.setAcceptDrops(True)
         self.library_list.viewport().setAcceptDrops(True)
         self.library_list.files_dropped.connect(self.add_photo_paths)
         self.library_list.itemClicked.connect(lambda item: self.use_image(item.data(Qt.UserRole)))
         self.library_list.customContextMenuRequested.connect(self._library_menu)
-        col.addWidget(self.library_list, 1)
-        refresh = QtWidgets.QPushButton("Refresh from project")
-        refresh.clicked.connect(self.refresh_project_images)
-        col.addWidget(refresh)
+        col.addWidget(self.library_list)
+        self._files_page = None
+        self._files_filter_before = None
         return panel
 
     def _panel_frames(self):
@@ -2360,6 +2435,10 @@ class ThumbnailEditor(QtWidgets.QWidget):
             button.clicked.connect(lambda _=False, s=size, t=text: self.add_text(t, s))
             row.addWidget(button)
         col.addLayout(row)
+        spell = QtWidgets.QPushButton("Check spelling on this page")
+        spell.setToolTip("Finds typos in this page's text and asks before changing anything (see Preferences)")
+        spell.clicked.connect(self.check_page_typos)
+        col.addWidget(spell)
         self.text_search = QtWidgets.QLineEdit()
         self.text_search.setPlaceholderText("Search text styles...")
         self.text_search.setClearButtonEnabled(True)
@@ -2395,7 +2474,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
         strip = QtWidgets.QWidget()
         row = QtWidgets.QHBoxLayout(strip)
         row.setContentsMargins(0, 0, 0, 0)
-        self.pages_list = QtWidgets.QListWidget()
+        self.pages_list = PageStrip()
+        self.pages_list.page_moved.connect(self.move_page)
         self.pages_list.setViewMode(QtWidgets.QListView.IconMode)
         self.pages_list.setFlow(QtWidgets.QListView.LeftToRight)
         self.pages_list.setWrapping(False)
@@ -2558,7 +2638,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self.crop_button.clicked.connect(self.toggle_crop)
         replace = QtWidgets.QPushButton("Replace photo...")
         replace.clicked.connect(self.replace_selected_photo)
-        clear = QtWidgets.QPushButton("Empty this slot")
+        clear = QtWidgets.QPushButton("Take picture out of frame")
         clear.clicked.connect(self.clear_selected_photo)
         card = Card("Photo")
         card.add(self.crop_button)
@@ -2919,6 +2999,24 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self._refresh_pages_list()
         self._changed(True)
 
+    def move_page(self, source, target):
+        """Drag a page along the strip: it takes the new place, and the page you were on stays the one you are on."""
+        if not (0 <= source < len(self.pages) and 0 <= target < len(self.pages)) or source == target:
+            return
+        self.snapshot_page()
+        page = self.pages.pop(source)
+        self.pages.insert(target, page)
+        current = self.current
+        if current == source:
+            current = target
+        elif source < current <= target:
+            current -= 1
+        elif target <= current < source:
+            current += 1
+        self.current = current
+        self._refresh_pages_list()
+        self._changed(True)
+
     def delete_page(self):
         if len(self.pages) == 1:
             self.pages[0] = {"bg": "#ffffff", "items": []}
@@ -2976,8 +3074,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
         return [i for i in self.scene.content_items() if isinstance(i, ImageItem) and i.key is None]
 
     def use_image(self, key, at=None):
-        """Put an image into the photo slot under `at`, else the selected empty slot, else the first empty slot,
-        else add it as a new photo."""
+        """Put an image into the photo slot under `at`, else the selected empty slot, else add it as a new photo
+        beside whatever is already there (a template does not take pictures by itself)."""
         if key is None:
             return
         self._add_library(key)
@@ -2988,14 +3086,11 @@ class ThumbnailEditor(QtWidgets.QWidget):
                     target = item
                     break
         if target is None:
-            # An empty selected slot first, then the first empty slot; filled photos are only replaced
+            # Only a frame the user has selected takes the picture; filled photos are only replaced
             # by dropping onto them or with "Replace photo".
             selected = self.single_item()
-            slots = self.empty_slots()
             if isinstance(selected, ImageItem) and selected.key is None:
                 target = selected
-            elif slots:
-                target = slots[0]
         if target is not None:
             target.key = key
             target.update()
@@ -3066,22 +3161,75 @@ class ThumbnailEditor(QtWidgets.QWidget):
                 break
 
     def add_photos_dialog(self):
-        """Photos picked here go to the list in the Photos panel; click one there to put it on the canvas."""
+        """Photos picked here are imported into the project (Project Files), so they are saved with it."""
         paths, _filter = QtWidgets.QFileDialog.getOpenFileNames(self, "Add photos", "", IMAGE_FILTER)
         self.add_photo_paths(paths)
 
     def add_photo_paths(self, paths):
-        """Add picture files (and the pictures inside any dropped folders) to the Photos panel."""
-        added = 0
+        """Import picture files (and the pictures inside any dropped folders) into the project."""
+        found = []
         for path in paths:
             if os.path.isdir(path):
                 inside = [os.path.join(path, name) for name in sorted(os.listdir(path))]
-                added += self.add_photo_paths([p for p in inside if os.path.isfile(p)])
-            elif QtGui.QImageReader(path).size().isValid():
-                before = len(self.library)
-                self._add_library(os.path.normpath(path))
-                added += len(self.library) - before
-        return added
+                found += [p for p in inside if os.path.isfile(p)]
+            else:
+                found.append(path)
+        pictures = [os.path.normpath(p) for p in found if QtGui.QImageReader(p).size().isValid()]
+        if not pictures:
+            return 0
+        if self.main_window is not None and hasattr(self.main_window, "files_model"):
+            self.main_window.files_model.add_files(pictures, quiet=True)
+            self.main_window.refreshFilesSignal.emit()
+        else:
+            for path in pictures:
+                self._add_library(path)
+        return len(pictures)
+
+    def import_used_pictures(self):
+        """Pictures on the pages that are not project files yet become project files, so the project keeps them."""
+        if self.main_window is None or not hasattr(self.main_window, "files_model"):
+            return
+        from classes.query import File
+        known = {os.path.normcase(os.path.normpath(f.data.get("path", ""))) for f in File.filter()}
+        used = {i.get("key") for page in self.pages for i in page["items"] if i.get("key")}
+        missing = [k for k in used if not k.startswith("frame:") and os.path.isfile(k)
+                   and os.path.normcase(os.path.normpath(k)) not in known]
+        if missing:
+            self.main_window.files_model.add_files(sorted(missing), quiet=True)
+
+    # ---- the Project Files page, borrowed
+    def attach_project_files(self):
+        """Show the real Project Files page here, limited to pictures (it goes back when this editor is left)."""
+        window = self.main_window
+        if window is None or self._files_page is not None or not hasattr(window, "dockFilesContents"):
+            return
+        page = window.dockFilesContents
+        dock = window.dockFiles
+        self._files_dock = dock
+        self._files_page = page
+        group = window.filesActionGroup
+        checked = group.checkedAction()
+        self._files_filter_before = checked
+        self._files_placeholder = QtWidgets.QWidget()
+        dock.setWidget(self._files_placeholder)
+        self.files_host.addWidget(page)
+        page.show()
+        window.actionFilesShowImage.setChecked(True)
+        window.refreshFilesSignal.emit()
+
+    def detach_project_files(self):
+        window = self.main_window
+        if window is None or self._files_page is None:
+            return
+        page = self._files_page
+        self.files_host.removeWidget(page)
+        self._files_dock.setWidget(page)
+        page.show()
+        before = self._files_filter_before
+        if before is not None:
+            before.setChecked(True)
+        self._files_page = None
+        window.refreshFilesSignal.emit()
 
     def _on_files_dropped(self, paths, scene_pos):
         for path in paths:
@@ -3342,8 +3490,6 @@ class ThumbnailEditor(QtWidgets.QWidget):
     # ------------------------------------------------------------------ project integration
     def _on_rail(self, index):
         self.flyout.setCurrentIndex(index)
-        if self._rail_names[index] == "Photos":
-            self.refresh_project_images()
 
     def refresh_project_images(self):
         """Add the pictures in the current project to the photo list."""
@@ -3512,6 +3658,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
         menu = QtWidgets.QMenu(self)
         if isinstance(item, TextItem):
             menu.addAction("Edit text...", lambda: self._edit_item(item))
+            menu.addAction("Check spelling...", lambda: self.check_typos([item], manual=True))
             menu.addAction("Save text style as template...", self.save_text_style)
             menu.addSeparator()
         elif isinstance(item, ImageItem):
@@ -3519,7 +3666,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
                 menu.addAction("Done cropping" if item.cropping else "Crop photo", self.toggle_crop)
             menu.addAction("Replace photo...", self.replace_selected_photo)
             if item.key:
-                menu.addAction("Empty this slot", self.clear_selected_photo)
+                menu.addAction("Take picture out of frame", lambda: self.extract_photo(item))
+                menu.addAction("Empty frame and discard picture", lambda: self.discard_photo(item))
                 menu.addAction("Reset zoom and position", lambda: self._reset_photo_view(item))
             menu.addSeparator()
         menu.addAction("Duplicate", self.duplicate_selected)
@@ -3983,8 +4131,27 @@ class ThumbnailEditor(QtWidgets.QWidget):
                 item.set_text(text)
                 self._refresh_layers()
                 self._after_change(item, True)
+                self.check_typos([item])
         elif isinstance(item, ImageItem):
             self.replace_selected_photo()
+
+    def check_typos(self, items, manual=False):
+        """Look for typos in text layers (the way Preferences says) and apply only the fixes the user confirms."""
+        from windows import typo_dialog
+        items = [i for i in items if isinstance(i, TextItem) and i.text.strip()]
+        if not items:
+            return 0
+        answers = typo_dialog.check_texts(self, [(i.name or "Text", i.text) for i in items], show_nothing=manual)
+        for index, text in answers.items():
+            items[index].set_text(text)
+        if answers:
+            self._refresh_layers()
+            self._schedule_thumb()
+            self._changed(True)
+        return len(answers)
+
+    def check_page_typos(self):
+        self.check_typos([i for i in self.scene.content_items() if isinstance(i, TextItem)], manual=True)
 
     def replace_selected_photo(self):
         item = self.single_item()
@@ -4000,15 +4167,43 @@ class ThumbnailEditor(QtWidgets.QWidget):
                 self._after_change(item, True)
 
     def clear_selected_photo(self):
+        """Empty the selected frame; its picture stays on the canvas as a free photo."""
         item = self.single_item()
         if isinstance(item, ImageItem):
+            self.extract_photo(item)
+
+    def discard_photo(self, item):
+        """Empty a frame and let the picture go."""
+        if isinstance(item, ImageItem) and item.key:
             item.key = None
+            item.zoom, item.focus_x, item.focus_y = 1.0, 0.5, 0.5
             self._retitle(item)
             self._after_change(item, True)
+
+    def extract_photo(self, item):
+        """Take the picture out of a frame and put it on the canvas as its own photo; the frame is left empty."""
+        if not isinstance(item, ImageItem) or not item.key:
+            return None
+        pixmap = self.store.pixmap(item.key)
+        if pixmap is None:
+            return None
+        key, name = item.key, item.name if item.name_custom else self.store.label(item.key)
+        # The whole picture, as large as the frame is (kept in proportion), centred on the frame
+        scale = max(item.w, item.h) / float(max(pixmap.width(), pixmap.height()))
+        width, height = pixmap.width() * scale, pixmap.height() * scale
+        center = item.mapToScene(QtCore.QPointF(item.w / 2.0, item.h / 2.0))
+        free = ImageItem(width, height, key)
+        free.name = name
+        free.setPos(center.x() - width / 2.0, center.y() - height / 2.0)
+        free.setRotation(item.rotation())
+        self.discard_photo(item)
+        self._add_item(free)
+        return free
 
     # ------------------------------------------------------------------ save / open / export
     def design_dict(self):
         self.snapshot_page()
+        self.import_used_pictures()
         used = {i["key"] for page in self.pages for i in page["items"] if i.get("key")}
         frames = {}
         for key in used:

@@ -282,6 +282,13 @@ class ExportResultTab(QWidget):
         self.link_button.clicked.connect(self.secondary_action)
         actions.addWidget(self.link_button)
         actions.addStretch(1)
+        self.send_button = QPushButton(self)
+        self.send_button.setObjectName("exportLinkButton")
+        self.send_button.setCursor(Qt.PointingHandCursor)
+        self.send_button.setText(self.translate("Send to Device"))
+        self.send_button.setToolTip(self.translate("Send this file to another device with LocalSend"))
+        self.send_button.clicked.connect(self.send_to_device)
+        actions.addWidget(self.send_button)
         self.primary_button = QPushButton(self)
         self.primary_button.setObjectName("exportPrimaryButton")
         # Themes give dialog primary buttons their accent color.
@@ -311,6 +318,7 @@ class ExportResultTab(QWidget):
         self.fit_actions()
         self.primary_button.setText(_("Play Audio") if kind == "audio" else _("Watch Video"))
         self.primary_button.setVisible(kind != "image_sequence")
+        self.send_button.setVisible(True)
         self.set_details(details)
 
     def show_failure(self, message, details):
@@ -324,6 +332,7 @@ class ExportResultTab(QWidget):
         self.link_button.setToolTip("")
         # The settings tabs stay editable, so the fix and the next export happen there
         self.primary_button.setVisible(False)
+        self.send_button.setVisible(False)
         self.set_details(details)
 
     def set_details(self, details):
@@ -409,6 +418,10 @@ class ExportResultTab(QWidget):
             return reveal_file(self.window(), self.path)
         self.copy_text(self.error_report(), self.link_button)
         return True
+
+    def send_to_device(self):
+        from classes.app import get_app
+        get_app().window.localsend.show_dialog(files=[self.path])
 
     def primary_action(self):
         if self.success:

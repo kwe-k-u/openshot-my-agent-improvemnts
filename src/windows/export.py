@@ -415,6 +415,11 @@ class Export(QDialog):
             get_hub().update(self.task, state="cancelled", detail="Cancelled")
         else:
             get_hub().update(self.task, state="done", detail="Finished", path=path)
+            if path and os.path.isfile(path):
+                self.task.on_send = lambda p=path: get_app().window.localsend.show_dialog(files=[p])
+                host = getattr(self, "host", None)
+                if host is not None and hasattr(host, "export_done"):
+                    host.export_done([path])
 
     def bring_back(self):
         self.backgrounded = False
@@ -1183,22 +1188,29 @@ class Export(QDialog):
         # Precision of the progress bar
         format_of_progress_string = "%4.1f%% "
 
+        # A separate process renders the frames when the setting says so; otherwise this process does
+        use_worker = bool(self.s.get("export-separate-process"))
+        self.worker_error = None
+
         # Start video cache thread (to start caching frames)
-        self.cache_thread.Reader(self.timeline)
-        self.cache_thread.setSpeed(1)
-        self.cache_thread.StartThread()
+        if not use_worker:
+            self.cache_thread.Reader(self.timeline)
+            self.cache_thread.setSpeed(1)
+            self.cache_thread.StartThread()
 
         # Create FFmpegWriter
         export_succeeded = False
         export_error = None
         try:
-            w = openshot.FFmpegWriter(export_file_path)
+            w = None
+            if not use_worker:
+                w = openshot.FFmpegWriter(export_file_path)
 
-            from classes.export_settings import configure_writer
-            configure_writer(w, video_settings, audio_settings, mode, quality_mode)
+                from classes.export_settings import configure_writer
+                configure_writer(w, video_settings, audio_settings, mode, quality_mode)
 
-            # Open the writer
-            w.Open()
+                # Open the writer
+                w.Open()
 
             # Notify window of export started
             title_message = ""
@@ -1211,8 +1223,17 @@ class Export(QDialog):
             last_exported_time = time.time()
             last_displayed_exported_portion = 0.0
 
-            # Write each frame in the selected range
-            for frame in range(video_settings.get("start_frame"), video_settings.get("end_frame") + 1):
+            # Write each frame in the selected range (a worker process does it when use_worker is set)
+            end_time_export = time.time()
+            frames = range(video_settings.get("start_frame"), video_settings.get("end_frame") + 1)
+            if use_worker:
+                frames = range(0)
+                max_frame = self.render_in_worker(export_file_path, video_settings, audio_settings, mode,
+                                                  quality_mode, titlestring)
+                end_time_export = time.time()
+                if self.worker_error:
+                    raise RuntimeError(self.worker_error)
+            for frame in frames:
                 # Update progress bar (emit signal to main window)
                 end_time_export = time.time()
                 if ((frame % progressstep) == 0) or ((end_time_export - last_exported_time) > 1):
@@ -1265,7 +1286,8 @@ class Export(QDialog):
                     break
 
             # Close writer
-            w.Close()
+            if w is not None:
+                w.Close()
             export_succeeded = self.exporting and max_frame == end_frame_export
             self.export_elapsed = time.time() - start_time_export
 
@@ -1389,6 +1411,75 @@ class Export(QDialog):
             log.warning("Unable to show export result", exc_info=True)
             return
         panel.focus_primary()
+
+    def render_in_worker(self, export_file_path, video_settings, audio_settings, mode, quality_mode, titlestring):
+        """Render the frames in their own process, from a snapshot of this export's project. The window stays
+        responsive and shows its progress. Returns the last frame written (0 when it did not finish)."""
+        import shutil
+        import subprocess
+        import tempfile
+        from classes.agent.protocol import cli_command, cli_environment
+        from pathlib import Path
+
+        _ = get_app()._tr
+        settings = openshot.Settings.Instance()
+        start, end = video_settings.get("start_frame"), video_settings.get("end_frame")
+        job = Path(tempfile.mkdtemp(prefix="openshot-export-"))
+        spec = {"project": json.loads(json.dumps(self.project._data)), "output": export_file_path,
+                "job_id": job.name.split("-")[-1], "start": start, "end": end,
+                "max_size": [video_settings.get("width"), video_settings.get("height")],
+                "video": video_settings, "audio": audio_settings,
+                "config": {"mode": mode, "format": video_settings.get("vformat"), "quality_mode": quality_mode,
+                           "video_options": {}, "audio_options": {},
+                           "hardware": {"encoder_device": int(settings.HW_EN_DEVICE_SET),
+                                        "decoder_device": int(settings.HW_DE_DEVICE_SET),
+                                        "hardware_decoder": int(settings.HARDWARE_DECODER)}}}
+        (job / "spec.json").write_text(json.dumps(spec))
+        (job / "status.json").write_text(json.dumps({"state": "queued", "progress": 0}))
+        last, started = 0, time.time()
+        try:
+            with (job / "worker.log").open("wb") as worker_log:
+                process = subprocess.Popen(cli_command("--_export-worker", str(job)), stdin=subprocess.DEVNULL,  # nosec B603
+                                           stdout=worker_log, stderr=worker_log, env=cli_environment())
+            self.worker_process = process
+            status = {}
+            while True:
+                QCoreApplication.processEvents()
+                time.sleep(0.05)
+                if not self.exporting and not (job / "cancel").exists():
+                    (job / "cancel").touch()
+                try:
+                    status = json.loads((job / "status.json").read_text())
+                except (OSError, ValueError):
+                    pass            # being rewritten right now; read it again next turn
+                done = int(status.get("frames_written", 0))
+                if done and done != last:
+                    last = done
+                    elapsed = max(0.001, time.time() - started)
+                    left = round(elapsed / done * (end - start + 1 - done))
+                    message = _("Finalizing video export, please wait...") if done >= end - start + 1 \
+                        else titlestring(left, done / elapsed, "Remaining")
+                    self.ExportFrame.emit(message, start, end, start + done - 1, "%4.1f%% ")
+                if process.poll() is not None or status.get("state") in ("completed", "failed", "cancelled"):
+                    break
+            process.wait(30)
+            try:
+                status = json.loads((job / "status.json").read_text())
+            except (OSError, ValueError):
+                pass
+            if status.get("state") == "completed":
+                self.export_elapsed = time.time() - started
+                self.ExportFrame.emit(titlestring(round(self.export_elapsed), (end - start + 1) / max(0.001, self.export_elapsed), "Elapsed"),
+                                      start, end, end, "%4.1f%% ")
+                return end
+            if status.get("state") == "cancelled" or not self.exporting:
+                return 0
+            self.worker_error = status.get("error") or "The export process stopped unexpectedly (see %s)" % (job / "worker.log")
+            return 0
+        finally:
+            self.worker_process = None
+            if self.worker_error is None:
+                shutil.rmtree(job, ignore_errors=True)
 
     def writer_settings(self):
         """The writer settings an export uses: (video, audio, mode, quality_mode)."""

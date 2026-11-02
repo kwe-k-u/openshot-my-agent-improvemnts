@@ -23,6 +23,8 @@ class Task:
         self.id = next(_ids)
         self.kind, self.title, self.key = kind, title, key
         self.on_open, self.on_cancel = on_open, on_cancel
+        self.on_retry = None           # shown as "Retry" once the task has failed or been cancelled
+        self.on_send = None            # shown as "Send with LocalSend" once the task is done
         self.state = "queued"          # queued, running, done, failed or cancelled
         self.progress = -1.0           # 0..1, or -1 while unknown
         self.detail = ""

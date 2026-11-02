@@ -1843,6 +1843,69 @@
   },
   {
     "category": "General",
+    "title": "Typo check for text (always asks before changing anything)",
+    "restart": false,
+    "setting": "typo-check",
+    "value": "windows",
+    "type": "dropdown",
+    "values": [
+      {"value": "off", "name": "Off"},
+      {"value": "windows", "name": "Windows spell checker (auto-correct)"},
+      {"value": "model", "name": "A model I connect (below)"}
+    ]
+  },
+  {
+    "category": "General",
+    "title": "Typo check language (Windows)",
+    "restart": false,
+    "setting": "typo-language",
+    "value": "en-US",
+    "type": "text"
+  },
+  {
+    "category": "General",
+    "title": "Typo check model address (OpenAI-compatible, e.g. http://127.0.0.1:11434/v1)",
+    "restart": false,
+    "setting": "typo-model-url",
+    "value": "http://127.0.0.1:11434/v1",
+    "type": "text"
+  },
+  {
+    "category": "General",
+    "title": "Typo check model name",
+    "restart": false,
+    "setting": "typo-model-name",
+    "value": "",
+    "type": "text"
+  },
+  {
+    "category": "General",
+    "title": "Typo check model key (if it needs one; your text is sent to that address)",
+    "restart": false,
+    "setting": "typo-model-key",
+    "value": "",
+    "type": "text"
+  },
+  {
+    "category": "General",
+    "title": "Render exports in a separate process (the editor stays responsive)",
+    "restart": false,
+    "setting": "export-separate-process",
+    "value": true,
+    "type": "bool"
+  },
+  {
+    "category": "General",
+    "title": "LocalSend: files sent at the same time",
+    "restart": false,
+    "setting": "localsend-parallel-files",
+    "min": 1,
+    "max": 8,
+    "value": 2,
+    "type": "spinner"
+  },
+  {
+    "category": "General",
     "title": "Show agent activity in the status bar",
     "restart": false,
     "setting": "agent-status-bar",

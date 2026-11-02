@@ -1,10 +1,11 @@
 """
  @file
- @brief One Export window for videos and pictures, with the status of every export underneath
+ @brief One Export window for the video timeline, photo editor pages and thumbnails, with the status of every export
 
- The Video tab hosts the normal video export dialog. The Pictures tab exports pages from the photo editor as
- images or one PDF; it renders one page per event-loop turn so the editor stays usable and the Task Center shows
- the progress. Both kinds appear in the list at the bottom.
+ Tick what to export: the video timeline (the usual video export settings are shown below), and/or the pages of the
+ photo editor you pick, as images or as one PDF. One Export button starts everything that is ticked. Pictures render
+ one page per event-loop turn so the editor stays usable and the Task Center shows the progress. Each export shows in
+ the list at the bottom, and when one finishes you can carry on by sending it with LocalSend.
 """
 
 import os
@@ -18,28 +19,49 @@ from windows.task_center import TaskList
 Qt = QtCore.Qt
 
 
-class PicturesTab(QtWidgets.QWidget):
+class PicturesPart(QtWidgets.QWidget):
+    """Which pages, in what form, and where to."""
+
     def __init__(self, center):
         super().__init__()
         self.center = center
         col = QtWidgets.QVBoxLayout(self)
+        col.setContentsMargins(0, 0, 0, 0)
         self.note = QtWidgets.QLabel()
         self.note.setWordWrap(True)
         col.addWidget(self.note)
+        pages_row = QtWidgets.QHBoxLayout()
+        self.pages = QtWidgets.QListWidget()
+        self.pages.setViewMode(QtWidgets.QListView.IconMode)
+        self.pages.setFlow(QtWidgets.QListView.LeftToRight)
+        self.pages.setWrapping(True)
+        self.pages.setResizeMode(QtWidgets.QListView.Adjust)
+        self.pages.setMovement(QtWidgets.QListView.Static)
+        self.pages.setIconSize(QtCore.QSize(56, 56))
+        self.pages.setMinimumHeight(96)
+        self.pages.setMaximumHeight(130)
+        pages_row.addWidget(self.pages, 1)
+        side = QtWidgets.QVBoxLayout()
+        for text, slot in (("All pages", lambda: self.check_all(True)), ("No pages", lambda: self.check_all(False)),
+                           ("This page", self.check_current)):
+            button = QtWidgets.QPushButton(text)
+            button.clicked.connect(slot)
+            side.addWidget(button)
+        side.addStretch(1)
+        pages_row.addLayout(side)
+        col.addLayout(pages_row)
         form = QtWidgets.QFormLayout()
-        self.what = QtWidgets.QComboBox()
-        self.what.addItem("This page", "page")
-        self.what.addItem("All pages", "all")
-        self.what.addItem("All pages as one PDF", "pdf")
-        self.what.currentIndexChanged.connect(self._sync)
-        form.addRow("Export", self.what)
+        self.how = QtWidgets.QComboBox()
+        self.how.addItem("A picture for each page", "images")
+        self.how.addItem("One PDF with the pages in order", "pdf")
+        self.how.currentIndexChanged.connect(self._sync)
+        form.addRow("Save as", self.how)
         self.fmt = QtWidgets.QComboBox()
         self.fmt.addItems(["png", "jpg"])
         self.fmt_label = QtWidgets.QLabel("Format")
         form.addRow(self.fmt_label, self.fmt)
         self.name = QtWidgets.QLineEdit("page")
-        self.name_label = QtWidgets.QLabel("File name")
-        form.addRow(self.name_label, self.name)
+        form.addRow("File name", self.name)
         folder_row = QtWidgets.QHBoxLayout()
         self.folder = QtWidgets.QLineEdit(os.path.join(os.path.expanduser("~"), "Pictures"))
         browse = QtWidgets.QPushButton("Browse...")
@@ -48,32 +70,54 @@ class PicturesTab(QtWidgets.QWidget):
         folder_row.addWidget(browse)
         form.addRow("Save in", folder_row)
         col.addLayout(form)
-        self.open_editor = QtWidgets.QPushButton("Open the photo editor")
-        self.open_editor.clicked.connect(self.center.open_photo_editor)
-        col.addWidget(self.open_editor)
-        self.go = QtWidgets.QPushButton("Export pictures")
-        self.go.setObjectName("acceptButton")
-        self.go.clicked.connect(self.start)
-        col.addWidget(self.go)
-        col.addStretch(1)
         self._sync()
 
     def editor(self):
         return getattr(get_app().window, "thumbnail_editor", None)
 
     def refresh(self):
+        """List the pages of the photo editor design, keeping what was ticked."""
         editor = self.editor()
-        ready = editor is not None
-        self.open_editor.setVisible(not ready)
-        self.go.setEnabled(ready)
-        self.note.setText("Export pages of the photo editor design." if ready else
-                          "The photo editor has not been opened yet, so there is nothing to export.")
+        ticked = {self.pages.item(row).data(Qt.UserRole) for row in range(self.pages.count())
+                  if self.pages.item(row).checkState() == Qt.Checked}
+        first = self.pages.count() == 0
+        self.pages.clear()
+        if editor is None:
+            self.note.setText("The photo editor has not been opened yet, so there are no pages to export.")
+            self.pages.setEnabled(False)
+            return
+        self.pages.setEnabled(True)
+        editor.snapshot_page()
+        self.note.setText("Tick the pages to export (%d in the photo editor)." % len(editor.pages))
+        for index in range(len(editor.pages)):
+            uid = editor._page_uid(index)
+            item = QtWidgets.QListWidgetItem("Page %d" % (index + 1))
+            item.setData(Qt.UserRole, uid)
+            try:
+                item.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(editor._page_image(index, 56))))
+            except Exception:    # pylint: disable=broad-except
+                pass
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if (uid in ticked or (first and index == editor.current)) else Qt.Unchecked)
+            self.pages.addItem(item)
+
+    def check_all(self, on):
+        for row in range(self.pages.count()):
+            self.pages.item(row).setCheckState(Qt.Checked if on else Qt.Unchecked)
+
+    def check_current(self):
+        editor = self.editor()
+        for row in range(self.pages.count()):
+            self.pages.item(row).setCheckState(Qt.Checked if editor is not None and row == editor.current else Qt.Unchecked)
+
+    def selected_indexes(self):
+        return [row for row in range(self.pages.count()) if self.pages.item(row).checkState() == Qt.Checked]
 
     def _sync(self):
-        kind = self.what.currentData()
-        self.fmt.setVisible(kind != "pdf")
-        self.fmt_label.setVisible(kind != "pdf")
-        self.name.setText({"page": "page", "all": "page", "pdf": "catalog"}[kind])
+        pdf = self.how.currentData() == "pdf"
+        self.fmt.setVisible(not pdf)
+        self.fmt_label.setVisible(not pdf)
+        self.name.setText("catalog" if pdf else "page")
 
     def _browse(self):
         folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Save pictures in", self.folder.text())
@@ -81,17 +125,21 @@ class PicturesTab(QtWidgets.QWidget):
             self.folder.setText(folder)
 
     def start(self):
+        """Begin the picture export. Returns False when there is nothing to do or it cannot start."""
         editor = self.editor()
-        if editor is None:
-            return
+        indexes = self.selected_indexes()
+        if editor is None or not indexes:
+            QtWidgets.QMessageBox.information(self, "Export", "Tick at least one page to export.")
+            return False
         folder = self.folder.text().strip()
         try:
             os.makedirs(folder, exist_ok=True)
         except OSError as ex:
             QtWidgets.QMessageBox.warning(self, "Export", "Cannot use that folder: %s" % ex)
-            return
-        kind, name = self.what.currentData(), (self.name.text().strip() or "page")
-        self.center.export_pictures(editor, kind, folder, name, self.fmt.currentText())
+            return False
+        self.center.export_pictures(editor, indexes, self.how.currentData(), folder,
+                                    self.name.text().strip() or "page", self.fmt.currentText())
+        return True
 
 
 class ExportCenter(QtWidgets.QDialog):
@@ -100,25 +148,54 @@ class ExportCenter(QtWidgets.QDialog):
         self.window_ref = window
         self.setWindowTitle("Export")
         self.setModal(False)
-        self.resize(820, 760)
+        self.resize(860, 820)
         col = QtWidgets.QVBoxLayout(self)
-        self.tabs = QtWidgets.QTabWidget()
-        self.video_holder = QtWidgets.QWidget()
-        self.video_layout = QtWidgets.QVBoxLayout(self.video_holder)
-        self.video_layout.setContentsMargins(0, 0, 0, 0)
-        self.pictures = PicturesTab(self)
-        self.tabs.addTab(self.video_holder, "Video")
-        self.tabs.addTab(self.pictures, "Pictures")
-        col.addWidget(self.tabs, 1)
+
+        self.pictures_group = QtWidgets.QGroupBox("Pictures and thumbnails (pages of the photo editor)")
+        self.pictures_group.setCheckable(True)
+        self.pictures_group.setChecked(False)
+        group_col = QtWidgets.QVBoxLayout(self.pictures_group)
+        self.pictures = PicturesPart(self)
+        group_col.addWidget(self.pictures)
+        col.addWidget(self.pictures_group)
+
+        self.video_group = QtWidgets.QGroupBox("Video (the timeline)")
+        self.video_group.setCheckable(True)
+        self.video_group.setChecked(True)
+        self.video_layout = QtWidgets.QVBoxLayout(self.video_group)
+        self.video_layout.setContentsMargins(0, 6, 0, 0)
+        col.addWidget(self.video_group, 1)
+        self.video_group.toggled.connect(self._video_toggled)
+        self.pictures_group.toggled.connect(self._pictures_toggled)
+
+        self.separate = QtWidgets.QCheckBox("Render the video in a separate process (the editor stays responsive)")
+        try:
+            self.separate.setChecked(bool(get_app().get_settings().get("export-separate-process")))
+        except Exception:    # pylint: disable=broad-except
+            self.separate.setChecked(True)
+        self.separate.toggled.connect(lambda on: get_app().get_settings().set("export-separate-process", bool(on)))
+        col.addWidget(self.separate)
+        row = QtWidgets.QHBoxLayout()
+        self.offer_send = QtWidgets.QCheckBox("Offer to send each export with LocalSend when it finishes")
+        self.offer_send.setChecked(True)
+        row.addWidget(self.offer_send, 1)
+        self.go = QtWidgets.QPushButton("Export")
+        self.go.setObjectName("acceptButton")
+        self.go.setMinimumWidth(140)
+        self.go.clicked.connect(self.start_all)
+        row.addWidget(self.go)
+        col.addLayout(row)
+
         col.addWidget(QtWidgets.QLabel("Status"))
         self.status = TaskList(kinds=("video", "pictures"))
-        self.status.setFixedHeight(150)
+        self.status.setFixedHeight(130)
         col.addWidget(self.status)
         self.video = None
         self._jobs = []
         self.new_video_dialog()
+        self._pictures_toggled(False)
 
-    # ---- the video export dialog lives in the first tab
+    # ---- the video export dialog lives in the video group
     def new_video_dialog(self):
         from windows.export import Export
         if self.video is not None and not isdeleted(self.video):
@@ -129,9 +206,14 @@ class ExportCenter(QtWidgets.QDialog):
         dialog.finished.connect(lambda _r, d=dialog: self._video_finished(d))
         self.video_layout.addWidget(dialog)
         dialog.show()
-        for button in (dialog.close_button, dialog.background_button):
-            button.setVisible(False)
+        self._tidy_video(dialog)
         self.video = dialog
+
+    @staticmethod
+    def _tidy_video(dialog):
+        """The Export button of this window starts the video too, so the dialog's own buttons are not needed."""
+        for button in (dialog.close_button, dialog.background_button, dialog.export_button):
+            button.setVisible(False)
 
     def _video_finished(self, dialog):
         if dialog is not self.video:
@@ -140,13 +222,29 @@ class ExportCenter(QtWidgets.QDialog):
 
     def _rebuild_video(self):
         self.new_video_dialog()
+        self.video.setVisible(self.video_group.isChecked())
+
+    def _video_toggled(self, on):
+        if self.video is not None and not isdeleted(self.video):
+            self.video.setVisible(on)
+
+    def _pictures_toggled(self, on):
+        self.pictures.setVisible(on)
+        if on:
+            self.pictures.refresh()
+        self.go.setEnabled(True)
 
     def video_busy(self):
         return self.video is not None and not isdeleted(self.video) and self.video.exporting
 
     def show_tab(self, which):
-        self.tabs.setCurrentIndex(1 if which == "pictures" else 0)
-        self.pictures.refresh()
+        """Open the window with Video or Pictures ticked (the other is left as the user had it)."""
+        if which == "pictures":
+            self.pictures_group.setChecked(True)
+            self.video_group.setChecked(False)
+            self.pictures.refresh()
+        else:
+            self.video_group.setChecked(True)
         self.show()
         self.raise_()
         self.activateWindow()
@@ -157,20 +255,28 @@ class ExportCenter(QtWidgets.QDialog):
             window.actionModeThumbnail.trigger()
         self.pictures.refresh()
 
+    # ---- start
+    def start_all(self):
+        want_pictures, want_video = self.pictures_group.isChecked(), self.video_group.isChecked()
+        if not (want_pictures or want_video):
+            QtWidgets.QMessageBox.information(self, "Export", "Tick Video, Pictures, or both.")
+            return
+        if want_pictures and not self.pictures.start():
+            return
+        if want_video and not self.video_busy():
+            self.video.accept()
+
     # ---- pictures
-    def export_pictures(self, editor, kind, folder, name, fmt):
+    def export_pictures(self, editor, indexes, kind, folder, name, fmt):
         editor.snapshot_page()
-        if kind == "page":
-            indexes = [editor.current]
-        else:
-            indexes = list(range(len(editor.pages)))
         hub = get_hub()
         target = os.path.join(folder, "%s.pdf" % name) if kind == "pdf" else folder
         title = "%d page%s to %s" % (len(indexes), "" if len(indexes) == 1 else "s", os.path.basename(target) or target)
         task = hub.add("pictures", title, on_open=lambda: self.show_tab("pictures"))
-        job = {"task": task, "editor": editor, "indexes": indexes, "kind": kind, "folder": folder, "name": name,
-               "fmt": fmt, "images": [], "done": 0, "cancel": False, "target": target}
+        job = {"task": task, "editor": editor, "indexes": list(indexes), "kind": kind, "folder": folder, "name": name,
+               "fmt": fmt, "images": [], "done": 0, "cancel": False, "target": target, "written": []}
         task.on_cancel = lambda j=job: j.__setitem__("cancel", True)
+        task.on_retry = lambda: self.export_pictures(editor, indexes, kind, folder, name, fmt)
         hub.update(task, state="running", progress=0.0, path=target)
         self._jobs.append(job)
         QtCore.QTimer.singleShot(0, lambda: self._step(job))
@@ -191,9 +297,10 @@ class ExportCenter(QtWidgets.QDialog):
                 else:
                     number = index + 1
                     path = os.path.join(job["folder"], "%s-%02d.%s" % (job["name"], number, job["fmt"])) \
-                        if job["kind"] == "all" else os.path.join(job["folder"], "%s.%s" % (job["name"], job["fmt"]))
+                        if total > 1 else os.path.join(job["folder"], "%s.%s" % (job["name"], job["fmt"]))
                     if not image.save(path, quality=95):
                         raise OSError("could not write " + path)
+                    job["written"].append(path)
                 job["done"] += 1
                 hub.update(task, progress=job["done"] / float(total + (1 if job["kind"] == "pdf" else 0)),
                            detail="Page %d of %d" % (job["done"], total))
@@ -201,11 +308,47 @@ class ExportCenter(QtWidgets.QDialog):
                 return
             if job["kind"] == "pdf":
                 editor.write_pdf_images(job["images"], job["target"])
-            hub.update(task, state="done", detail="%d file%s saved" % (1 if job["kind"] == "pdf" else total, "" if total == 1 else "s"))
+                job["written"] = [job["target"]]
+            hub.update(task, state="done", detail="%d file%s saved" % (len(job["written"]), "" if len(job["written"]) == 1 else "s"))
+            task.on_send = lambda files=list(job["written"]): self.send_files(files)
+            self._jobs.remove(job)
+            self._finished_message(task)
+            self.export_done(job["written"])
+            return
         except Exception as ex:    # pylint: disable=broad-except
             hub.update(task, state="failed", detail=str(ex))
         self._jobs.remove(job)
+        self._finished_message(task)
+
+    def _finished_message(self, task):
         try:
             self.window_ref.statusBar.showMessage("Picture export %s" % task.state, 8000)
         except Exception:    # pylint: disable=broad-except
             pass
+
+    # ---- carrying on with LocalSend
+    def export_done(self, paths):
+        """An export finished: offer to send it on (when asked to)."""
+        paths = [p for p in paths if p and os.path.isfile(p)]
+        if not paths or not self.offer_send.isChecked():
+            return
+        QtCore.QTimer.singleShot(0, lambda: self._ask_send(paths))
+
+    def _ask_send(self, paths):
+        names = "\n".join(os.path.basename(p) for p in paths[:6]) + ("\n..." if len(paths) > 6 else "")
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Question)
+        box.setWindowTitle("Export finished")
+        box.setText("%d file%s saved. Send %s to another device with LocalSend?" % (
+            len(paths), "" if len(paths) == 1 else "s", "it" if len(paths) == 1 else "them"))
+        box.setInformativeText(names)
+        send = box.addButton("Send with LocalSend...", QtWidgets.QMessageBox.AcceptRole)
+        box.addButton("Not now", QtWidgets.QMessageBox.RejectRole)
+        box.exec_()
+        if box.clickedButton() is send:
+            self.send_files(paths)
+
+    def send_files(self, paths):
+        paths = [p for p in paths if os.path.isfile(p)]
+        if paths:
+            self.window_ref.localsend.show_dialog(files=paths)

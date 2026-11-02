@@ -680,6 +680,10 @@ def main(argv=None):
     # The dedicated console alias also accepts the common executable prefix.
     if argv[:1] == ['--cli']:
         argv.pop(0)
+    if len(argv) == 2 and argv[0] in ('--_export-worker', '--_export-check'):
+        # Running from source, Windows needs the folders of libopenshot's DLLs registered before it can load
+        from classes.import_worker import _register_dll_dirs
+        _register_dll_dirs()
     if len(argv) == 2 and argv[0] == '--_export-worker':
         from classes.agent.export_worker import main as export_worker
         return export_worker(argv[1])

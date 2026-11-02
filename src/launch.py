@@ -73,6 +73,14 @@ if sys.argv[1:2] == ["--import-worker"]:
         from classes.import_worker import worker_main
     sys.exit(worker_main(sys.argv[2:]))
 
+# LocalSend worker: file transfers run in their own process, away from the editor.
+if sys.argv[1:2] == ["--localsend-worker"]:
+    if __package__:
+        from .classes.localsend_worker import worker_main as localsend_worker_main
+    else:
+        from classes.localsend_worker import worker_main as localsend_worker_main
+    sys.exit(localsend_worker_main(sys.argv[2:]))
+
 try:
     # This needs to be imported before the Qt binding
     # To prevent some issues on AppImage build: wrapping/forcing older glibc versions

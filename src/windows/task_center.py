@@ -48,7 +48,11 @@ class TaskRow(QtWidgets.QFrame):
         self.file_button.clicked.connect(self._show_file)
         self.cancel_button = QtWidgets.QPushButton("Cancel")
         self.cancel_button.clicked.connect(lambda: task.on_cancel and task.on_cancel())
-        for button in (self.open_button, self.file_button, self.cancel_button):
+        self.retry_button = QtWidgets.QPushButton("Retry")
+        self.retry_button.clicked.connect(lambda: task.on_retry and task.on_retry())
+        self.send_button = QtWidgets.QPushButton("Send with LocalSend")
+        self.send_button.clicked.connect(lambda: task.on_send and task.on_send())
+        for button in (self.open_button, self.file_button, self.send_button, self.retry_button, self.cancel_button):
             bottom.addWidget(button)
         col.addLayout(bottom)
         self.refresh()
@@ -75,6 +79,8 @@ class TaskRow(QtWidgets.QFrame):
         self.open_button.setVisible(task.on_open is not None and task.active)
         self.cancel_button.setVisible(task.on_cancel is not None and task.active)
         self.file_button.setVisible(bool(task.path) and task.state == "done")
+        self.retry_button.setVisible(task.on_retry is not None and task.state in ("failed", "cancelled"))
+        self.send_button.setVisible(task.on_send is not None and task.state == "done")
 
 
 class TaskList(QtWidgets.QScrollArea):
