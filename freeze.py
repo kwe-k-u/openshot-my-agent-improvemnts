@@ -116,6 +116,9 @@ python_modules = ["{}.QtNetwork".format(QT_BINDING_PACKAGE),"idna.idnadata",
                   "sentry_sdk.integrations.argv",
                   "sentry_sdk.integrations.logging",
                   "sentry_sdk.integrations.threading",
+                  # worker processes are loaded by name at run time (classes/worker_process.py)
+                  "classes.workers.media", "classes.workers.proxy", "classes.workers.project",
+                  "classes.workers.captions", "classes.workers.mcp",
                   ]
 
 # Look for optional --git-branch arg, and remove it
