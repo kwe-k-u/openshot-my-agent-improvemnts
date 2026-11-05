@@ -378,8 +378,9 @@ def thumbnail_get(ctx, args):
     pages = []
     for page in editor.pages:
         pages.append({"background": page["bg"], "items": [
-            {k: v for k, v in item.items() if k in ("kind", "name", "x", "y", "w", "h", "rot", "opacity", "text", "key", "color", "size")}
-            for item in page["items"]]})
+            dict({k: v for k, v in item.items() if k in ("kind", "name", "x", "y", "w", "h", "rot", "opacity", "text", "key", "color", "size")},
+                 index=number)
+            for number, item in enumerate(page["items"])]})
     return {"width": editor.width_px, "height": editor.height_px, "current_page": editor.current + 1,
             "page_count": len(pages), "pages": pages, "note": "page numbers start at 1; pass page to the other thumbnail tools"}
 
@@ -582,6 +583,329 @@ def brand_guide_get(ctx, args):
     return brand_guide.for_agent(ctx.app, args.get("scope") or "all")
 
 
+# ---------------------------------------------------------------- slots: read the design, swap only the media
+def _kf_value(clip, key):
+    """A clip property as (first value, animated?) from its keyframes."""
+    prop = clip.get(key)
+    if isinstance(prop, dict):
+        points = prop.get("Points") or []
+        if points:
+            return points[0].get("co", {}).get("Y"), len(points) > 1
+        return None, False
+    return prop, False
+
+
+def _bounds(x, y, w, h, rotation):
+    """Box that holds a w x h item turned by `rotation` degrees around its centre."""
+    import math
+    angle = math.radians(rotation or 0)
+    bw = abs(w * math.cos(angle)) + abs(h * math.sin(angle))
+    bh = abs(w * math.sin(angle)) + abs(h * math.cos(angle))
+    cx, cy = x + w / 2.0, y + h / 2.0
+    return {"left": round(cx - bw / 2, 1), "top": round(cy - bh / 2, 1), "right": round(cx + bw / 2, 1),
+            "bottom": round(cy + bh / 2, 1)}
+
+
+def _picture_facts(editor, key, frame_w, frame_h, zoom):
+    """What the frame shows of its picture: the picture's size, how much is cropped, whether it is stretched up."""
+    pixmap = editor.store.pixmap(key) if key else None
+    if pixmap is None:
+        return {}
+    pw, ph = pixmap.width(), pixmap.height()
+    scale = max(frame_w / float(pw), frame_h / float(ph)) * zoom
+    shown = min(1.0, frame_w / (pw * scale)) * min(1.0, frame_h / (ph * scale))
+    return {"picture_size": [pw, ph], "picture_aspect": round(pw / float(ph), 3),
+            "cropped_percent": round((1 - shown) * 100, 1), "enlarged": scale > 1.0}
+
+
+def _photo_slot(editor, index, data):
+    key = data.get("key")
+    row = {"index": index, "name": data.get("name"), "x": round(data["x"], 1), "y": round(data["y"], 1),
+           "width": round(data["w"], 1), "height": round(data["h"], 1), "rotation": round(data.get("rot", 0), 2),
+           "center": [round(data["x"] + data["w"] / 2.0, 1), round(data["y"] + data["h"] / 2.0, 1)],
+           "bounds": _bounds(data["x"], data["y"], data["w"], data["h"], data.get("rot", 0)),
+           "aspect": round(data["w"] / float(data["h"]), 3) if data["h"] else None,
+           "opacity": data.get("opacity", 1.0), "visible": data.get("visible", True),
+           "corner_radius": data.get("radius", 0), "template_frame": bool(data.get("slot")),
+           "empty": not key, "picture": key if key and not key.startswith("frame:") else (editor.store.label(key) if key else None),
+           "zoom": round(data.get("zoom", 1.0), 3), "focus_x": round(data.get("fx", 0.5), 3),
+           "focus_y": round(data.get("fy", 0.5), 3)}
+    row.update(_picture_facts(editor, key, data["w"], data["h"], data.get("zoom", 1.0)))
+    return row
+
+
+def _text_box(index, data):
+    keys = ("family", "size", "bold", "italic", "align", "color", "outline_color", "outline_width", "box", "box_color",
+            "shadow", "curve")
+    row = {"index": index, "text": data.get("text", ""), "x": round(data["x"], 1), "y": round(data["y"], 1),
+           "width": round(data["w"], 1), "height": round(data["h"], 1), "rotation": round(data.get("rot", 0), 2),
+           "bounds": _bounds(data["x"], data["y"], data["w"], data["h"], data.get("rot", 0)),
+           "opacity": data.get("opacity", 1.0), "visible": data.get("visible", True)}
+    row["style"] = {k: data[k] for k in keys if k in data}
+    return row
+
+
+def _thumbnail_pages(ctx, args):
+    editor = ctx.thumbnail_editor()
+    editor.snapshot_page()
+    if args.get("page") is not None:
+        number = int(args["page"])
+        if not 1 <= number <= len(editor.pages):
+            raise ToolError("page must be between 1 and %d" % len(editor.pages))
+        return editor, [(number, editor.pages[number - 1])]
+    return editor, list(enumerate(editor.pages, 1))
+
+
+def _clip_geometry(clip):
+    row = {}
+    for key, label in (("location_x", "x_offset"), ("location_y", "y_offset"), ("scale_x", "scale_x"), ("scale_y", "scale_y"),
+                       ("rotation", "rotation"), ("alpha", "opacity"), ("volume", "volume")):
+        value, animated = _kf_value(clip, key)
+        if value is not None:
+            row[label] = round(value, 4) if isinstance(value, float) else value
+            if animated:
+                row.setdefault("animated", []).append(label)
+    names = {0: "crop to fill", 1: "fit", 2: "stretch", 3: "none"}
+    row["scale_mode"] = names.get(clip.get("scale"), clip.get("scale"))
+    row["gravity"] = clip.get("gravity")
+    return row
+
+
+def _video_slots(ctx, args):
+    project = ctx.app.project
+    width, height = project.get("width"), project.get("height")
+    rows = []
+    for c in project.get("clips") or []:
+        if c.get("direct_text") or c.get("caption"):
+            continue
+        if args.get("layer") is not None and c["layer"] != args["layer"]:
+            continue
+        reader = c.get("reader") or {}
+        pos, length = float(c["position"]), float(c["end"]) - float(c["start"])
+        row = {"clip_id": c["id"], "layer": c["layer"], "position": round(pos, 3), "length": round(length, 3),
+               "source_start": round(float(c["start"]), 3), "title": c.get("title"), "file_id": c.get("file_id"),
+               "media_type": reader.get("media_type"), "media_size": [reader.get("width"), reader.get("height")],
+               "media_seconds": reader.get("duration"), "has_audio": bool(reader.get("has_audio")),
+               "empty_placeholder": bool(c.get("placeholder")), "effects": [e.get("class_name") or e.get("type") for e in c.get("effects", [])]}
+        row.update(_clip_geometry(c))
+        rows.append(row)
+    rows.sort(key=lambda r: (r["position"], r["layer"]))
+    return {"project_size": [width, height], "clips": rows[:int(args.get("limit") or 200)], "clip_count": len(rows)}
+
+
+def list_slots(ctx, args):
+    scope = args.get("scope") or "all"
+    if scope not in ("all", "thumbnail", "video"):
+        raise ToolError("scope must be all, thumbnail or video")
+    out = {"note": "Swap pictures with openshot_swap_photo (thumbnail) and videos or pictures on the timeline with "
+                   "openshot_swap_clip_media; both keep the position, size, rotation, crop mode, motion and effects."}
+    if scope in ("all", "thumbnail"):
+        editor, pages = _thumbnail_pages(ctx, args)
+        out["thumbnail"] = {"canvas": [editor.width_px, editor.height_px], "pages": [
+            {"page": number, "background": page["bg"],
+             "photos": [_photo_slot(editor, i, d) for i, d in enumerate(page["items"]) if d.get("kind") == "image"],
+             "text_boxes": [_text_box(i, d) for i, d in enumerate(page["items"]) if d.get("kind") == "text"],
+             "other_items": [{"index": i, "kind": d.get("kind"), "name": d.get("name")}
+                             for i, d in enumerate(page["items"]) if d.get("kind") not in ("image", "text")]}
+            for number, page in pages]}
+    if scope in ("all", "video"):
+        out["video"] = _video_slots(ctx, args)
+    return out
+
+
+def get_texts(ctx, args):
+    """Every piece of text in the design, read without changing anything."""
+    scope = args.get("scope") or "all"
+    if scope not in ("all", "thumbnail", "video"):
+        raise ToolError("scope must be all, thumbnail or video")
+    out = {}
+    if scope in ("all", "thumbnail"):
+        _editor, pages = _thumbnail_pages(ctx, args)
+        out["thumbnail"] = [{"page": number, "texts": [_text_box(i, d) for i, d in enumerate(page["items"])
+                                                         if d.get("kind") == "text"]} for number, page in pages]
+    if scope in ("all", "video"):
+        rows = []
+        for c in ctx.app.project.get("clips") or []:
+            direct = c.get("direct_text")
+            if not (direct or c.get("caption")):
+                continue
+            if args.get("layer") is not None and c["layer"] != args["layer"]:
+                continue
+            style = {k: v for k, v in (direct or {}).items() if k != "text" and isinstance(v, (str, int, float, bool))}
+            rows.append({"clip_id": c["id"], "kind": "caption" if c.get("caption") else "text", "layer": c["layer"],
+                         "position": round(float(c["position"]), 3), "length": round(float(c["end"]) - float(c["start"]), 3),
+                         "text": (direct or {}).get("text") if direct else c.get("caption"), "style": style})
+        rows.sort(key=lambda r: (r["position"], r["layer"]))
+        out["video"] = rows[:int(args.get("limit") or 300)]
+    return out
+
+
+def swap_photo(ctx, args):
+    with on_page(ctx, args) as editor:
+        return _swap_photo(editor, args)
+
+
+def _swap_photo(editor, args):
+    """Put another picture in a photo frame. Only the picture changes: the frame keeps its position, size, rotation,
+    corners, opacity and layer, and nothing else on the page is touched."""
+    from windows.thumbnail_editor import ImageItem, MAX_PHOTO_ZOOM
+    items = editor.scene.content_items()
+    index = int(args["index"])
+    if not 0 <= index < len(items):
+        raise ToolError("index out of range (0..%d); see openshot_list_slots" % (len(items) - 1))
+    item = items[index]
+    if not isinstance(item, ImageItem):
+        raise ToolError("Item %d is not a photo frame." % index)
+    path = args.get("path")
+    if args.get("clear"):
+        key = None
+    else:
+        if not path:
+            raise ToolError("path (a picture in the allowed folders) is required, or clear=true to empty the frame.")
+        key = editor.store.add_path(path)
+        if not key:
+            raise ToolError("That picture could not be opened.")
+        editor._add_library(key)
+    frame = (item.pos().x(), item.pos().y(), item.w, item.h, item.rotation())
+    item.key = key
+    if args.get("keep_framing") and key is not None:
+        pass
+    else:
+        item.zoom, item.focus_x, item.focus_y = 1.0, 0.5, 0.5
+    if args.get("zoom") is not None:
+        item.zoom = min(MAX_PHOTO_ZOOM, max(1.0, float(args["zoom"])))
+    if args.get("focus_x") is not None:
+        item.focus_x = min(1.0, max(0.0, float(args["focus_x"])))
+    if args.get("focus_y") is not None:
+        item.focus_y = min(1.0, max(0.0, float(args["focus_y"])))
+    item.update()
+    editor._retitle(item)
+    editor._after_change(item, True)
+    assert frame == (item.pos().x(), item.pos().y(), item.w, item.h, item.rotation())    # the frame did not move
+    result = {"swapped": item.name, "index": index, "frame": {"x": round(frame[0], 1), "y": round(frame[1], 1),
+                                                              "width": round(frame[2], 1), "height": round(frame[3], 1),
+                                                              "rotation": round(frame[4], 2)}}
+    result.update(_picture_facts(editor, key, item.w, item.h, item.zoom))
+    if result.get("enlarged"):
+        result["warning"] = "The picture is smaller than the frame and is enlarged; it may look soft."
+    return result
+
+
+def _find_file(ctx, args):
+    from classes.query import File
+    if args.get("file_id"):
+        found = File.get(id=args["file_id"])
+        if not found:
+            raise ToolError("Unknown file_id; see openshot_list_media.")
+        return found
+    if args.get("path"):
+        data = ctx.command("file.import", {"path": args["path"]})
+        data = data.get("data") if isinstance(data, dict) and "data" in data and "id" not in data else data
+        found = File.get(id=(data or {}).get("id"))
+        if not found:
+            raise ToolError("That file could not be imported.")
+        return found
+    raise ToolError("Give file_id (from openshot_list_media) or path (a file in the allowed folders).")
+
+
+def swap_clip_media(ctx, args):
+    return _swap_clip(ctx, args)
+
+
+def _swap_clip(ctx, args):
+    """Replace the media in a timeline clip. The clip keeps its place, track, length, crop mode, size, position, motion
+    keyframes, fades and effects; only what it plays changes."""
+    from classes.query import Clip
+    clip = Clip.get(id=args["clip_id"])
+    if not clip:
+        raise ToolError("Unknown clip_id; see openshot_list_timeline.")
+    data = clip.data
+    if data.get("direct_text") or data.get("caption"):
+        raise ToolError("That clip is text. Use openshot_get_texts to read it; text is not media.")
+    file = _find_file(ctx, args)
+    media = file.data
+    if media.get("type") == "QtTextReader":
+        raise ToolError("That file is a text clip, not media.")
+    fps = ctx.fps
+    snap = lambda t: round(t * fps) / fps
+    old_length = float(data["end"]) - float(data["start"])
+    still = media.get("media_type") == "image"
+    start = snap(max(0.0, float(args.get("source_start") or 0.0))) if not still else 0.0
+    duration = float(media.get("duration") or 0.0)
+    length = old_length
+    note = None
+    if not still:
+        available = max(duration - start, 1.0 / fps)
+        if available < old_length - 1e-6:
+            length = snap(available)
+            note = "The new video is shorter (%.2f s) than the slot (%.2f s), so the clip is now shorter." % (available, old_length)
+    updates = get_app_updates(ctx)
+    previous = updates.transaction_id
+    if previous is None:
+        import uuid
+        updates.transaction_id = str(uuid.uuid4())
+    try:
+        import copy
+        data["file_id"] = file.id
+        data["reader"] = copy.deepcopy(media)
+        data["title"] = media.get("name") or os.path.basename(str(media.get("path", "")))
+        data["start"] = start
+        data["end"] = start + length
+        default_length = ctx.app.get_settings().get("default-image-length") or 10.0
+        data["duration"] = max(float(default_length), data["end"]) if still else duration
+        clip.save()
+    finally:
+        updates.transaction_id = previous
+    ctx.window.timeline.update()
+    result = {"clip_id": clip.id, "file_id": file.id, "title": data["title"], "position": data["position"],
+              "layer": data["layer"], "length": round(length, 3), "kept": "position, track, size, crop mode, motion, fades and effects"}
+    if note:
+        result["warning"] = note
+    return result
+
+
+def get_app_updates(ctx):
+    return ctx.app.updates
+
+
+def swap_media(ctx, args):
+    """Many swaps in one call (one undo step per call): photos on thumbnail pages and clips on the timeline."""
+    results = []
+    updates = get_app_updates(ctx)
+    previous = updates.transaction_id
+    import uuid
+    updates.transaction_id = previous or str(uuid.uuid4())
+    try:
+        for entry in args.get("swaps") or []:
+            try:
+                if entry.get("clip_id"):
+                    results.append(dict(_swap_clip(ctx, entry), ok=True))
+                else:
+                    with on_page(ctx, entry) as editor:
+                        results.append(dict(_swap_photo(editor, entry), ok=True))
+            except (ToolError, AssertionError) as ex:
+                results.append({"ok": False, "error": str(ex), "request": {k: v for k, v in entry.items() if k != "path"}})
+    finally:
+        updates.transaction_id = previous
+    return {"results": results, "done": len([r for r in results if r["ok"]]), "failed": len([r for r in results if not r["ok"]])}
+
+
+def swap_paths(args):
+    found = [args["path"]] if args.get("path") else []
+    for entry in args.get("swaps") or []:
+        if isinstance(entry, dict) and entry.get("path"):
+            found.append(entry["path"])
+    return found
+
+
+def swap_needs(args):
+    needs = {"swap"}
+    entries = [args] + [e for e in (args.get("swaps") or []) if isinstance(e, dict)]
+    if any(e.get("clip_id") and e.get("path") for e in entries):
+        needs.add("import")    # a file that is not in the project yet is imported first
+    return needs
+
+
 # ---------------------------------------------------------------- raw command
 def raw_command(ctx, args):
     return ctx.command(args["method"], args.get("params") or {})
@@ -660,6 +984,24 @@ def build_tools():
         S({"steps": INT, "to_step": INT, "all": BOOL}), agent_undo)
     add("openshot_thumbnail_page", "thumbnail", "Add, duplicate or delete a page of the photo editor, or set a page background colour.",
         S({"action": STR, "page": INT, "color": STR}, ["action"]), thumbnail_page)
+    add("openshot_list_slots", "observe", "Where every picture sits, without changing anything: thumbnail photo frames (position, size, rotation, "
+        "bounds, corner radius, picture, zoom/focus, crop and enlargement) and video/picture clips on the timeline (track, time, length, size, "
+        "position, rotation, opacity, crop mode). scope: all, thumbnail or video; page and layer narrow it.",
+        S({"scope": STR, "page": INT, "layer": INT, "limit": INT}), list_slots)
+    add("openshot_get_texts", "observe", "Read all the text without editing it: thumbnail text boxes (text, position, size, style) and video text "
+        "and caption clips (text, time, track). scope: all, thumbnail or video.", S({"scope": STR, "page": INT, "layer": INT, "limit": INT}), get_texts)
+    add("openshot_swap_photo", "swap", "Put another picture in a photo frame of the thumbnail editor. The frame, the text and everything else on "
+        "the page stay exactly as designed; only the picture changes (reset to fill the frame, or keep_framing / zoom / focus_x / focus_y 0..1 to "
+        "frame it). index from openshot_list_slots. clear=true empties the frame.",
+        S({"index": INT, "path": STR, "page": INT, "keep_framing": BOOL, "zoom": NUM, "focus_x": NUM, "focus_y": NUM, "clear": BOOL}, ["index"]),
+        swap_photo, paths=swap_paths, needs=swap_needs)
+    add("openshot_swap_clip_media", "swap", "Replace the video or picture in a timeline clip. The clip keeps its place, track, length, size, "
+        "position, crop mode, motion, fades and effects; only the media changes. Give file_id (project media) or path (imported first). "
+        "source_start = seconds into the new video to begin from.",
+        S({"clip_id": STR, "file_id": STR, "path": STR, "source_start": NUM}, ["clip_id"]), swap_clip_media, paths=swap_paths, needs=swap_needs)
+    add("openshot_swap_media", "swap", "Do many swaps in one call, for mass production: swaps is a list of {page, index, path} for photo frames "
+        "or {clip_id, file_id|path} for timeline clips. One bad entry does not stop the rest.",
+        S({"swaps": {"type": "array", "items": {"type": "object"}}}, ["swaps"]), swap_media, paths=swap_paths, needs=swap_needs)
     add("openshot_thumbnail_get", "observe", "The current thumbnail design: canvas size, pages and items with numbers for updating.", S(), thumbnail_get)
     add("openshot_thumbnail_preview", "observe", "The current thumbnail page as a picture.", S({"max_width": INT, "page": INT}), thumbnail_preview)
     add("openshot_thumbnail_set_canvas", "thumbnail", "Set the thumbnail canvas size in pixels (e.g. 1080x1920 for TikTok).",

@@ -22,6 +22,7 @@ CATEGORIES = [
     ("import", "Import media", "Bring media files into the project (from the allowed folders)"),
     ("audio", "Audio tools", "Auto captions, noise removal, voice clean-up, silence cutting, beat-sync, music ducking"),
     ("thumbnail", "Thumbnail editor", "Create and change thumbnail / collage designs"),
+    ("swap", "Swap media only", "Replace the pictures and videos inside a finished design (frames and clips) without moving, resizing or editing anything else"),
     ("export", "Export and save", "Write files: export videos and pictures, save projects (to the allowed folders)"),
     ("project", "Project control", "Open or replace projects and control the editor session"),
     ("raw", "Raw commands", "Run any editor command directly with the generic command tool"),
@@ -30,6 +31,8 @@ CATEGORY_IDS = [c[0] for c in CATEGORIES]
 
 LEVELS = {
     "observer": ("Observer (read only)", {"observe": "allow"}),
+    "swapper": ("Media swapper (replace pictures and videos, export)", {"observe": "allow", "swap": "allow", "import": "allow",
+                                                                         "export": "allow"}),
     "editor": ("Editor", {"observe": "allow", "edit": "allow", "import": "allow", "audio": "allow", "thumbnail": "allow"}),
     "producer": ("Producer (editor + export)", {"observe": "allow", "edit": "allow", "import": "allow", "audio": "allow",
                                                  "thumbnail": "allow", "export": "ask"}),
@@ -60,6 +63,9 @@ class AgentStore:
                     self.data[key] = loaded[key]
         except (OSError, ValueError):
             pass
+        for agent in self.data["agents"]:    # full access covers categories added after the agent was made
+            if agent.get("level") == "admin":
+                agent["categories"] = {c: agent["categories"].get(c, "allow") for c in CATEGORY_IDS}
 
     def save(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -118,6 +124,8 @@ class AgentStore:
         return None
 
     def mode(self, agent, category):
+        if category not in agent["categories"] and agent.get("level") == "admin":
+            return "allow"    # full access also covers categories added after the agent was made
         return agent["categories"].get(category, "deny")
 
 
