@@ -3825,7 +3825,18 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
     def _studio_tab_docks(self):
         """Docks that share the tabbed side panel, in tab order."""
         return [self.dockFiles, self.dockEffects, self.dockTransitions, self.dockEmojis,
-                self._ensure_templates_dock(), self._ensure_audio_dock()]
+                self._ensure_templates_dock(), self._ensure_audio_dock(), self._ensure_color_dock()]
+
+    def _ensure_color_dock(self):
+        """The "Color" tab (looks and sliders that grade the selected clips), created the first time it is needed."""
+        dock = getattr(self, "dockColorGrade", None)
+        if dock is None:
+            from windows.color_panel import ColorPanel
+            dock = QDockWidget(get_app()._tr("Color"), self)
+            dock.setObjectName("dockColorGrade")
+            dock.setWidget(ColorPanel(self, dock))
+            self.dockColorGrade = dock
+        return dock
 
     def _ensure_audio_dock(self):
         """The "Audio" tab (captions, clean-up, beat-sync, silence), created the first time it is needed."""
