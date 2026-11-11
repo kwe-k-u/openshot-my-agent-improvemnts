@@ -105,7 +105,8 @@ def _set_curve(effect_json, key, points, enabled=True):
     }
 
 
-def apply_color_grade_preset(effect_json, preset_name):
+def neutral_grade(effect_json):
+    """A copy of the effect with every control back at its neutral value (no wheels, straight curves, no LUT)."""
     payload = copy.deepcopy(effect_json or {})
 
     for key, value in (
@@ -128,6 +129,11 @@ def apply_color_grade_preset(effect_json, preset_name):
     payload["curve_red"] = default_curve_data()
     payload["curve_green"] = default_curve_data()
     payload["curve_blue"] = default_curve_data()
+    return payload
+
+
+def apply_color_grade_preset(effect_json, preset_name):
+    payload = neutral_grade(effect_json)
 
     if preset_name == COLOR_PRESET_AUTO_CONTRAST:
         _set_scalar(payload, "contrast", 0.18)
