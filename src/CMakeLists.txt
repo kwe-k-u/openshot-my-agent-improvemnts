@@ -144,6 +144,7 @@ set(EFFECTS_SOURCES
   effects/Displace.cpp
   effects/FilmGrain.cpp
   effects/Glow.cpp
+  effects/HslAdjust.cpp
   effects/Hue.cpp
   effects/LensFlare.cpp
   effects/AnalogTape.cpp
@@ -157,6 +158,7 @@ set(EFFECTS_SOURCES
   effects/SphericalProjection.cpp
   effects/Timer.cpp
   effects/DenoiseImage.cpp
+  effects/Vignette.cpp
   effects/Wave.cpp
   audio_effects/STFT.cpp
   audio_effects/Noise.cpp

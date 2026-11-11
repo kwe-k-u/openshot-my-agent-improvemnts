@@ -53,6 +53,12 @@ EffectBase* EffectInfo::CreateEffect(std::string effect_type) {
 	else if (effect_type == "ColorGrade")
 		return new ColorGrade();
 
+	else if (effect_type == "HslAdjust")
+		return new HslAdjust();
+
+	else if (effect_type == "Vignette")
+		return new Vignette();
+
 	else if (effect_type == "ColorMap")
 		return new ColorMap();
 
@@ -177,6 +183,8 @@ Json::Value EffectInfo::JsonValue() {
 	root.append(ChromaKey().JsonInfo());
 	root.append(ColorGrade().JsonInfo());
 	root.append(ColorMap().JsonInfo());
+	root.append(HslAdjust().JsonInfo());
+	root.append(Vignette().JsonInfo());
 	root.append(ColorShift().JsonInfo());
 	root.append(Crop().JsonInfo());
 	root.append(Deinterlace().JsonInfo());
