@@ -3767,12 +3767,14 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         self.previewQualityButton.setMenu(preview_quality.build_menu(self.previewQualityButton, self))
 
         def _preview_quality_changed():
-            self.previewQualityButton.setText(_("Preview: %s") % preview_quality.label().split()[0])
+            text = preview_quality.label()
+            self.previewQualityButton.setText(_("Preview: %s") % (text if text.startswith("Auto") else text.split()[0]))
             if getattr(self, "initialized", False):
                 self.MaxSizeChanged.emit(self.videoPreview.size())
         preview_quality.add_listener(_preview_quality_changed)
         self.previewQualityButton.setText(_("Preview: %s") % preview_quality.label().split()[0])
         self.auto_optimize = preview_quality.AutoOptimize(self)
+        self.auto_quality = preview_quality.AutoQuality(self)
 
         # Snap clip rotation to 0 / 90 / 180 / 270 degrees (shared with the picture editor)
         from windows import angle_snap

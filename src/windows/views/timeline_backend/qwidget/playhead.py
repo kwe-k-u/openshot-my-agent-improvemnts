@@ -99,8 +99,8 @@ class PlayheadMixin:
             self._keyboard_playhead_cycle = None
         self.current_frame = currentFrame
 
-        # Schedule repaint
-        self.update()
+        # Schedule repaint (only the playhead layer changed)
+        self.update_playhead_only()
 
     def handle_play(self):
         """Callback when play button is clicked"""

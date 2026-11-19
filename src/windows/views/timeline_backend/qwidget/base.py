@@ -26,6 +26,7 @@
 """
 
 import json
+import math
 import os
 import uuid
 from functools import partial
@@ -249,6 +250,11 @@ class TimelineWidgetBase(RazorMixin, QWidget):
         # Guard against re-entrant paintEvent calls
         self._in_paint_event = False
         self._repaint_after_paint = False
+        # Everything except the playhead, cache bar, markers and timecode is cached in a pixmap,
+        # so moving the playhead during playback doesn't repaint clips, tracks and thumbnails.
+        self._base_layer = None
+        self._base_layer_sig = None
+        self._base_layer_dirty = True
 
         # Strong references to dynamically created state transitions
         self._transitions = []
@@ -1059,19 +1065,32 @@ class TimelineWidgetBase(RazorMixin, QWidget):
             self._apply_panel_drag_marker_override()
             self._apply_keyframe_drag_panel_override()
 
-            self.bg_painter.paint(painter, event.rect())
-            self.track_painter.paint_background(painter)
-            self.keyframe_panel_painter.paint(painter, mode="underlay")
-            self.clip_painter.paint(painter)
-            self.transition_painter.paint(painter)
-            self._paint_drag_preview(painter)
-            self.keyframe_painter.paint(painter)
-            self.track_painter.paint_names(painter)
-            self.keyframe_panel_painter.paint(painter, mode="overlay")
-            self.hover_feedback.paint(painter)
-            self.track_painter.paint_divider(painter)
-            self.selection_painter.paint(painter)
-            self.ruler_painter.paint(painter)
+            dpr = float(self.devicePixelRatioF() or 1.0)
+            signature = (self.width(), self.height(), dpr, self.hasFocus(), bool(self.isActiveWindow()))
+            cacheable = not getattr(self, "snapshot_mode", False)
+            if (cacheable and self._base_layer is not None and not self._base_layer_dirty
+                    and self._base_layer_sig == signature):
+                # Only the playhead moved: reuse the cached picture of everything else
+                painter.drawPixmap(0, 0, self._base_layer)
+                self.ruler_painter._last_playhead_label = self.ruler_painter._current_playhead_label()
+            elif cacheable and self.width() > 0 and self.height() > 0:
+                # Clear first: an update() requested while painting must make the next paint redo this
+                self._base_layer_dirty = False
+                layer = QPixmap(int(math.ceil(self.width() * dpr)), int(math.ceil(self.height() * dpr)))
+                layer.setDevicePixelRatio(dpr)
+                layer.fill(Qt.transparent)
+                layer_painter = QPainter(layer)
+                try:
+                    layer_painter.setRenderHints(painter.renderHints(), True)
+                    self._paint_static_layers(layer_painter, QRectF(self.rect()).toRect())
+                finally:
+                    layer_painter.end()
+                painter.drawPixmap(0, 0, layer)
+                self._base_layer = layer
+                self._base_layer_sig = signature
+            else:
+                self._paint_static_layers(painter, event.rect())
+
             self.playback_cache_painter.paint(painter)
             self.marker_painter.paint(painter)
             self.playhead_painter.paint(painter)
@@ -1085,6 +1104,35 @@ class TimelineWidgetBase(RazorMixin, QWidget):
             if self._repaint_after_paint:
                 self._repaint_after_paint = False
                 QTimer.singleShot(0, self.update)
+
+    def _paint_static_layers(self, painter, rect):
+        """Everything that doesn't move with the playhead."""
+        self.bg_painter.paint(painter, rect)
+        self.track_painter.paint_background(painter)
+        self.keyframe_panel_painter.paint(painter, mode="underlay")
+        self.clip_painter.paint(painter)
+        self.transition_painter.paint(painter)
+        self._paint_drag_preview(painter)
+        self.keyframe_painter.paint(painter)
+        self.track_painter.paint_names(painter)
+        self.keyframe_panel_painter.paint(painter, mode="overlay")
+        self.hover_feedback.paint(painter)
+        self.track_painter.paint_divider(painter)
+        self.selection_painter.paint(painter)
+        self.ruler_painter.paint(painter)
+
+    def update(self, *args):
+        """Any ordinary repaint request also refreshes the cached static layer."""
+        self._base_layer_dirty = True
+        QWidget.update(self, *args)
+
+    def repaint(self, *args):
+        self._base_layer_dirty = True
+        QWidget.repaint(self, *args)
+
+    def update_playhead_only(self):
+        """Repaint for a playhead move: the cached static layer stays valid."""
+        QWidget.update(self)
 
     def _paint_drag_preview(self, painter):
         """Paint transient drag previews without inserting real timeline items."""

@@ -964,6 +964,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
     @pyqtSlot(QImage)
     def present(self, image, *args):
         """ Present the current frame """
+        if self.mask_editor.active:
+            self.mask_editor.invalidate()    # the clip may sit somewhere else on this frame
 
         # Calculate "render" / "present" FPS
         current_sec = time.localtime(time.time()).tm_sec

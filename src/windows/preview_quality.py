@@ -18,6 +18,8 @@ from classes.logger import log
 
 # (menu text, short side of the preview in pixels or 0 for "as large as the preview window", tooltip)
 LEVELS = (("Full (window size)", 0, "Sharpest picture, slowest on heavy clips"),
+          ("Auto (smooth playback)", -1, "Full picture while paused; while playing the preview gets smaller "
+                                         "by itself when it can't keep up"),
           ("1080p", 1080, "1920 x 1080 for a landscape project"),
           ("720p", 720, "1280 x 720 for a landscape project"),
           ("540p", 540, "960 x 540 for a landscape project"),
@@ -27,8 +29,12 @@ LEVELS = (("Full (window size)", 0, "Sharpest picture, slowest on heavy clips"),
           ("144p", 144, "256 x 144: draft quality"))
 MIN_SIDE = 96    # never render the preview smaller than this
 
-state = {"height": 0, "auto_optimize": False}
+AUTO = -1                               # LEVELS value of the automatic mode
+AUTO_STEPS = (0, 1080, 720, 540, 360)   # sizes Auto tries while playing, best first
+
+state = {"height": 0, "auto_optimize": False, "auto_step": 0}
 _listeners = []
+_playing = {"on": False}
 
 
 def _path():
@@ -45,6 +51,8 @@ def load():
             state["height"] = 540 if saved["factor"] == 0.5 else 270
             state["height"] = min((level[1] for level in LEVELS if level[1]), key=lambda v: abs(v - state["height"]))
         state["auto_optimize"] = bool(saved.get("auto_optimize", False))
+        if isinstance(saved.get("auto_step"), int) and 0 <= saved["auto_step"] < len(AUTO_STEPS):
+            state["auto_step"] = saved["auto_step"]
     except (OSError, ValueError, AttributeError):
         pass
 
@@ -59,6 +67,9 @@ def save():
 
 
 def target_height():
+    """The short side the preview renders at right now (0 = as large as the preview window)."""
+    if state["height"] == AUTO:
+        return AUTO_STEPS[state["auto_step"]] if _playing["on"] else 0
     return state["height"]
 
 
@@ -67,7 +78,7 @@ def scaled(width, height):
 
     A level such as 720p fixes the short side of the picture (the height of a landscape project, the width of a
     portrait one). It never renders more pixels than the preview widget has."""
-    target = state["height"]
+    target = target_height()
     smallest = min(width, height) or 1
     if target <= 0 or target >= smallest:
         return width, height
@@ -93,7 +104,69 @@ def add_listener(listener):
     _listeners.append(listener)
 
 
+def _notify():
+    for listener in list(_listeners):
+        listener()
+
+
+class AutoQuality:
+    """Auto mode: full picture while paused; while playing, a smaller preview whenever frames arrive slower than
+    the project frame rate. Each play starts one size better than the last one that kept up."""
+
+    CHECK_MS = 1000
+    SLOW = 0.85          # fraction of the project fps below which the preview counts as not keeping up
+
+    def __init__(self, window):
+        self.window = window
+        self.timer = QtCore.QTimer(window)
+        self.timer.setInterval(self.CHECK_MS)
+        self.timer.timeout.connect(self.check)
+        self.grace = 0
+        window.PlaySignal.connect(self.started)
+        window.PauseSignal.connect(self.stopped)
+
+    def _fps(self):
+        from classes.app import get_app
+        fps = get_app().project.get("fps") or {}
+        return float(fps.get("num", 30)) / float(fps.get("den", 1) or 1)
+
+    def started(self):
+        _playing["on"] = True
+        if state["height"] != AUTO:
+            return
+        state["auto_step"] = max(0, state["auto_step"] - 1)
+        self.grace = 2          # the first seconds include filling the playback cache
+        self.timer.start()
+        _notify()
+
+    def stopped(self):
+        was_playing = _playing["on"]
+        _playing["on"] = False
+        self.timer.stop()
+        if state["height"] == AUTO and was_playing:
+            _notify()           # paused: render the full picture again
+
+    def check(self):
+        if state["height"] != AUTO or not _playing["on"]:
+            self.timer.stop()
+            return
+        if self.grace > 0:
+            self.grace -= 1
+            return
+        preview = getattr(self.window, "videoPreview", None)
+        shown = float(getattr(preview, "present_fps", 0) or 0)
+        if shown and shown < self._fps() * self.SLOW and state["auto_step"] < len(AUTO_STEPS) - 1:
+            state["auto_step"] += 1
+            self.grace = 2      # give the new size time to fill the cache
+            log.info("Preview quality auto: %.1f fps shown, rendering at %sp", shown, AUTO_STEPS[state["auto_step"]])
+            save()
+            _notify()
+
+
 def label():
+    if state["height"] == AUTO:
+        step = AUTO_STEPS[state["auto_step"]] if _playing["on"] else 0
+        return "Auto" if not step else "Auto (%sp)" % step
     for name, value, _tip in LEVELS:
         if value == state["height"]:
             return name

@@ -65,6 +65,7 @@ class MaskEditor(QObject):
         self.mask = ops.get_mask(clip_id, effect_id) or ops.empty_mask()
         self.sel = len(self.mask["shapes"]) - 1 if self.mask["shapes"] else -1
         self.active = True
+        self._geom_key = None
         self._cancel_gesture()
         self.tool = tool
         self._install_filter(True)
@@ -116,6 +117,7 @@ class MaskEditor(QObject):
 
     def commit(self):
         """Save the mask to the project."""
+        self._geom_key = None
         try:
             ops.apply_mask(self.clip_id, self.effect_id, self.mask)
         except Exception:
@@ -138,8 +140,17 @@ class MaskEditor(QObject):
             self.vw.unsetCursor()
 
     # ------------------------------------------------------------------ geometry
+    def invalidate(self):
+        """Forget the cached clip placement (a new frame was shown, or the clip changed)."""
+        self._geom_key = None
+
     def _geometry(self):
         vw = self.vw
+        # Placement only changes with a new frame (VideoWidget.present invalidates), the widget size or pan/zoom
+        key = (self.clip_id, vw.width(), vw.height(), getattr(vw, "zoom", 1.0),
+               getattr(vw, "pan_x", 0.0), getattr(vw, "pan_y", 0.0))
+        if key == getattr(self, "_geom_key", None) and self.transform is not None:
+            return True
         try:
             clip = Clip.get(id=self.clip_id)
             obj = get_app().window.timeline_sync.timeline.GetClip(self.clip_id)
@@ -156,6 +167,7 @@ class MaskEditor(QObject):
                 return False
             self.transform, self.inverse = transform, inverse
             self.size = (max(rect.width(), 1e-6), max(rect.height(), 1e-6))
+            self._geom_key = key
             return True
         except Exception:
             log.debug("Mask editor geometry failed", exc_info=True)

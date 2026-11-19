@@ -756,7 +756,12 @@ class PropertiesTableView(QTableView):
         if not hasattr(self, "color_grade_wheels_panel"):
             return
         model = self.clip_properties_model.model
-        self.color_grade_wheels_panel.set_frame_number(self.clip_properties_model.frame_number)
+        # The wheels panel re-evaluates every wheel when its frame changes; only do that
+        # while someone can see it (it catches up when the dock is shown again).
+        session = self.live_property_session or {}
+        if (self.color_grade_wheels_dock.isVisible()
+                or session.get("property_type") == "colorgrade_wheels"):
+            self.color_grade_wheels_panel.set_frame_number(self.clip_properties_model.frame_number)
 
         for row in range(model.rowCount()):
             label_item = model.item(row, 0)
@@ -1488,12 +1493,29 @@ class PropertiesTableView(QTableView):
         self.clip_properties_model.update_item(selection)
         QTimer.singleShot(125, self._auto_connect_color_grade_wheels_dock)
 
-    def select_frame(self, frame_number):
-        """ Update the values of the selected clip, based on the current frame """
+    SELECT_FRAME_PLAYBACK_INTERVAL_MS = 100
 
-        # Update item
+    def select_frame(self, frame_number):
+        """ Update the values of the selected clip, based on the current frame.
+
+        While playing, the panel follows the playhead about 10 times a second instead of on
+        every frame (the values can't be read that fast anyway); paused it updates at once.
+        update_frame() already refreshes the color grade editors through property_model_refreshed().
+        """
+        if self._is_playing():
+            self._pending_select_frame = frame_number
+            if not self._select_frame_timer.isActive():
+                self._select_frame_timer.start()
+            return
+        self._select_frame_timer.stop()
+        self._pending_select_frame = None
         self.clip_properties_model.update_frame(frame_number)
-        self._sync_color_grade_editors_to_current_frame()
+
+    def _flush_select_frame(self):
+        frame_number = self._pending_select_frame
+        self._pending_select_frame = None
+        if frame_number is not None:
+            self.clip_properties_model.update_frame(frame_number)
 
     def filter_changed(self, value=None):
         """ Filter the list of properties """
@@ -2089,6 +2111,11 @@ class PropertiesTableView(QTableView):
         self.live_property_cache_paused = False
         self.live_property_playback_cache_state = None
         self.color_grade_curve_dialogs = set()
+        self._pending_select_frame = None
+        self._select_frame_timer = QTimer(self)
+        self._select_frame_timer.setSingleShot(True)
+        self._select_frame_timer.setInterval(self.SELECT_FRAME_PLAYBACK_INTERVAL_MS)
+        self._select_frame_timer.timeout.connect(self._flush_select_frame)
 
         # Context menu icons
         self.bezier_icon = QIcon(QPixmap(os.path.join(info.IMAGES_PATH, "keyframe-%s.png" % openshot.BEZIER)))
@@ -2175,6 +2202,8 @@ class PropertiesTableView(QTableView):
 
     def _color_grade_wheels_visibility_changed(self, visible):
         if visible:
+            # Frame changes are skipped while the dock is hidden; catch up now.
+            self.color_grade_wheels_panel.set_frame_number(self.clip_properties_model.frame_number)
             if self.win.dockWidgetArea(self.color_grade_wheels_dock) == Qt.NoDockWidgetArea:
                 self.win.addDocks([self.color_grade_wheels_dock], Qt.RightDockWidgetArea)
                 # If scope docks are already at bottom-right, split so Wheels sits above them
