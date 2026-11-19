@@ -418,7 +418,7 @@
     "category": "Optimize",
     "setting": "auto-optimize",
     "type": "dropdown",
-    "value": "ask",
+    "value": "never",
     "values": [
       {"value": "ask", "name": "Ask"},
       {"value": "always", "name": "Always"},

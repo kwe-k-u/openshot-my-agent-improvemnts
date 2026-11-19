@@ -4,8 +4,8 @@
 
  The preview is drawn by libopenshot at the size of the preview widget. At "Half" or "Quarter" it renders 4 or 16
  times fewer pixels and the picture is stretched to the widget, which makes heavy clips and effects play smoothly.
- Exports always use the full project size. The choice is remembered. "Optimize" builds small proxy copies of the
- videos for even smoother playback, using the editor's existing proxy service.
+ Exports always use the full project size. The choice is remembered. Frames are rendered on demand around the
+ playhead; no proxy files are written (the per-file "Optimize" menu still exists for anyone who wants them).
 """
 
 import json
@@ -234,14 +234,10 @@ def build_menu(button, window):
         action.triggered.connect(lambda _checked=False, value=height: set_height(value))
         group.addAction(action)
     menu.addSeparator()
-    optimize = menu.addAction("Optimize large videos now (proxies)")
-    optimize.setToolTip("Makes small copies of big videos so they play smoothly. Exports still use the originals.")
-    optimize.triggered.connect(lambda: window.statusBar.showMessage(
-        "Optimizing %d video(s) for smooth playback..." % optimize_all(window), 5000))
-    auto = menu.addAction("Optimize new videos automatically")
-    auto.setCheckable(True)
-    auto.setChecked(state["auto_optimize"])
-    auto.toggled.connect(set_auto_optimize)
+    note = menu.addAction("Rendered on demand - no proxy files")
+    note.setEnabled(False)
+    note.setToolTip("The preview decodes only the frames around the playhead, at the size chosen above. "
+                    "Nothing is written to disk, and changing the size frees the old frames at once.")
     return menu
 
 

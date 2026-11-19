@@ -55,7 +55,10 @@ class AutoOptimizeController(QObject):
         choice = self.app.project.get("auto_optimize")
         if isinstance(choice, bool):
             return "always" if choice else "never"
-        return self.app.get_settings().get("auto-optimize") or "ask"
+        # The preview renders on demand at the chosen preview size, so proxy copies are never made unless the user
+        # turns Auto-Optimize on ("Always"); the old "Ask" suggestion is treated as off.
+        setting = self.app.get_settings().get("auto-optimize") or "never"
+        return "never" if setting == "ask" else setting
 
     def changed(self, action):
         if action.type == "load":
