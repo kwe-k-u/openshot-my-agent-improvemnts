@@ -37,26 +37,28 @@ HSL_WHAT = (("hue", "Hue"), ("saturation", "Saturation"), ("luminance", "Luminan
 WHEELS = (("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights"), ("global", "Global"))
 WHEEL_STRENGTH = 0.3    # how much color the edge of a wheel adds
 
-RAINBOW = ["#ff4d4d", "#ffb84d", "#ffff4d", "#4dff6a", "#4dffff", "#4d6aff", "#d24dff", "#ff4d4d"]
+RAINBOW = ["#ff2d2d", "#ff9a1a", "#ffe11a", "#2fdc4a", "#1ad8ff", "#2f5bff", "#c22fff", "#ff2d2d"]
+VIVID = ["#808080"] + RAINBOW[:-1]    # grey on the left, every colour at full strength on the right
 # key: (label, low, high, neutral, track colours, tip)
 LIGHT = [
-    ("exposure", "Exposure", -100, 100, 0, ["#000000", "#808080", "#ffffff"], "Overall brightness"),
-    ("contrast", "Contrast", -100, 100, 0, ["#7a7a7a", "#7a7a7a", "#ffffff"], "Separation between darks and lights"),
-    ("highlights", "Highlights", -100, 100, 0, ["#555555", "#cccccc", "#ffffff"], "Pull the brightest parts down or push them up"),
-    ("shadows", "Shadows", -100, 100, 0, ["#000000", "#444444", "#999999"], "Deepen or lift the darkest parts"),
-    ("fade", "Fade", 0, 100, 0, ["#202020", "#5a5a5a"], "Lift the blacks for a washed-out, filmic look"),
+    ("exposure", "Exposure", -100, 100, 0, ["#000000", "#5a5a5a", "#ffffff"], "Overall brightness, in stops of light"),
+    ("contrast", "Contrast", -100, 100, 0, ["#000000", "#ffffff"], "Separation between darks and lights"),
+    ("highlights", "Highlights", -100, 100, 0, ["#6b6b6b", "#d6d6d6", "#ffffff"], "Pull the brightest parts down or push them up"),
+    ("shadows", "Shadows", -100, 100, 0, ["#000000", "#3a3a3a", "#9a9a9a"], "Deepen or lift the darkest parts"),
+    ("fade", "Fade", 0, 100, 0, ["#000000", "#5e5e5e"], "Lift the blacks for a washed-out, filmic look"),
 ]
 COLOR = [
-    ("temperature", "Temperature", -100, 100, 0, ["#3d7bff", "#e8e8e8", "#ff9a2e"], "Cooler (blue) to warmer (orange)"),
-    ("tint", "Tint", -100, 100, 0, ["#3ddc6a", "#e8e8e8", "#ff4fd2"], "Green to magenta"),
+    ("temperature", "Temperature", -100, 100, 0, ["#0047ff", "#3d8bff", "#bfe0ff", "#ffd9a8", "#ff8c1a", "#ff5a00"],
+     "Cooler (blue) to warmer (orange)"),
+    ("tint", "Tint", -100, 100, 0, ["#00c43a", "#5fe88a", "#e8ffe8", "#ffd6f5", "#ff4fd8", "#d600b8"], "Green to magenta"),
     ("hue", "Hue", -180, 180, 0, RAINBOW, "Turn all the colors around the color wheel"),
-    ("saturation", "Saturation", -100, 100, 0, ["#8a8a8a", "#a08a6a", "#ff8a1e"], "How strong the colors are"),
-    ("vibrance", "Vibrance", -100, 100, 0, ["#8a8a8a", "#a08a6a", "#ff7a3a"], "Boost dull colors more than strong ones"),
+    ("saturation", "Saturation", -100, 100, 0, VIVID, "How strong the colors are"),
+    ("vibrance", "Vibrance", -100, 100, 0, VIVID, "Boost dull colors more than strong ones"),
 ]
 EFFECTS = [
-    ("sharpen", "Sharpen", 0, 100, 0, ["#555555", "#ffffff"], "Crisper edges"),
-    ("grain", "Grain", 0, 100, 0, ["#555555", "#d0d0d0"], "Film grain"),
-    ("vignette", "Vignette", -100, 100, 0, ["#f2f2f2", "#808080", "#000000"], "Darken (right) or lighten (left) the edges"),
+    ("sharpen", "Sharpen", 0, 100, 0, ["#4a4a4a", "#ffffff"], "Crisper edges"),
+    ("grain", "Grain", 0, 100, 0, ["#4a4a4a", "#d0d0d0"], "Film grain"),
+    ("vignette", "Vignette", -100, 100, 0, ["#ffffff", "#808080", "#000000"], "Darken (right) or lighten (left) the edges"),
 ]
 PARAMS = {row[0]: row for row in LIGHT + COLOR + EFFECTS}
 
@@ -271,31 +273,49 @@ class GradientSlider(QtWidgets.QSlider):
     def __init__(self, colors, neutral, parent=None):
         super().__init__(Qt.Horizontal, parent)
         self.colors, self.neutral = colors, neutral
-        self.setFixedHeight(22)
+        self.setFixedHeight(24)
         self.setFocusPolicy(Qt.StrongFocus)
 
     def _x_range(self):
         return 9, self.width() - 9
 
+    def _colour_at(self, ratio):
+        """The track's colour at 0..1 along it."""
+        stops = self.colors
+        if len(stops) == 1:
+            return QtGui.QColor(stops[0])
+        pos = min(1.0, max(0.0, ratio)) * (len(stops) - 1)
+        index = min(len(stops) - 2, int(pos))
+        a, b = QtGui.QColor(stops[index]), QtGui.QColor(stops[index + 1])
+        t = pos - index
+        return QtGui.QColor.fromRgbF(a.redF() + (b.redF() - a.redF()) * t, a.greenF() + (b.greenF() - a.greenF()) * t,
+                                     a.blueF() + (b.blueF() - a.blueF()) * t)
+
     def paintEvent(self, _event):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
         left, right = self._x_range()
-        groove = QtCore.QRectF(left, self.height() / 2.0 - 3, right - left, 6)
+        centre_y = self.height() / 2.0
+        groove = QtCore.QRectF(left, centre_y - 4, right - left, 8)
         gradient = QtGui.QLinearGradient(left, 0, right, 0)
         for index, colour in enumerate(self.colors):
             gradient.setColorAt(index / float(max(1, len(self.colors) - 1)), QtGui.QColor(colour))
-        painter.setPen(Qt.NoPen)
+        painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 110), 1))
         painter.setBrush(gradient)
-        painter.drawRoundedRect(groove, 3, 3)
+        painter.drawRoundedRect(groove, 4, 4)
         span = float(self.maximum() - self.minimum()) or 1.0
         mid = left + (self.neutral - self.minimum()) / span * (right - left)
-        painter.setBrush(QtGui.QColor(255, 255, 255, 120))
-        painter.drawRect(QtCore.QRectF(mid - 0.5, self.height() / 2.0 - 6, 1, 12))
-        x = left + (self.value() - self.minimum()) / span * (right - left)
-        painter.setPen(QtGui.QPen(QtGui.QColor(20, 20, 20), 1.5))
-        painter.setBrush(QtGui.QColor("#ffffff"))
-        painter.drawEllipse(QtCore.QPointF(x, self.height() / 2.0), 7.5, 7.5)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QtGui.QColor(255, 255, 255, 170))
+        painter.drawRect(QtCore.QRectF(mid - 1, centre_y - 7, 2, 14))
+        ratio = (self.value() - self.minimum()) / span
+        x = left + ratio * (right - left)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 2.5 if self.isSliderDown() else 2.0))
+        painter.setBrush(self._colour_at(ratio))
+        painter.drawEllipse(QtCore.QPointF(x, centre_y), 8.0, 8.0)
+        painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 140), 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(QtCore.QPointF(x, centre_y), 9.2, 9.2)
 
     def _value_at(self, x):
         left, right = self._x_range()
@@ -366,10 +386,24 @@ class ParamRow(QtWidgets.QWidget):
         self.spin.valueChanged.connect(self._spin_changed)
         self.title.mouseDoubleClickEvent = lambda _event: self.reset()
 
+    def _tint_value(self, value):
+        """Show the number in the colour it gives (orange when warm, blue when cool...) once it moves off neutral."""
+        if abs(value - self.neutral) < 0.5:
+            self.spin.setStyleSheet("")
+            self.title.setStyleSheet("")
+            return
+        span = float(self.slider.maximum() - self.slider.minimum()) or 1.0
+        colour = self.slider._colour_at((value - self.slider.minimum()) / span)
+        if colour.lightnessF() < 0.45:    # keep dark ends readable on a dark panel
+            colour = colour.lighter(170)
+        self.spin.setStyleSheet("color: %s; font-weight: bold;" % colour.name())
+        self.title.setStyleSheet("font-weight: bold;")
+
     def _slider_moved(self, value):
         self.spin.blockSignals(True)
         self.spin.setValue(value)
         self.spin.blockSignals(False)
+        self._tint_value(value)
         if not self._filling:
             self.moved.emit(self.key, float(value))
 
@@ -387,6 +421,7 @@ class ParamRow(QtWidgets.QWidget):
             self.spin.blockSignals(True)
             self.spin.setValue(int(round(value)))
             self.spin.blockSignals(False)
+            self._tint_value(int(round(value)))
         finally:
             self._filling = False
 

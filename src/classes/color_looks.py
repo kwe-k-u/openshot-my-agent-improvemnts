@@ -71,48 +71,29 @@ def _curve(points, value):
 
 
 def preview(image, look_id, strength=1.0):
-    """`image` (a QImage, small) graded roughly the way the look does it. Only for the cards, never for the video."""
+    """`image` (a QImage, small) graded with the same math as the Color Grade effect. Only for the cards."""
     from qt_api import QtGui
+    from classes.grade_math import grade, wheel_bias
     _name, controls, wheels, curve = LOOKS[look_id]
-    out = QtGui.QImage(image.size(), QtGui.QImage.Format_RGB32)
-    exposure = 2.0 ** controls.get("exposure", 0.0)
-    contrast = 1.0 + controls.get("contrast", 0.0) * 0.8
-    saturation = controls.get("saturation", 1.0)
-    vibrance = controls.get("vibrance", 0.0)
-    temp, tint = controls.get("temperature", 0.0), controls.get("tint", 0.0)
-    shadows, highlights = controls.get("shadows", 0.0), controls.get("highlights", 0.0)
-    tints = {}
+    biases = {}
     for region, (colour, amount) in wheels.items():
         c = QtGui.QColor(colour)
-        tints[region] = ((c.red() / 255.0 - 0.5) * amount * 0.9, (c.green() / 255.0 - 0.5) * amount * 0.9,
-                         (c.blue() / 255.0 - 0.5) * amount * 0.9)
+        biases[region] = wheel_bias((c.redF(), c.greenF(), c.blueF()), amount)
     points = [dict(p) for p in curve] if curve else None
+    out = QtGui.QImage(image.size(), QtGui.QImage.Format_RGB32)
+    cache = {}
     for y in range(image.height()):
         for x in range(image.width()):
-            colour = QtGui.QColor(image.pixel(x, y))
-            r, g, b = colour.red() / 255.0, colour.green() / 255.0, colour.blue() / 255.0
-            r, g, b = r * exposure, g * exposure, b * exposure
-            r, g, b = r + temp * 0.12, g - tint * 0.08, b - temp * 0.12
-            luma = 0.299 * r + 0.587 * g + 0.114 * b
-            lift = shadows * (1 - luma) ** 2 * 0.3 + highlights * luma ** 2 * 0.3
-            r, g, b = r + lift, g + lift, b + lift
-            r, g, b = (r - 0.5) * contrast + 0.5, (g - 0.5) * contrast + 0.5, (b - 0.5) * contrast + 0.5
-            luma = _clamp(0.299 * r + 0.587 * g + 0.114 * b)
-            chroma = max(r, g, b) - min(r, g, b)
-            boost = saturation + vibrance * (1 - chroma)
-            r, g, b = luma + (r - luma) * boost, luma + (g - luma) * boost, luma + (b - luma) * boost
-            if "shadows" in tints:
-                weight = (1 - luma) ** 2
-                r, g, b = r + tints["shadows"][0] * weight, g + tints["shadows"][1] * weight, b + tints["shadows"][2] * weight
-            if "highlights" in tints:
-                weight = luma ** 2
-                r, g, b = r + tints["highlights"][0] * weight, g + tints["highlights"][1] * weight, b + tints["highlights"][2] * weight
-            if points:
-                r, g, b = _curve(points, _clamp(r)), _curve(points, _clamp(g)), _curve(points, _clamp(b))
-            if strength < 1.0:
-                src = QtGui.QColor(image.pixel(x, y))
-                r = src.red() / 255.0 * (1 - strength) + r * strength
-                g = src.green() / 255.0 * (1 - strength) + g * strength
-                b = src.blue() / 255.0 * (1 - strength) + b * strength
-            out.setPixel(x, y, QtGui.QColor.fromRgbF(_clamp(r), _clamp(g), _clamp(b)).rgb())
+            pixel = image.pixel(x, y) & 0xFFFFFF
+            done = cache.get(pixel)
+            if done is None:
+                src = ((pixel >> 16) & 255) / 255.0, ((pixel >> 8) & 255) / 255.0, (pixel & 255) / 255.0
+                r, g, b = grade(src, controls, biases)
+                if points:
+                    r, g, b = _curve(points, r), _curve(points, g), _curve(points, b)
+                if strength < 1.0:
+                    r, g, b = (s * (1 - strength) + c * strength for s, c in zip(src, (r, g, b)))
+                done = QtGui.QColor.fromRgbF(_clamp(r), _clamp(g), _clamp(b)).rgb()
+                cache[pixel] = done
+            out.setPixel(x, y, done)
     return out
