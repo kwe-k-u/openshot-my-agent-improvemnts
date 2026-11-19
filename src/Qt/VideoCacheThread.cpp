@@ -662,7 +662,18 @@ namespace openshot
             const int64_t capacity = (max_bytes > 0 && bytes_per_frame > 0)
                 ? std::min<int64_t>(max_bytes / bytes_per_frame, settings->VIDEO_CACHE_MAX_FRAMES)
                 : 0;
-            const int64_t ahead_count = std::max<int64_t>(0, std::min<int64_t>(capacity - 1, static_cast<int64_t>(capacity * settings->VIDEO_CACHE_PERCENT_AHEAD)));
+            int64_t ahead_count = std::max<int64_t>(0, std::min<int64_t>(capacity - 1, static_cast<int64_t>(capacity * settings->VIDEO_CACHE_PERCENT_AHEAD)));
+            // Render on demand: nobody knows where on the timeline the user will play next, so don't decode a long
+            // stretch in the background. Paused, keep only a short preroll after the playhead (enough to start
+            // playing at once); playing, stream about three seconds ahead. Memory then stays small at any preview
+            // resolution, and switching resolution only has a few frames to throw away.
+            {
+                const double fps = reader->info.fps.ToDouble();
+                const int64_t paused_ahead = std::max<int64_t>(preroll_frames, 4);
+                const int64_t playing_ahead = std::max<int64_t>(paused_ahead,
+                    static_cast<int64_t>((fps > 0.0 ? fps : 30.0) * 3.0 * std::max(1, std::abs(speed.load()))));
+                ahead_count = std::min<int64_t>(ahead_count, paused ? paused_ahead : playing_ahead);
+            }
             int64_t window_begin, window_end;
             computeWindowBounds(playhead, dir, ahead_count, timeline_end, window_begin, window_end);
             {
