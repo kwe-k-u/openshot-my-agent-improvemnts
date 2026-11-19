@@ -44,7 +44,7 @@ from xml.parsers.expat import ExpatError
 
 from qt_api import Qt, QCoreApplication, QTimer, QSize, QPoint, pyqtSignal, pyqtSlot
 from qt_api import (
-    QMessageBox, QDialog, QDialogButtonBox, QPushButton, QWidget, QLineEdit, QComboBox, QSpinBox, QCheckBox,
+    QMessageBox, QDialog, QDialogButtonBox, QPushButton, QWidget, QLineEdit, QComboBox, QSpinBox, QCheckBox, QHBoxLayout, QLabel,
     get_existing_directory,
 )
 from qt_api import QColor, QIcon, QPalette
@@ -132,6 +132,11 @@ class Export(QDialog):
         self.lblChannels.setVisible(False)
         self.txtChannels.setVisible(False)
 
+        # Which of the project's timelines to export (the open one unless another is picked)
+        from classes import timelines as project_timelines
+        self.export_timeline_id = project_timelines.active_id()
+        self._add_timeline_picker()
+
         # Limit the preview cache while this dialog can export, and load the export timeline
         self.old_cache_object = None
         self.claim_export_resources()
@@ -152,6 +157,8 @@ class Export(QDialog):
             filename = os.path.basename(get_app().project.current_filepath)
             filename = os.path.splitext(filename)[0]
             self.txtFileName.setText(filename)
+        self._project_file_name = self.txtFileName.text()
+        self._name_for_timeline()
 
         # Default image type
         self.txtImageFormat.setText("-%05d.png")
@@ -1541,12 +1548,72 @@ class Export(QDialog):
         # Create cache thread
         self.cache_thread = openshot.VideoCacheThread()
 
+    def _add_timeline_picker(self):
+        """A "Timeline" choice at the top of the dialog, shown when the project has more than one timeline."""
+        from classes import timelines as project_timelines
+        items = project_timelines.entries()
+        self.cboTimeline = QComboBox(self)
+        for item in items:
+            self.cboTimeline.addItem(item.get("name") or "Timeline", item.get("id"))
+        self.cboTimeline.setCurrentIndex(max(0, self.cboTimeline.findData(self.export_timeline_id)))
+        self.cboTimeline.currentIndexChanged.connect(self._timeline_picked)
+        row = QWidget(self)
+        line = QHBoxLayout(row)
+        line.setContentsMargins(0, 0, 0, 4)
+        line.addWidget(QLabel(get_app()._tr("Timeline:")))
+        line.addWidget(self.cboTimeline, 1)
+        row.setVisible(len(items) > 1)
+        self.timeline_picker_row = row
+        layout = self.layout()
+        if hasattr(layout, "getItemPosition"):
+            # The dialog is a grid: move every row down one and put the picker across the top
+            items = []
+            for index in reversed(range(layout.count())):
+                position = layout.getItemPosition(index)    # read before the item is taken out
+                items.append((layout.takeAt(index), position))
+            columns = max([col + col_span for _item, (_r, col, _rs, col_span) in items] or [1])
+            rows = max([r + row_span for _item, (r, _c, row_span, _cs) in items] or [1])
+            stretches = [layout.rowStretch(r) for r in range(rows)]
+            for item, (r, col, row_span, col_span) in reversed(items):
+                layout.addItem(item, r + 1, col, row_span, col_span)
+            for r, stretch in enumerate(stretches):     # the stretchy rows move down with their content
+                layout.setRowStretch(r + 1, stretch)
+            layout.setRowStretch(0, 0)
+            layout.addWidget(row, 0, 0, 1, columns)
+        elif hasattr(layout, "insertWidget"):
+            layout.insertWidget(0, row)
+
+    def _name_for_timeline(self):
+        """Suggest "Project - Timeline 2" when the project has several timelines."""
+        from classes import timelines as project_timelines
+        base = getattr(self, "_project_file_name", "") or self.txtFileName.text()
+        if len(project_timelines.entries()) > 1:
+            self.txtFileName.setText("%s - %s" % (base, project_timelines.name_of(self.export_timeline_id)))
+
+    def _timeline_picked(self, _index):
+        timeline_id = self.cboTimeline.currentData()
+        if not timeline_id or timeline_id == self.export_timeline_id or self.exporting:
+            return
+        self.export_timeline_id = timeline_id
+        try:
+            self.timeline.Close()
+        except Exception:    # pylint: disable=broad-except
+            pass
+        if self.load_export_timeline():
+            self.updateFrameRate(set_limits=True)
+        self._name_for_timeline()
+
     def load_export_timeline(self):
         """Create the "export" timeline from a copy of the project. Returns False on bad project data."""
         _ = get_app()._tr
 
         # Copy project (so we don't change data in our current project)
         self.project = copy.deepcopy(get_app().project)
+        from classes import timelines as project_timelines
+        chosen = getattr(self, "export_timeline_id", None) or project_timelines.active_id()
+        other_timeline = chosen != project_timelines.active_id()
+        if other_timeline:
+            project_timelines.project_for(chosen, self.project._data)
 
         # Get the original timeline settings
         project_timeline = get_app().window.timeline_sync.timeline
@@ -1569,6 +1636,10 @@ class Export(QDialog):
         self.timeline.info.has_video = project_timeline.info.has_video
         self.timeline.info.video_length = project_timeline.info.video_length
         self.timeline.info.duration = project_timeline.info.duration
+        if other_timeline:
+            duration = float(self.project._data.get("duration") or 0.0)
+            self.timeline.info.duration = duration
+            self.timeline.info.video_length = max(1, int(round(duration * fps.ToFloat())))
 
         # Load the "export" Timeline reader with the JSON from the real timeline
         try:

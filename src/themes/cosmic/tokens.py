@@ -287,6 +287,17 @@ QToolBar#filesToolbar QToolButton, QToolBar#effectsToolbar QToolButton, QToolBar
     color: %(text.muted)s; background: transparent; border: 1px solid %(line)s; border-radius: 11px; padding: 1px 7px; margin: 1px 1px; }
 QToolBar#filesToolbar QToolButton:checked, QToolBar#effectsToolbar QToolButton:checked, QToolBar#transitionsToolbar QToolButton:checked {
     color: %(text)s; background-color: %(bg.selected)s; border: 1px solid %(bg.selected)s; font-weight: 600; }
+QWidget#shellChipRow { background: transparent; }
+QTabBar#timelineTabs { background: transparent; }
+QTabBar#timelineTabs::tab { color: %(text.muted)s; background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 3px 10px; margin: 0px 1px; }
+QTabBar#timelineTabs::tab:hover:!selected { background-color: %(bg.field)s; }
+QTabBar#timelineTabs::tab:selected { color: %(text)s; background-color: %(bg.selected)s; border: 1px solid %(accent.edge)s; }
+QToolBar#timelineToolbar QToolButton#timelineTabAdd { color: %(text.muted)s; background: transparent; border: 1px solid %(line)s; border-radius: 6px; padding: 2px 8px; }
+QToolBar#timelineToolbar QToolButton#timelineTabAdd:hover { color: %(text)s; background-color: %(bg.field)s; }
+QToolBar#timelineToolbar QToolButton#timelineTabAdd::menu-indicator { image: none; width: 0px; }
+QToolButton#shellChip { color: %(text.muted)s; background: transparent; border: 1px solid %(line)s; border-radius: 11px; padding: 2px 9px; }
+QToolButton#shellChip:hover { background-color: %(bg.field)s; }
+QToolButton#shellChip:checked { color: %(text)s; background-color: %(bg.selected)s; border: 1px solid %(bg.selected)s; font-weight: 600; }
 
 /* ---------- timeline toolbar ---------- */
 QToolBar#timelineToolbar { background-color: %(bg.panel)s; border: none; border-bottom: 1px solid #1A2232; padding: 4px 8px; spacing: 6px; }

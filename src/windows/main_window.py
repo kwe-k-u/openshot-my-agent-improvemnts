@@ -4877,6 +4877,11 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         self.sliderZoomWidget.setMinimumHeight(20)
         self.sliderZoomWidget.setZoomFactor(initial_scale, emit=False)
 
+        # Tabs for the project's timelines (several timelines per project, each exportable)
+        from windows.timeline_tabs import TimelineTabs
+        self.timeline_tabs = TimelineTabs(self, self.timelineToolbar)
+        self.timelineToolbar.addWidget(self.timeline_tabs)
+
         # Fit-to-clips button: zoom the timeline to the selected clips (or all clips)
         self.actionFitToClips = QAction(self._make_fit_icon(), _("Fit"), self)
         self.actionFitToClips.setObjectName("actionFitToClips")
