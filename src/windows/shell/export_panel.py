@@ -173,11 +173,16 @@ class ExportSidebar(QFrame):
             size_mb = (video_bits + audio_bits) * seconds / 8.0 / 1000000.0
             size = ("%.0f MB" % size_mb) if size_mb >= 10 else ("%.1f MB" % size_mb)
             rate_text = d.txtVideoBitRate.text().lower()
-            if any(word in rate_text for word in ("crf", "qp", "cqp")):
-                size = None
-            text = _("%(len)s · %(w)d × %(h)d · %(fps)g fps\nAbout %(size)s (estimate)") % {
+            if frames <= 1:
+                size_line = _("Nothing to export yet: this timeline is empty")
+            elif any(word in rate_text for word in ("crf", "qp", "cqp")) or video_bits <= 0:
+                # quality-based encoding: the size follows the picture, so there's no honest number to give
+                size_line = _("Size depends on the picture (quality-based)")
+            else:
+                size_line = _("About %s (estimate)") % size
+            text = _("%(len)s · %(w)d × %(h)d · %(fps)g fps") % {
                 "len": "%d:%02d" % (int(seconds) // 60, int(seconds) % 60), "w": d.txtWidth.value(),
-                "h": d.txtHeight.value(), "fps": round(fps, 3), "size": size}
+                "h": d.txtHeight.value(), "fps": round(fps, 3)} + "\n" + size_line
         except Exception:    # pylint: disable=broad-except
             text = ""
         if self.estimate.text() != text:

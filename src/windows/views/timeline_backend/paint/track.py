@@ -159,7 +159,7 @@ class TrackPainter(BasePainter):
             if reference is not None:
                 size = int(round(max(self.logical_size(reference))))
             def _pix(name, colour):
-                return shell_icons.pixmap(name, colour, max(10, size - 2))
+                return shell_icons.pixmap(name, colour, max(10, size))
             on_video, off_video = _pix("eye", "#8794A9"), _pix("eye_off", "#F4D58A")
             on_audio, off_audio = _pix("speaker", "#8794A9"), _pix("mute", "#F4D58A")
             toolbar["visibility-toggle"] = {
@@ -174,6 +174,7 @@ class TrackPainter(BasePainter):
 
     def track_title_geometry(self, name_rect, track=None, *, painter=None):
         if name_rect.isNull() or name_rect.width() <= 0.0 or name_rect.height() <= 0.0:
+            self.badge_shown = False
             return QRectF(), None, QRectF(), ""
 
         compact = getattr(self.w.theme, "compact_track_headers", False)
@@ -189,16 +190,23 @@ class TrackPainter(BasePainter):
         border_top = float(self.name_border_top_width or 0.0)
         border_bottom = float(self.name_border_bottom_width or 0.0)
         badge_w = 30.0 if getattr(self.w.theme, "kind_colors", None) else 0.0
-        available_w = max(0.0, name_rect.width() - border_left - badge_w)
+        room_w = max(0.0, name_rect.width() - border_left)
         if compact and track is not None:
             buttons = self.w._track_toolbar_buttons(track, name_rect)
             if buttons:
-                available_w = max(0.0, min(b["rect"].left() for b in buttons)
-                                  - name_rect.x() - border_left - 2.0)
+                room_w = max(0.0, min(b["rect"].left() for b in buttons) - name_rect.x() - border_left - 2.0)
         available_h = max(1.0, name_rect.height() - border_top - border_bottom)
         container_h = min(available_h, font_h + pad_y * 2.0)
         icon_size = max(8.0, font_h - 2.0)
+        if compact:
+            # A one-row header has no room for an arrow as tall as a large font; keep it button-sized
+            icon_size = max(8.0, min(icon_size, 16.0))
         label = self.w._track_display_label(track) if track is not None else ""
+        # The V1 / A1 badge only takes room the title can spare: the track's name matters more
+        if badge_w and room_w - badge_w - pad_x * 2.0 - icon_gap - icon_size < 24.0:
+            badge_w = 0.0
+        self.badge_shown = bool(badge_w)
+        available_w = max(0.0, room_w - badge_w)
 
         text_advance = 0.0
         title_elided = ""
@@ -577,7 +585,7 @@ class TrackPainter(BasePainter):
                 painter=painter,
             )
             kind_info = kinds.get(track.data.get("number")) if kinds else None
-            if kind_info and kind_colors:
+            if kind_info and kind_colors and getattr(self, "badge_shown", True):
                 kind, badge_text = kind_info[0], kind_info[1]
                 badge_colour = QColor(kind_colors.get(kind, kind_colors["video"])[0]).lighter(125)
                 if locked:

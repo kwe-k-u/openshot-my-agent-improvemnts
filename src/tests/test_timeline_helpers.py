@@ -551,7 +551,7 @@ class TimelineHelperTests(unittest.TestCase):
                         painter.end()
                         title = widget._track_title_rects[0]
                         buttons = widget._track_toolbar_buttons(track, name_rect)
-                        self.assertEqual([b["key"] for b in buttons], ["lock-toggle", "keyframe-panel"])
+                        self.assertEqual([b["key"] for b in buttons], ["visibility-toggle", "lock-toggle", "keyframe-panel"])
                         row = QRectF(0, 0, widget.track_name_width, widget.vertical_factor)
                         self.assertTrue(row.contains(title["rect"]))
                         self.assertEqual(title["title"], track.data["label"])
@@ -561,12 +561,13 @@ class TimelineHelperTests(unittest.TestCase):
                             self.assertFalse(title["rect"].intersects(button["rect"]))
                             hit = widget._track_toolbar_button_at(button["rect"].center())
                             self.assertEqual(hit["key"], button["key"])
-                        self.assertFalse(buttons[0]["rect"].intersects(buttons[1]["rect"]))
                         self.assertTrue(widget._track_menu_rect(name_rect, track).contains(title["rect"].center()))
                         # Adjacent icons have four logical pixels between them,
                         # while their hit targets retain the full row height.
-                        self.assertAlmostEqual(buttons[0]["margin_x"] + buttons[1]["margin_x"], 4.0)
-                        self.assertAlmostEqual(buttons[0]["rect"].right(), buttons[1]["rect"].left())
+                        for left, right in zip(buttons, buttons[1:]):
+                            self.assertFalse(left["rect"].intersects(right["rect"]))
+                            self.assertAlmostEqual(left["margin_x"] + right["margin_x"], 4.0)
+                            self.assertAlmostEqual(left["rect"].right(), right["rect"].left())
 
                         from qt_api import QBrush
                         from windows.views.timeline_backend.paint.keyframepanel import KeyframePanelPainter
