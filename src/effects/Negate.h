@@ -33,6 +33,9 @@ namespace openshot
 	 */
 	class Negate : public EffectBase
 	{
+	protected:
+		int MaskRegionPadding(int64_t frame_number) const override;
+
 	public:
 
 		/// Default constructor

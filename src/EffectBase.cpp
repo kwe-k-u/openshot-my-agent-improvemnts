@@ -652,6 +652,85 @@ void EffectBase::BlendWithMask(std::shared_ptr<QImage> original_image, std::shar
 	}
 }
 
+QRect EffectBase::MaskBounds(const std::shared_ptr<QImage>& mask_image) {
+	if (!mask_image || mask_image->isNull())
+		return QRect();
+	const qint64 key = mask_image->cacheKey();
+	if (key == cached_mask_bounds_key && cached_mask_bounds_invert == mask_invert)
+		return cached_mask_bounds;
+
+	const int width = mask_image->width();
+	const int height = mask_image->height();
+	const int stride = mask_image->bytesPerLine();
+	const unsigned char* pixels = mask_image->constBits();
+	int min_x = width, min_y = height, max_x = -1, max_y = -1;
+	for (int y = 0; y < height; ++y) {
+		const unsigned char* row = pixels + y * stride;
+		int row_min = -1, row_max = -1;
+		for (int x = 0; x < width; ++x) {
+			int gray = qGray(row[x * 4], row[x * 4 + 1], row[x * 4 + 2]);
+			if (mask_invert)
+				gray = 255 - gray;
+			if (gray > 0) {
+				if (row_min < 0)
+					row_min = x;
+				row_max = x;
+			}
+		}
+		if (row_min >= 0) {
+			min_x = std::min(min_x, row_min);
+			max_x = std::max(max_x, row_max);
+			min_y = std::min(min_y, y);
+			max_y = y;
+		}
+	}
+	cached_mask_bounds = (max_x < 0) ? QRect() : QRect(QPoint(min_x, min_y), QPoint(max_x, max_y));
+	cached_mask_bounds_key = key;
+	cached_mask_bounds_invert = mask_invert;
+	return cached_mask_bounds;
+}
+
+void EffectBase::BlendRegionWithMask(std::shared_ptr<QImage> frame_image, std::shared_ptr<QImage> region_image,
+									 std::shared_ptr<QImage> mask_image, const QRect& region) const {
+	unsigned char* frame_pixels = frame_image->bits();
+	const unsigned char* region_pixels = region_image->constBits();
+	const unsigned char* mask_pixels = mask_image->constBits();
+	const int frame_stride = frame_image->bytesPerLine();
+	const int region_stride = region_image->bytesPerLine();
+	const int mask_stride = mask_image->bytesPerLine();
+	const int left = region.left();
+	const int top = region.top();
+	const int width = region.width();
+	const int height = region.height();
+
+	#pragma omp parallel for schedule(static)
+	for (int y = 0; y < height; ++y) {
+		unsigned char* frame_row = frame_pixels + (top + y) * frame_stride + left * 4;
+		const unsigned char* region_row = region_pixels + y * region_stride;
+		const unsigned char* mask_row = mask_pixels + (top + y) * mask_stride + left * 4;
+		for (int x = 0; x < width; ++x) {
+			const int idx = x * 4;
+			int gray = qGray(mask_row[idx], mask_row[idx + 1], mask_row[idx + 2]);
+			if (mask_invert)
+				gray = 255 - gray;
+			if (gray <= 0)
+				continue;
+			if (gray >= 255) {
+				frame_row[idx] = region_row[idx];
+				frame_row[idx + 1] = region_row[idx + 1];
+				frame_row[idx + 2] = region_row[idx + 2];
+				frame_row[idx + 3] = region_row[idx + 3];
+				continue;
+			}
+			const float factor = static_cast<float>(gray) / 255.0f;
+			const float inverse = 1.0f - factor;
+			for (int c = 0; c < 4; ++c)
+				frame_row[idx + c] = static_cast<unsigned char>(
+					(frame_row[idx + c] * inverse) + (region_row[idx + c] * factor));
+		}
+	}
+}
+
 std::shared_ptr<openshot::Frame> EffectBase::ProcessFrame(std::shared_ptr<openshot::Frame> frame, int64_t frame_number) {
 	// A disabled effect is bypassed entirely (no processing, no mask)
 	if (!enabled)
@@ -669,6 +748,36 @@ std::shared_ptr<openshot::Frame> EffectBase::ProcessFrame(std::shared_ptr<opensh
 	if (!pre_image || pre_image->isNull())
 		return GetFrame(frame, frame_number);
 
+	// Fast path: run the effect only on the part of the frame the mask covers (plus the context
+	// the effect needs), then blend that part back. Falls through to the whole-frame path otherwise.
+	std::shared_ptr<QImage> early_mask;
+	const int padding = MaskRegionPadding(frame_number);
+	if (padding >= 0 && !UseCustomMaskBlend(frame_number)) {
+		early_mask = GetMaskImage(pre_image, frame_number);
+		if (early_mask && !early_mask->isNull() && early_mask->size() == pre_image->size()) {
+			const QRect full(QPoint(0, 0), pre_image->size());
+			const QRect bounds = MaskBounds(early_mask);
+			if (bounds.isEmpty())
+				return frame;  // the mask lets the effect change nothing
+			const QRect region = bounds.adjusted(-padding, -padding, padding, padding).intersected(full);
+			const qint64 region_area = static_cast<qint64>(region.width()) * region.height();
+			const qint64 full_area = static_cast<qint64>(full.width()) * full.height();
+			if (region_area * 10 < full_area * 7) {
+				auto region_image = std::make_shared<QImage>(pre_image->copy(region));
+				auto region_frame = std::make_shared<openshot::Frame>(frame->number, region.width(), region.height(), "#000000");
+				region_frame->AddImage(region_image);
+				auto region_out = GetFrame(region_frame, frame_number);
+				auto region_result = region_out ? region_out->GetImage() : nullptr;
+				if (region_result && !region_result->isNull() && region_result->size() == region.size()) {
+					if (region_result->format() != pre_image->format())
+						region_result = std::make_shared<QImage>(region_result->convertToFormat(pre_image->format()));
+					BlendRegionWithMask(pre_image, region_result, early_mask, region);
+					return frame;
+				}
+			}
+		}
+	}
+
 	const auto original_image = std::make_shared<QImage>(pre_image->copy());
 	auto output_frame = GetFrame(frame, frame_number);
 	if (!output_frame)
@@ -678,7 +787,8 @@ std::shared_ptr<openshot::Frame> EffectBase::ProcessFrame(std::shared_ptr<opensh
 		effected_image->size() != original_image->size())
 		return output_frame;
 
-	auto mask_image = GetMaskImage(effected_image, frame_number);
+	auto mask_image = (early_mask && early_mask->size() == effected_image->size())
+		? early_mask : GetMaskImage(effected_image, frame_number);
 	if (!mask_image || mask_image->isNull())
 		return output_frame;
 

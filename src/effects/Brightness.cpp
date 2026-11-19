@@ -251,3 +251,9 @@ std::string Brightness::PropertiesJSON(int64_t requested_frame) const {
 	// Return formatted string
 	return root.toStyledString();
 }
+
+// Per-pixel effect: the masked area needs no surrounding pixels.
+int Brightness::MaskRegionPadding(int64_t frame_number) const {
+	(void) frame_number;
+	return 0;
+}

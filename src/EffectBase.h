@@ -62,6 +62,16 @@ namespace openshot
 		std::shared_ptr<QImage> cached_single_mask_image; ///< Cached scaled mask for still-image mask sources.
 		int cached_single_mask_width = 0; ///< Cached mask width.
 		int cached_single_mask_height = 0; ///< Cached mask height.
+		qint64 cached_mask_bounds_key = -1; ///< QImage::cacheKey() of the mask the bounds below belong to.
+		bool cached_mask_bounds_invert = false; ///< mask_invert used for the cached bounds.
+		QRect cached_mask_bounds; ///< Smallest rectangle holding every pixel the mask lets the effect change.
+
+		/// Bounding box of the mask's effective (non-zero after invert) pixels, cached per mask picture.
+		QRect MaskBounds(const std::shared_ptr<QImage>& mask_image);
+
+		/// Blend an effected sub-image (covering `region`) back into the frame image through the mask.
+		void BlendRegionWithMask(std::shared_ptr<QImage> frame_image, std::shared_ptr<QImage> region_image,
+							 std::shared_ptr<QImage> mask_image, const QRect& region) const;
 
 		/// Build or refresh a mask image that matches target_image dimensions.
 		std::shared_ptr<QImage> GetMaskImage(std::shared_ptr<QImage> target_image, int64_t frame_number);
@@ -99,6 +109,11 @@ namespace openshot
 		/// Optional override for effects with custom mask implementation.
 		virtual void ApplyCustomMaskBlend(std::shared_ptr<QImage> original_image, std::shared_ptr<QImage> effected_image,
 								  std::shared_ptr<QImage> mask_image, int64_t frame_number) const {}
+
+		/// Pixels of context this effect needs around a masked area to give the same result there as
+		/// processing the whole frame, or -1 when it must always see the whole frame. Effects that return
+		/// a value >= 0 are run only on the area the mask covers, which is much faster for small masks.
+		virtual int MaskRegionPadding(int64_t frame_number) const { (void) frame_number; return -1; }
 
 		/// Optional override for effects that apply mask processing inside GetFrame().
 		virtual bool HandlesMaskInternally() const { return false; }

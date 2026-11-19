@@ -353,3 +353,15 @@ std::string Blur::PropertiesJSON(int64_t requested_frame) const {
 	// Return formatted string
 	return root.toStyledString();
 }
+
+// The box blur spreads each pixel by its radius once per iteration. Margins are fractions of the
+// image, so with any margin set the effect has to see the whole frame.
+int Blur::MaskRegionPadding(int64_t frame_number) const {
+	if (left.GetValue(frame_number) > 0.0 || top.GetValue(frame_number) > 0.0 ||
+		right.GetValue(frame_number) > 0.0 || bottom.GetValue(frame_number) > 0.0)
+		return -1;
+	const int radius = std::max(std::abs(static_cast<int>(horizontal_radius.GetValue(frame_number))),
+								std::abs(static_cast<int>(vertical_radius.GetValue(frame_number))));
+	const int passes = std::max(1, iterations.GetInt(frame_number));
+	return radius * passes + 2;
+}
