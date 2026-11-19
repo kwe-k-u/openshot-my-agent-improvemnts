@@ -278,6 +278,9 @@ class Export(QDialog):
         self.exportTabs.currentChanged.connect(self._apply_tab_order)
         self.toolBox.currentChanged.connect(self._apply_tab_order)
         self._apply_tab_order()
+        # Preset sidebar, export range (in to out / selected clips) and size estimate
+        from windows.shell import export_panel
+        export_panel.install(self)
         self.txtFileName.setFocus()
 
     def _apply_tab_order(self):

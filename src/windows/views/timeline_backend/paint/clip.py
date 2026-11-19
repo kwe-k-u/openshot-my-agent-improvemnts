@@ -564,6 +564,21 @@ class ClipPainter(ItemHeaderMixin, BasePainter):
             return True
         return False
 
+    def clip_kind(self, clip):
+        """"video", "audio", "image" or "title" - picks the clip's colour in the timeline."""
+        if not clip:
+            return "video"
+        data = clip.data if isinstance(clip.data, dict) else {}
+        reader = data.get("reader") if isinstance(data.get("reader"), dict) else {}
+        path = str(reader.get("path") or data.get("path") or "").lower()
+        if isinstance(data.get("direct_text"), dict) or path.endswith(".svg") or "title" in str(reader.get("type", "")).lower():
+            return "title"
+        if self._clip_is_audio_media(clip) or self._clip_is_audio_only(clip):
+            return "audio"
+        if self._has_static_image(clip):
+            return "image"
+        return "video"
+
     def _clip_is_audio_media(self, clip):
         """Best-effort audio media detection resilient to reader metadata quirks."""
         if not clip:
@@ -944,7 +959,9 @@ class ClipPainter(ItemHeaderMixin, BasePainter):
         text_entry = None
         pending_thumbs = False
         if not tiny:
+            self._fill_kind = self.clip_kind(clip)
             self._fill_clip_background(painter, inner_rect, segment_info)
+            self._fill_kind = None
             icon_entries, pending_thumbs, text_entry = self._draw_clip_contents(
                 painter, clip, inner_rect, segment_info
             )
@@ -1057,6 +1074,10 @@ class ClipPainter(ItemHeaderMixin, BasePainter):
 
         bg = self.w.theme.clip.background
         bg2 = self.w.theme.clip.background2
+        kind_colors = getattr(self.w.theme, "kind_colors", None)
+        kind = getattr(self, "_fill_kind", None)
+        if kind_colors and kind in kind_colors:
+            bg, bg2 = QColor(kind_colors[kind][1]), QColor()
         if getattr(self.w, "thumbnail_style", "entire") == "entire":
             override = getattr(self.w.theme.clip, "full_thumbnail_background", QColor())
             if override.isValid():
@@ -2099,6 +2120,12 @@ class ClipPainter(ItemHeaderMixin, BasePainter):
         includes_end = (full_rect.right() - segment_rect.right()) <= 0.5
 
         border_pen = pen if isinstance(pen, QPen) else (self.sel_pen if selected else self.clip_pen)
+        kind_colors = getattr(self.w.theme, "kind_colors", None)
+        if kind_colors and not selected and not isinstance(pen, QPen):
+            kind = self.clip_kind(clip)
+            if kind in kind_colors:
+                border_pen = QPen(self.clip_pen)
+                border_pen.setColor(QColor(kind_colors[kind][0]))
         self._stroke_visible_border(
             painter,
             segment_rect,

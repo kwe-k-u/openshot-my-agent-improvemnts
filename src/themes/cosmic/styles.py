@@ -102,3 +102,28 @@ class CosmicDuskTimelineTheme(HumanityDarkTimelineTheme):
 
         self.keyframe_toggle_off_icon = self.track_keyframe_panel_disabled_icon
         self.keyframe_toggle_on_icon  = self.track_keyframe_panel_enabled_icon
+
+        # Design tokens (revamp): navy surfaces and per-kind clip colours
+        from .tokens import TOKENS as T
+        self.background = QColor(T["bg.sunken"])
+        self.ruler_name_background = QColor(T["bg.panel"])
+        self.scrollbar_track = QColor(T["bg.sunken"])
+        self.ruler.background = QColor(T["bg.panel"])
+        self.ruler.border_color = QColor(T["line"])
+        self.ruler.font_color = QColor(T["text.faint"])
+        self.track.background = QColor(T["bg.sunken"])
+        self.track.border_color = QColor("#172030")
+        self.track.name_background = QColor(T["bg.panel"])
+        self.track.name_border_color = QColor(T["track.video"])
+        self.track.name_border_width = 0
+        self.track.name_border_top_color = QColor("#172030")
+        self.track.name_border_bottom_color = QColor("#172030")
+        self.track.font_color = QColor(T["text"])
+        self.clip.background = QColor(T["track.video.fill"])
+        self.clip.border_color = QColor(T["track.video"])
+        self.clip.border_radius = 5
+        self.clip.shadow_blur = 0
+        self.transition.border_radius = 5
+        self.clip_selected = QColor("#FFFFFF")
+        self.kind_colors = {kind: (QColor(T["track.%s" % kind]), QColor(T["track.%s.fill" % kind]))
+                            for kind in ("video", "audio", "image", "title")}

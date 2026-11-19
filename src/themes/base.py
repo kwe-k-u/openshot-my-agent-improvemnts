@@ -305,6 +305,8 @@ QMessageBox QDialogButtonBox#qt_msgbox_buttonbox QPushButton[dialogRole="cancel"
         window = self.app.window
         if toolbar is getattr(window, "toolBar", None) and hasattr(window, "studio_toolbar_settings"):
             settings = window.studio_toolbar_settings()
+        elif toolbar is getattr(window, "videoToolbar", None) and getattr(window, "shell_viewer", None) is not None:
+            settings = window.shell_viewer.toolbar_settings(list(settings))
         elif toolbar is getattr(window, "videoToolbar", None) and hasattr(window, "actionExpandVideo"):
             settings = list(settings) + [{"widget": window.snapAnglesCheck}, {"widget": window.safeZonesButton},
                                          {"widget": window.previewQualityButton},

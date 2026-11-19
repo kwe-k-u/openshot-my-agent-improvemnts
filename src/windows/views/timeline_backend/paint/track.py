@@ -90,6 +90,7 @@ class TrackPainter(BasePainter):
         self.toggle_margin = self.w.theme.menu_margin
 
         self.toolbar_order = (
+            "visibility-toggle",
             "lock-toggle",
             "keyframe-panel",
         )
@@ -150,6 +151,25 @@ class TrackPainter(BasePainter):
                 },
             }
 
+        # Hide (video) / mute (audio) switch, drawn from the shell icon set at the lock icon's size
+        try:
+            from windows.shell import icons as shell_icons
+            reference = lock_unlocked_disabled or lock_locked_disabled or keyframe_disabled
+            size = 14
+            if reference is not None:
+                size = int(round(max(self.logical_size(reference))))
+            def _pix(name, colour):
+                return shell_icons.pixmap(name, colour, max(10, size - 2))
+            on_video, off_video = _pix("eye", "#8794A9"), _pix("eye_off", "#F4D58A")
+            on_audio, off_audio = _pix("speaker", "#8794A9"), _pix("mute", "#F4D58A")
+            toolbar["visibility-toggle"] = {
+                "disabled": on_video, "enabled": _pix("eye", "#E8EEF8"),
+                "video": {"on": on_video, "on_hover": _pix("eye", "#E8EEF8"), "off": off_video},
+                "audio": {"on": on_audio, "on_hover": _pix("speaker", "#E8EEF8"), "off": off_audio},
+            }
+        except Exception:
+            pass
+
         self.toolbar_pixmaps = toolbar
 
     def track_title_geometry(self, name_rect, track=None, *, painter=None):
@@ -168,7 +188,8 @@ class TrackPainter(BasePainter):
         border_left = float(self.name_border_width or 0.0)
         border_top = float(self.name_border_top_width or 0.0)
         border_bottom = float(self.name_border_bottom_width or 0.0)
-        available_w = max(0.0, name_rect.width() - border_left)
+        badge_w = 30.0 if getattr(self.w.theme, "kind_colors", None) else 0.0
+        available_w = max(0.0, name_rect.width() - border_left - badge_w)
         if compact and track is not None:
             buttons = self.w._track_toolbar_buttons(track, name_rect)
             if buttons:
@@ -194,7 +215,7 @@ class TrackPainter(BasePainter):
         container_w = min(pad_x + text_advance + icon_gap + icon_size + pad_x, available_w)
         container_w = max(container_h, container_w)
         container_rect = QRectF(
-            name_rect.x() + border_left,
+            name_rect.x() + border_left + badge_w,
             (name_rect.y() + (name_rect.height() - container_h) / 2.0
              if compact else name_rect.y() + border_top),
             container_w,
@@ -425,6 +446,14 @@ class TrackPainter(BasePainter):
                 else:
                     track_font.setPointSizeF(max(1.0, track_font.pointSizeF() * factor))
         painter.setFont(track_font)
+        kinds = {}
+        kind_colors = getattr(self.w.theme, "kind_colors", None)
+        if kind_colors:
+            try:
+                from windows.shell.tracks import track_kinds
+                kinds = track_kinds()
+            except Exception:
+                kinds = {}
         for _track_rect, track, name_rect in self.w.geometry.iter_tracks():
             target_font = QFont(track_font)
             if track.data['number'] == getattr(self.w, '_asset_target_layer', None):
@@ -547,6 +576,28 @@ class TrackPainter(BasePainter):
                 track,
                 painter=painter,
             )
+            kind_info = kinds.get(track.data.get("number")) if kinds else None
+            if kind_info and kind_colors:
+                kind, badge_text = kind_info[0], kind_info[1]
+                badge_colour = QColor(kind_colors.get(kind, kind_colors["video"])[0]).lighter(125)
+                if locked:
+                    badge_colour = self.dimmed_color(badge_colour)
+                centre_y = (title_rect.center().y() if not title_rect.isNull()
+                            else name_rect.y() + self.menu_margin + 10.0)
+                badge = QRectF(name_rect.x() + float(self.name_border_width or 0.0) + 6.0, centre_y - 9.0, 24.0, 18.0)
+                painter.save()
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(badge_colour)
+                painter.drawRoundedRect(badge, 4.0, 4.0)
+                badge_font = QFont(painter.font())
+                badge_font.setBold(True)
+                if badge_font.pointSizeF() > 0:
+                    badge_font.setPointSizeF(max(6.0, badge_font.pointSizeF() - 2.0))
+                painter.setFont(badge_font)
+                painter.setPen(QColor("#0B0F16"))
+                painter.drawText(badge, Qt.AlignCenter, badge_text)
+                painter.restore()
             title_w = title_rect.width() if not title_rect.isNull() else 0.0
             if not title_rect.isNull():
                 if title_elided:

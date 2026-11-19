@@ -42,6 +42,8 @@ from qt_api import (
     QIcon,
     QToolTip,
     QPixmap,
+    QColor,
+    QPen,
 )
 from qt_api import QSizePolicy, QWidget
 
@@ -1092,6 +1094,7 @@ class TimelineWidgetBase(RazorMixin, QWidget):
                 self._paint_static_layers(painter, event.rect())
 
             self.playback_cache_painter.paint(painter)
+            self._paint_play_range(painter)
             self.marker_painter.paint(painter)
             self.playhead_painter.paint(painter)
             self.ruler_painter.paint_overlay(painter)
@@ -1104,6 +1107,45 @@ class TimelineWidgetBase(RazorMixin, QWidget):
             if self._repaint_after_paint:
                 self._repaint_after_paint = False
                 QTimer.singleShot(0, self.update)
+
+    def _paint_play_range(self, painter):
+        """In / out range set from the viewer (I and O keys): shaded on the ruler, edges down the tracks."""
+        window = get_app().window
+        rng = getattr(window, "shell_play_range", None)
+        if not rng or getattr(self, "snapshot_mode", False):
+            return
+        try:
+            fps = get_app().project.get("fps")
+            fps_float = float(fps["num"]) / float(fps["den"] or 1)
+        except Exception:
+            return
+        pps = float(getattr(self, "pixels_per_second", 0) or 0)
+        if pps <= 0 or fps_float <= 0:
+            return
+        offset = float(getattr(self, "h_scroll_offset", 0.0) or 0.0)
+        left_edge = float(self.track_name_width)
+        def x_for(frame):
+            return left_edge + ((max(1, int(frame)) - 1) / fps_float) * pps - offset
+        in_frame, out_frame = rng
+        x1 = x_for(in_frame) if in_frame else left_edge
+        x2 = x_for(out_frame) if out_frame else float(self.width())
+        if x2 < left_edge or x1 > self.width():
+            return
+        x1c, x2c = max(left_edge, x1), min(float(self.width()), x2)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        accent = QColor("#4C94FF")
+        band = QColor(accent)
+        band.setAlpha(80)
+        painter.fillRect(QRectF(x1c, 0, max(0.0, x2c - x1c), self.ruler_height), band)
+        edge = QColor(accent)
+        edge.setAlpha(150)
+        painter.setPen(QPen(edge, 1))
+        for x, shown in ((x1, bool(in_frame)), (x2, bool(out_frame))):
+            if shown and left_edge <= x <= self.width():
+                painter.drawLine(QPointF(x, 0), QPointF(x, self.height()))
+                painter.fillRect(QRectF(x - 1, 0, 2, self.ruler_height), accent)
+        painter.restore()
 
     def _paint_static_layers(self, painter, rect):
         """Everything that doesn't move with the playhead."""

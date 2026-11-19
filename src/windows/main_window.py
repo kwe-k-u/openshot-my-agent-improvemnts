@@ -5923,13 +5923,21 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             else:
                 required_state = "system"
 
+            # The new shell shows tab groups without the extra grip / float / close row
+            if getattr(self, "shell", None) is not None and required_state.startswith("tabbed:"):
+                required_state = "shell-tabbed"
+            if getattr(self, "shell", None) is not None and dock_widget is getattr(self, "dockVideo", None) \
+                    and not dock_widget.isFloating():
+                required_state = "shell-video"
             if getattr(dock_widget, "_titlebar_state", None) == required_state:
                 continue
 
             dock_widget._titlebar_state = required_state
 
-            if required_state == "timeline":
+            if required_state in ("timeline", "shell-tabbed"):
                 dock_widget.setTitleBarWidget(QWidget())
+            elif required_state == "shell-video":
+                dock_widget.setTitleBarWidget(self.shell.viewer.header)
             elif required_state.startswith("tabbed:"):
                 dock_widget.setTitleBarWidget(
                     HiddenTitleBar(dock_widget, "", show_buttons=show_titlebar_buttons))
@@ -6482,6 +6490,10 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         from windows.feedback import FeedbackController
         self.feedback_controller = FeedbackController(self, s, _, preview=info.FEEDBACK_PREVIEW)
         self.initShortcuts()
+
+        # New editor shell: top bar with workspaces, library rail, inspector tabs, command palette
+        from windows import shell as editor_shell
+        editor_shell.install(self)
 
         # Apply accessibility-friendly tab order after layout settles
         QTimer.singleShot(

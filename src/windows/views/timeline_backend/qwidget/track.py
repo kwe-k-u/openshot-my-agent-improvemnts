@@ -236,6 +236,17 @@ class TrackInteractionMixin:
             pix = variant.get(state) or variant.get("enabled") or variant.get("disabled")
             return pix
 
+        if key == "visibility-toggle":
+            try:
+                from windows.shell.tracks import track_kinds
+                kind, _label, off = track_kinds().get(getattr(track, "data", {}).get("number"), ("video", "", False))
+            except Exception:
+                kind, off = "video", False
+            variant = pixmaps.get(kind) or {}
+            if off:
+                return variant.get("off") or pixmaps.get("disabled")
+            return (variant.get("on_hover") if (hovered or pressed) else variant.get("on")) or pixmaps.get("disabled")
+
         if key == "keyframe-panel":
             track_num = button.get("track_num")
             enabled = bool(self._track_panel_enabled.get(track_num, False))
@@ -286,6 +297,17 @@ class TrackInteractionMixin:
             return
 
         if not self.win:
+            return
+
+        if key == "visibility-toggle" and track_id:
+            try:
+                from windows.shell.tracks import track_kinds, toggle
+                kind = track_kinds().get(getattr(track, "data", {}).get("number"), ("video", "", False))[0]
+                toggle(track_id, kind)
+            except Exception:
+                pass
+            self.geometry.mark_dirty()
+            self.update()
             return
 
         if key == "lock-toggle" and track_id:

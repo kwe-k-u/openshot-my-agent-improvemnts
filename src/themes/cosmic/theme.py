@@ -1088,6 +1088,9 @@ QMessageBox QPushButton[dialogRole="destructive"] {{
     border: 1px solid #df5361;
 }}
         """ + self.style_sheet.replace("{PATH}", f"{path_unix_slashes}/")
+        # Design tokens: swap the old hard-coded colours for token colours, then add the shell rules
+        from . import tokens
+        self.style_sheet = tokens.remap_css(self.style_sheet)
 
     def apply_theme(self):
         super().apply_theme()
@@ -1102,13 +1105,12 @@ QMessageBox QPushButton[dialogRole="destructive"] {{
 
         log.info("Setting Fusion dark palette")
         self.app.setStyle(QStyleFactory.create("Fusion"))
-        dark_palette = ui_util.make_dark_palette(self.app.palette())
-        self.app.setPalette(dark_palette)
+        from . import tokens
+        self.app.setPalette(tokens.build_palette(ui_util.make_dark_palette(self.app.palette())))
 
         # Set font for all widgets
-        font = QFont("Ubuntu")
-        font.setPointSizeF(8)
-        self.app.setFont(font)
+        tokens.load_bundled_fonts()
+        self.app.setFont(tokens.ui_font())
 
         # Move tabs to top (all dock areas, since restoreState() does not persist tab positions)
         for area in (Qt.TopDockWidgetArea, Qt.BottomDockWidgetArea,
@@ -1120,7 +1122,7 @@ QMessageBox QPushButton[dialogRole="destructive"] {{
         self.set_dock_margins([0, 0, 0, 0], [0, 10, 0, 0], "dockTimelineContents")
 
         # Apply new stylesheet
-        self.app.setStyleSheet(self.compose_stylesheet())
+        self.app.setStyleSheet(self.compose_stylesheet() + tokens.extra_qss())
 
         # Create a transparent spacer widget
         spacer = QWidget(self.app.window)

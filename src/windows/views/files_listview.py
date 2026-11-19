@@ -32,7 +32,7 @@ import uuid
 from qt_api import QSize, Qt, QPoint
 from qt_api import clear_override_cursor
 from qt_api import modifiers_has
-from qt_api import QDrag, QCursor, QPixmap, QPainter, QIcon, QColor, QFontMetrics
+from qt_api import QDrag, QCursor, QPixmap, QPainter, QIcon, QColor, QFontMetrics, QFont, QPen, QRectF
 from qt_api import (
     QListView, QAbstractItemView, QItemSelectionModel,
     QStyledItemDelegate, QStyleOptionViewItem, QStyle,
@@ -89,6 +89,7 @@ class FilesListProgressDelegate(QStyledItemDelegate):
         paint_media_overlay(painter, deco_rect, media_type)
 
         file_id = source_index.sibling(source_index.row(), 5).data(Qt.DisplayRole)
+        self._paint_card_info(painter, deco_rect, file_id, media_type)
         queue = getattr(self.view.win, "generation_queue", None)
         generation_badge = None
         if file_id and queue:
@@ -114,6 +115,54 @@ class FilesListProgressDelegate(QStyledItemDelegate):
 
         self._paint_progress_bar(painter, deco_rect, generation_badge, QColor("#53A0ED"), 0)
         self._paint_progress_bar(painter, deco_rect, proxy_badge, QColor("#3AA1FF"), 1)
+
+    def _used_file_ids(self):
+        """File ids that have a clip on the timeline (refreshed at most once a second)."""
+        import time
+        now = time.monotonic()
+        cache = getattr(self, "_used_cache", None)
+        if cache is None or now - cache[0] > 1.0:
+            try:
+                from classes.app import get_app
+                ids = {clip.get("file_id") for clip in (get_app().project.get("clips") or [])}
+            except Exception:
+                ids = set()
+            cache = (now, ids)
+            self._used_cache = cache
+        return cache[1]
+
+    def _paint_card_info(self, painter, deco_rect, file_id, media_type):
+        """Duration badge (bottom right) and a green dot when the file is already on the timeline."""
+        if not file_id or _is_generation_placeholder(file_id):
+            return
+        file_obj = File.get(id=file_id)
+        data = file_obj.data if file_obj else {}
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        if str(media_type) in ("video", "audio"):
+            try:
+                seconds = float(data.get("duration") or 0.0)
+            except (TypeError, ValueError):
+                seconds = 0.0
+            if seconds > 0:
+                text = "%d:%02d" % (int(seconds) // 60, int(seconds) % 60) if seconds < 3600 else                     "%d:%02d:%02d" % (int(seconds) // 3600, (int(seconds) // 60) % 60, int(seconds) % 60)
+                font = QFont(painter.font())
+                font.setPointSizeF(max(6.5, font.pointSizeF() - 1.5))
+                painter.setFont(font)
+                fm = QFontMetrics(font)
+                w = font_metrics_horizontal_advance(fm, text) + 8
+                h = fm.height() + 2
+                badge = QRectF(deco_rect.right() - w - 3, deco_rect.bottom() - h - 3, w, h)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(8, 11, 17, 210))
+                painter.drawRoundedRect(badge, 4, 4)
+                painter.setPen(QColor("#E8EEF8"))
+                painter.drawText(badge, Qt.AlignCenter, text)
+        if file_id in self._used_file_ids():
+            painter.setPen(QPen(QColor(8, 11, 17, 180), 2))
+            painter.setBrush(QColor("#6FD3A0"))
+            painter.drawEllipse(QRectF(deco_rect.left() + 5, deco_rect.top() + 5, 8, 8))
+        painter.restore()
 
     def _paint_progress_bar(self, painter, deco_rect, badge, fill_color, stack_index):
         if not badge:

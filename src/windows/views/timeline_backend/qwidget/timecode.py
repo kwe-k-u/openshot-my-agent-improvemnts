@@ -106,7 +106,7 @@ class TimecodeLineEdit(QLineEdit):
         if fps:
             seconds = max(0.0, (max(1, int(frame)) - 1) / fps)
         tt = secondsToTime(seconds, self._fps_num, self._fps_den)
-        return "%s:%s:%s,%s" % (tt["hour"], tt["min"], tt["sec"], tt["frame"])
+        return "%s:%s:%s:%s" % (tt["hour"], tt["min"], tt["sec"], tt["frame"])
 
     def parse_text(self, text=None):
         raw = (self.text() if text is None else text).strip()

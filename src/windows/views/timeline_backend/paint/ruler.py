@@ -92,7 +92,7 @@ class RulerPainter(BasePainter):
             fps_info["num"],
             fps_info["den"],
         )
-        return f"{tt['hour']}:{tt['min']}:{tt['sec']},{tt['frame']}"
+        return f"{tt['hour']}:{tt['min']}:{tt['sec']}:{tt['frame']}"
 
     def _draw_time_panel(self, painter: QPainter, label: str = None):
         left_rect = QRectF(0, 0, self.w.track_name_width, self.w.ruler_height)
@@ -213,7 +213,7 @@ class RulerPainter(BasePainter):
             ):
                 tt = secondsToTime(t, fps_info["num"], fps_info["den"])
                 if frame == 0:
-                    lbl = f"{int(tt['min'])}:{tt['sec']}"
+                    lbl = f"{tt['hour']}:{tt['min']}:{tt['sec']}"
                     text_w = _text_width(tick_metrics, lbl)
                     text_rect = QRectF(
                         x + 2,
@@ -225,7 +225,7 @@ class RulerPainter(BasePainter):
                 else:
                     lbl = f"{tt['hour']}:{tt['min']}:{tt['sec']}"
                     if fpt < round(fps_float):
-                        lbl += f",{tt['frame']}"
+                        lbl += f":{tt['frame']}"
                     text_w = _text_width(tick_metrics, lbl)
                     text_rect = QRectF(
                         x - text_w / 2,
