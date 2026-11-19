@@ -54,6 +54,7 @@ void EffectBase::InitEffectInfo()
 	ParentClip(NULL);
 	parentEffect = NULL;
 	mask_invert = false;
+	enabled = true;
 	mask_reader = NULL;
 	mask_source_id = "";
 	mask_time_mode = MASK_TIME_SOURCE_FPS;
@@ -117,6 +118,7 @@ Json::Value EffectBase::JsonValue() const {
 	root["apply_before_clip"] = info.apply_before_clip;
 	root["order"] = Order();
 	root["mask_invert"] = mask_invert;
+	root["enabled"] = enabled;
 	root["mask_source_id"] = mask_source_id;
 	root["mask_time_mode"] = mask_time_mode;
 	root["mask_loop_mode"] = mask_loop_mode;
@@ -190,6 +192,8 @@ void EffectBase::SetJsonValue(Json::Value root) {
 
 	if (!my_root["mask_invert"].isNull())
 		mask_invert = my_root["mask_invert"].asBool();
+	if (!my_root["enabled"].isNull())
+		enabled = my_root["enabled"].asBool();
 	if (!my_root["mask_source_id"].isNull())
 		MaskSourceId(my_root["mask_source_id"].asString());
 	if (!my_root["mask_time_mode"].isNull()) {
@@ -649,6 +653,10 @@ void EffectBase::BlendWithMask(std::shared_ptr<QImage> original_image, std::shar
 }
 
 std::shared_ptr<openshot::Frame> EffectBase::ProcessFrame(std::shared_ptr<openshot::Frame> frame, int64_t frame_number) {
+	// A disabled effect is bypassed entirely (no processing, no mask)
+	if (!enabled)
+		return frame;
+
 	// Audio-only effects skip common mask handling.
 	if (!info.has_video || (!mask_reader && mask_source_id.empty()))
 		return GetFrame(frame, frame_number);

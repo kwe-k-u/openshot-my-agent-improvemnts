@@ -113,6 +113,7 @@ namespace openshot
 		/// Information about the current effect
 		EffectInfoStruct info;
 		bool mask_invert = false; ///< Invert grayscale mask values before blending.
+		bool enabled = true; ///< When false the effect is bypassed (the frame passes through untouched).
 
 		enum MaskTimeMode {
 			MASK_TIME_TIMELINE = 0,
