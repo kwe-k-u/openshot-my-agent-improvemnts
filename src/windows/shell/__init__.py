@@ -69,6 +69,33 @@ class Shell(QObject):
         for dock in self.rail.docks():
             dock.visibilityChanged.connect(lambda *_a: QTimer.singleShot(0, self.rail.sync))
 
+        # Audio Levels opened next to the inspector tabs gets a short strip, not half the column
+        levels = getattr(window, "dockAudio", None)
+        if levels is not None:
+            levels.visibilityChanged.connect(lambda visible: visible and QTimer.singleShot(0, self._fit_levels))
+
+        # Remember finished projects (exported / sent) so startup can reopen an unfinished one
+        try:
+            from classes import smart_startup
+            smart_startup.install(window)
+        except Exception:    # pylint: disable=broad-except
+            log.error("Smart startup could not start", exc_info=True)
+
+    def _fit_levels(self):
+        w = self.window
+        levels = getattr(w, "dockAudio", None)
+        if levels is None or levels.isFloating() or not levels.isVisible():
+            return
+        if w.dockWidgetArea(levels) != Qt.RightDockWidgetArea:
+            return
+        tabbed = w.tabifiedDockWidgets(levels)
+        if any(d.isVisible() for d in tabbed):
+            return
+        try:
+            w.resizeDocks([levels], [170], Qt.Vertical)
+        except Exception:    # pylint: disable=broad-except
+            log.debug("Could not size the Audio Levels panel", exc_info=True)
+
     # ------------------------------------------------------------------ setup helpers
     def _rename_docks(self):
         _ = get_app()._tr

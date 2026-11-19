@@ -203,3 +203,8 @@ def install(dialog):
         dialog.resize(max(dialog.width(), 1040), max(dialog.height(), 720))
     except Exception:    # pylint: disable=broad-except
         log.error("Could not add the export sidebar", exc_info=True)
+    try:
+        from classes import smart_startup
+        smart_startup.watch_export(dialog)
+    except Exception:    # pylint: disable=broad-except
+        log.error("Could not watch the export for smart startup", exc_info=True)

@@ -336,6 +336,11 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             msg.exec_()
 
         else:
+            # Smart startup: reopen the last project when it was never exported or sent (classes/smart_startup.py)
+            from classes import smart_startup
+            if smart_startup.reopen_unfinished(self):
+                return
+
             # No backup project found
             # Load a blank project (to propagate the default settings)
             get_app().project.load("")

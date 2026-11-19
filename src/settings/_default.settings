@@ -9,6 +9,13 @@
     "restart": true
   },
   {
+    "value": true,
+    "title": "Reopen an unfinished project on startup",
+    "type": "bool",
+    "category": "General",
+    "setting": "reopen-unfinished-project"
+  },
+  {
     "value": "Cosmic Dusk",
     "title": "Default Theme",
     "category": "General",

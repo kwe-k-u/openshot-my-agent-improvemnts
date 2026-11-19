@@ -95,9 +95,19 @@ class AudioPanel(QtWidgets.QWidget):
         self.tabs = QtWidgets.QTabWidget()
         outer.addWidget(self.tabs, 1)
         outer.addWidget(self.status)
-        self.tabs.addTab(self._captions_page(), "Captions")
-        self.tabs.addTab(self._clean_page(), "Clean-up")
-        self.tabs.addTab(self._rhythm_page(), "Beat && silence")
+        # Each page scrolls, so the panel can get short (e.g. with Audio Levels below it) without overlapping
+        self.tabs.addTab(self._scrolling(self._captions_page()), "Captions")
+        self.tabs.addTab(self._scrolling(self._clean_page()), "Clean-up")
+        self.tabs.addTab(self._scrolling(self._rhythm_page()), "Beat && silence")
+
+    @staticmethod
+    def _scrolling(page):
+        area = QtWidgets.QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QtWidgets.QFrame.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        area.setWidget(page)
+        return area
 
     # ---------------------------------------------------------------- pages
     def _captions_page(self):
@@ -122,7 +132,14 @@ class AudioPanel(QtWidgets.QWidget):
         note.setWordWrap(True)
         form.addRow("Speech model", self.model_combo)
         form.addRow("Language", self.language_combo)
-        form.addRow("Caption style", self.style_combo)
+        self.style_combo.currentIndexChanged.connect(self._style_picked)
+        edit_styles = QtWidgets.QPushButton("Edit...")
+        edit_styles.setToolTip("Change caption styles or make your own: font, colours, outline, box, size and position")
+        edit_styles.clicked.connect(self.edit_styles)
+        style_row = QtWidgets.QHBoxLayout()
+        style_row.addWidget(self.style_combo, 1)
+        style_row.addWidget(edit_styles)
+        form.addRow("Caption style", style_row)
         form.addRow("Words per line", self.words_spin)
         form.addRow(self.replace_check)
         form.addRow(create)
@@ -250,11 +267,39 @@ class AudioPanel(QtWidgets.QWidget):
     def styles(self):
         if self.style_combo.count():
             return
-        for p in TEXT_PRESETS:
-            self.style_combo.addItem(p["name"], p["id"])
-        for e in self.templates.entries("text"):
-            self.style_combo.addItem(e["name"] + " *", e["id"])
-        self.style_combo.setCurrentIndex(max(0, self.style_combo.findData("builtin:tt-classic")))
+        self.reload_styles()
+
+    def reload_styles(self):
+        """Fill the style list: caption styles, your styles, then the picture editor's text styles."""
+        from classes import caption_styles
+        self.style_combo.blockSignals(True)
+        try:
+            self.style_combo.clear()
+            last_group = None
+            for entry in caption_styles.all_styles():
+                if last_group is not None and entry["group"] != last_group:
+                    self.style_combo.insertSeparator(self.style_combo.count())
+                last_group = entry["group"]
+                self.style_combo.addItem(entry["name"], entry["id"])
+            index = self.style_combo.findData(caption_styles.selected_id())
+            if index < 0:
+                index = self.style_combo.findData(caption_styles.DEFAULT_ID)
+            self.style_combo.setCurrentIndex(max(0, index))
+        finally:
+            self.style_combo.blockSignals(False)
+
+    def _style_picked(self, _index):
+        from classes import caption_styles
+        style_id = self.style_combo.currentData()
+        if style_id:
+            caption_styles.set_selected(style_id)
+
+    def edit_styles(self):
+        from windows.caption_style_editor import CaptionStyleEditor
+        self.styles()
+        dialog = CaptionStyleEditor(self, self.window)
+        dialog.exec_()
+        self.reload_styles()
 
     def source_clips(self):
         """Clip data dicts of the chosen source, in timeline order."""
@@ -357,12 +402,10 @@ class AudioPanel(QtWidgets.QWidget):
         self.run("Listening to %d clip(s)... this takes a little under half the audio length." % len(jobs), work, self.add_caption_clips)
 
     def selected_style(self):
-        tid = self.style_combo.currentData()
-        for p in TEXT_PRESETS:
-            if p["id"] == tid:
-                return p["style"]
-        entry = self.templates.get("text", tid)
-        return entry["style"] if entry else TEXT_PRESETS[0]["style"]
+        """The chosen caption style (see classes/caption_styles.py)."""
+        from classes import caption_styles
+        self.styles()
+        return caption_styles.get(self.style_combo.currentData() or caption_styles.selected_id())["style"]
 
     def add_caption_clips(self, phrases):
         if not phrases:
@@ -376,13 +419,13 @@ class AudioPanel(QtWidgets.QWidget):
             if self.replace_check.isChecked():
                 for clip in Clip.filter(layer=layer):
                     clip.delete()
+            from classes import caption_styles
             for start, end, text in sorted(phrases):
-                style = native_caption_style(preset, width, height, text)
+                style = caption_styles.native_style(preset, width, height, text)
                 data = new_text_clip(style, info.TITLE_PATH, start, layer, end - start)
                 data["id"] = project.generate_id()
                 data["caption"] = True
-                data["gravity"] = openshot.GRAVITY_BOTTOM
-                data["location_y"]["Points"][0]["co"]["Y"] = -0.28
+                caption_styles.place(data, preset)
                 asset = save_text_asset(data["direct_text"])
                 data["file_id"] = asset.id
                 data["reader"] = copy.deepcopy(asset.data)
@@ -397,20 +440,30 @@ class AudioPanel(QtWidgets.QWidget):
         if not clips:
             self.say("There are no captions yet.")
             return
+        from classes import caption_styles
         project = get_app().project
         width, height = int(project.get("width")), int(project.get("height"))
         preset = self.selected_style()
+        clip_ids = [clip.id for clip in clips]
+        done_assets = set()
         with self._Transaction():
             for clip in clips:
-                asset = File.get(id=clip.data.get("file_id"))
-                if asset is None or not asset.data.get("direct_text"):
+                asset_id = clip.data.get("file_id")
+                asset = File.get(id=asset_id)
+                if asset is None or not asset.data.get("direct_text") or asset_id in done_assets:
                     continue
+                done_assets.add(asset_id)
                 style = copy.deepcopy(asset.data["direct_text"])
-                new = native_caption_style(preset, width, height, style.get("text", ""))
-                for key in ("font_family", "font_bold", "font_italic", "color", "stroke_width", "stroke", "background",
-                            "background_corner", "font_size"):
+                new = caption_styles.native_style(preset, width, height, caption_styles.caption_words(style))
+                for key in caption_styles.RESTYLE_KEYS + ("text", "caption_text"):
                     style[key] = new[key]
                 save_text_asset(style, asset.id)
+            # Then move every caption to where the style puts captions
+            for clip_id in clip_ids:
+                clip = Clip.get(id=clip_id)
+                if clip is not None:
+                    data = caption_styles.place(copy.deepcopy(clip.data), preset)
+                    self.window.timeline.update_clip_data(data, only_basic_props=False, ignore_reader=True)
         self.say("Restyled %d captions." % len(clips))
 
     # ---------------------------------------------------------------- clean-up
