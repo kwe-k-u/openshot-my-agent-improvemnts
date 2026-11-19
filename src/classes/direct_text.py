@@ -318,6 +318,40 @@ def save_text_asset(style, file_id=None):
     return asset
 
 
+CAPTIONS_FOLDER = "Captions"
+
+
+def mark_caption_asset(asset):
+    """Tag a text source as a caption and keep it in the Captions folder of Project Files."""
+    data = asset.data
+    if data.get("caption") and data.get("folder") == CAPTIONS_FOLDER:
+        return
+    data["caption"] = True
+    data["folder"] = CAPTIONS_FOLDER
+    asset.save()
+
+
+def caption_file_ids():
+    """Ids of the text sources that are captions: tagged ones, and (for projects made before captions were tagged)
+    the sources of caption clips."""
+    from classes.query import File, Clip
+    found = {f.id for f in File.filter() if f.data.get("caption")}
+    found.update(c.data.get("file_id") for c in Clip.filter() if c.data.get("caption") and c.data.get("file_id"))
+    return found
+
+
+def remove_unused_caption_assets(file_ids):
+    """Delete caption sources that no clip uses any more (after captions were replaced)."""
+    from classes.query import File, Clip
+    used = {c.data.get("file_id") for c in Clip.filter()}
+    for file_id in file_ids:
+        if not file_id or file_id in used:
+            continue
+        asset = File.get(id=file_id)
+        if asset is not None and asset.data.get("direct_text"):
+            asset.delete()
+
+
 def save_clip_data(data):
     """Save a whole clip record through the timeline, or directly without an editor window."""
     from classes.query import Clip

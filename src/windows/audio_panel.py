@@ -19,7 +19,8 @@ from qt_api import QtCore, QtGui, QtWidgets, QPointF, pyqtSignal
 
 from classes import audio_tools, info
 from classes.app import get_app
-from classes.direct_text import default_text, new_text_clip, save_text_asset
+from classes.direct_text import (default_text, mark_caption_asset, new_text_clip, remove_unused_caption_assets,
+                                 save_text_asset)
 from classes.logger import log
 from classes.query import Clip, File, Marker, Track
 from windows.thumbnail_editor import TEXT_PRESETS, TemplateStore, load_brand_fonts
@@ -417,8 +418,11 @@ class AudioPanel(QtWidgets.QWidget):
         preset = self.selected_style()
         with self._Transaction():
             if self.replace_check.isChecked():
+                replaced = set()
                 for clip in Clip.filter(layer=layer):
+                    replaced.add(clip.data.get("file_id"))
                     clip.delete()
+                remove_unused_caption_assets(replaced)
             from classes import caption_styles
             for start, end, text in sorted(phrases):
                 style = caption_styles.native_style(preset, width, height, text)
@@ -427,6 +431,7 @@ class AudioPanel(QtWidgets.QWidget):
                 data["caption"] = True
                 caption_styles.place(data, preset)
                 asset = save_text_asset(data["direct_text"])
+                mark_caption_asset(asset)
                 data["file_id"] = asset.id
                 data["reader"] = copy.deepcopy(asset.data)
                 self.window.timeline.update_clip_data(data, only_basic_props=False, ignore_reader=False)

@@ -111,6 +111,11 @@ class SingleColumnProxyModel(QSortFilterProxyModel):
         return super().data(index, role)
 
 
+def _checked(window, name):
+    action = getattr(window, name, None)
+    return bool(action is not None and action.isChecked())
+
+
 class FileFilterProxyModel(QSortFilterProxyModel):
     """Proxy class used for sorting and filtering model data"""
 
@@ -193,13 +198,42 @@ class FileFilterProxyModel(QSortFilterProxyModel):
             return ""
         return super().data(index, role)
 
+    _caption_cache = (0.0, frozenset())
+
+    def _asset_kind(self, file_id):
+        """"caption", "text" or None (a media file)."""
+        import time
+        file = File.get(id=file_id) if file_id else None
+        if file is None or not file.data.get("direct_text"):
+            return None
+        stamp, ids = FileFilterProxyModel._caption_cache
+        if time.monotonic() - stamp > 0.5:
+            from classes.direct_text import caption_file_ids
+            ids = frozenset(caption_file_ids())
+            FileFilterProxyModel._caption_cache = (time.monotonic(), ids)
+        return "caption" if file_id in ids else "text"
+
     def filterAcceptsRow(self, sourceRow, sourceParent):
         """Filter for text"""
         from qt_api import isdeleted, get_proxy_filter_regex, regex_is_empty, regex_matches
-        files_filter = get_app().window.filesFilter
+        window = get_app().window
+        files_filter = window.filesFilter
         filter_text = "" if isdeleted(files_filter) else files_filter.text()
+        show_text = _checked(window, "actionFilesShowText")
+        show_captions = _checked(window, "actionFilesShowCaptions")
+        if show_text or show_captions or window.actionFilesShowImage.isChecked():
+            id_index = self.sourceModel().index(sourceRow, 5, sourceParent)
+            kind = self._asset_kind(self.sourceModel().data(id_index))
+            # Text and Captions are tabs of their own: they gather those assets from every folder.
+            if show_text or show_captions:
+                if kind != ("caption" if show_captions else "text"):
+                    return False
+                if not filter_text:
+                    return True
+            elif kind is not None:    # the Image tab shows pictures, not text
+                return False
         # Only the files in the folder being viewed (a text search looks in every folder)
-        if not filter_text:
+        if not filter_text and not (show_text or show_captions):
             bar = getattr(get_app().window, "file_folders", None)
             if bar is not None:
                 id_index = self.sourceModel().index(sourceRow, 5, sourceParent)
@@ -225,7 +259,7 @@ class FileFilterProxyModel(QSortFilterProxyModel):
                 get_app().window.actionFilesShowVideo.isChecked() and media_type != "video",
                 get_app().window.actionFilesShowAudio.isChecked() and media_type != "audio",
                 get_app().window.actionFilesShowImage.isChecked() and media_type != "image",
-            ]):
+            ]) and not (show_text or show_captions):
                 return False
 
             # Match against regex pattern
