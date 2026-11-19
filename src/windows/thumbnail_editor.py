@@ -3420,13 +3420,22 @@ class ThumbnailEditor(QtWidgets.QWidget):
             self, "Save template", "Template name", text="My template %d" % (len(self.templates.entries("canvas")) + 1))
         if not ok or not name.strip():
             return
+        self.save_canvas_template_as(name)
+
+    def save_canvas_template_as(self, name, replace=False):
+        """Save the current page as a canvas template without asking; replace=True overwrites one of the same name."""
+        name = name.strip()
+        if replace:
+            for entry in [e for e in self.templates.entries("canvas") if e.get("name") == name]:
+                self.templates.delete("canvas", entry["id"])
         buffer = QtCore.QBuffer()
         buffer.open(QtCore.QIODevice.WriteOnly)
         render_scene(self.scene, 200.0 / max(self.width_px, self.height_px)).save(buffer, "PNG")
-        self.templates.add("canvas", {"name": name.strip(), "w": self.width_px, "h": self.height_px,
-                                      "page": self._template_page(),
-                                      "thumb": base64.b64encode(bytes(buffer.data())).decode("ascii")})
+        tid = self.templates.add("canvas", {"name": name, "w": self.width_px, "h": self.height_px,
+                                            "page": self._template_page(),
+                                            "thumb": base64.b64encode(bytes(buffer.data())).decode("ascii")})
         self.refresh_templates()
+        return tid
 
     def apply_canvas_template(self, tid):
         """Replace this page with a template; photos already on the page move into its empty slots."""
