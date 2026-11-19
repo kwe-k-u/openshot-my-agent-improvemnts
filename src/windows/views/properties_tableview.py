@@ -790,6 +790,9 @@ class PropertiesTableView(QTableView):
 
     def property_model_refreshed(self):
         """Rebind editor sessions after property rows are rebuilt by undo/redo or selection changes."""
+        inspector = getattr(self, "inspector_panel", None)
+        if inspector is not None:
+            inspector.on_model_refreshed()
         if not hasattr(self, "color_grade_wheels_panel"):
             return
         session = self.live_property_session or {}

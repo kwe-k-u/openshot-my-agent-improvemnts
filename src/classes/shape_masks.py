@@ -137,3 +137,89 @@ def reader_json(path):
     """The mask reader record the effects expect for a picture file."""
     import openshot
     return json.loads(openshot.Clip(path).Json())["reader"]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Drawn masks: any number of squares (rectangles) and pen shapes, in 0..1 picture coordinates, joined together.
+# ---------------------------------------------------------------------------------------------------------------
+SHAPES_MAX_SIDE = 960
+
+
+def smooth_closed_path(points):
+    """A smooth closed curve through the points (Catmull-Rom turned into cubic curves)."""
+    path = QtGui.QPainterPath()
+    count = len(points)
+    if count < 3:
+        return path
+    path.moveTo(points[0])
+    for i in range(count):
+        p0, p1 = points[(i - 1) % count], points[i]
+        p2, p3 = points[(i + 1) % count], points[(i + 2) % count]
+        c1 = QtCore.QPointF(p1.x() + (p2.x() - p0.x()) / 6.0, p1.y() + (p2.y() - p0.y()) / 6.0)
+        c2 = QtCore.QPointF(p2.x() - (p3.x() - p1.x()) / 6.0, p2.y() - (p3.y() - p1.y()) / 6.0)
+        path.cubicTo(c1, c2, p2)
+    path.closeSubpath()
+    return path
+
+
+def shape_path(shape, width, height):
+    """One drawn shape as a QPainterPath in pixel coordinates of a width x height picture."""
+    path = QtGui.QPainterPath()
+    kind = (shape or {}).get("type")
+    if kind == "rect":
+        x, y = float(shape.get("x", 0.0)) * width, float(shape.get("y", 0.0)) * height
+        w, h = float(shape.get("w", 0.0)) * width, float(shape.get("h", 0.0)) * height
+        radius = min(abs(w), abs(h)) / 2.0 * float(shape.get("corner", 0)) / 100.0
+        path.addRoundedRect(QtCore.QRectF(x, y, w, h).normalized(), radius, radius)
+    elif kind == "pen":
+        points = [QtCore.QPointF(float(px) * width, float(py) * height) for px, py in shape.get("points", [])]
+        if len(points) >= 3:
+            if shape.get("smooth"):
+                path = smooth_closed_path(points)
+            else:
+                path.addPolygon(QtGui.QPolygonF(points))
+                path.closeSubpath()
+    return path
+
+
+def shapes_image(shapes, feather, invert, width, height):
+    """Grayscale picture: white inside the drawn shapes (black when inverted), soft edges by `feather` (0..100)."""
+    scale = min(1.0, SHAPES_MAX_SIDE / float(max(width, 1)))
+    w, h = max(16, int(width * scale)), max(16, int(height * scale))
+    image = QtGui.QImage(w, h, QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("black"))
+    painter = QtGui.QPainter(image)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    painter.setPen(QtCore.Qt.NoPen)
+    painter.setBrush(QtGui.QColor("white"))
+    for shape in shapes or []:
+        painter.drawPath(shape_path(shape, w, h))
+    painter.end()
+    feather = max(0.0, min(100.0, float(feather or 0)))
+    if feather > 0:
+        image = _soften(image, feather * min(w, h) / 400.0)
+    if invert:
+        image.invertPixels()
+    return image
+
+
+def shapes_path(shapes, feather, invert, width, height):
+    """Path of the picture for these drawn shapes (drawn and saved the first time, then reused)."""
+    def clean(shape):
+        out = {}
+        for key, value in sorted((shape or {}).items()):
+            if key == "points":
+                out[key] = [[round(float(a), 4), round(float(b), 4)] for a, b in value]
+            elif isinstance(value, float):
+                out[key] = round(value, 4)
+            else:
+                out[key] = value
+        return out
+
+    key = json.dumps({"shapes": [clean(sh) for sh in shapes or []], "feather": round(float(feather or 0), 2),
+                      "invert": bool(invert), "size": [int(width), int(height)]}, sort_keys=True)
+    path = os.path.join(folder(), "drawn-" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16] + ".png")
+    if not os.path.exists(path):
+        os.makedirs(folder(), exist_ok=True)
+        shapes_image(shapes, feather, invert, width, height).save(path, "PNG")
+    return path

@@ -737,7 +737,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
             # Draw handler(s); text edit mode shows its own text box instead.
             text = getattr(getattr(self, "win", None), "direct_text", None)
             text_editing = bool(text and text.draft is not None)
-            if union_rect and first_props and not self.region_enabled and not text_editing:
+            if union_rect and first_props and not self.region_enabled and not text_editing \
+                    and not self.mask_editor.active:
                 x = union_rect.x()
                 y = union_rect.y()
                 sw = union_rect.width()
@@ -915,6 +916,9 @@ class VideoWidget(QWidget, updates.UpdateInterface):
 
                 painter.resetTransform()
 
+            if self.mask_editor.active:
+                painter.resetTransform()
+                self.mask_editor.paint(painter)
             if self.rotation_readout is not None:
                 self._paint_rotation_readout(painter)
         finally:
@@ -981,6 +985,9 @@ class VideoWidget(QWidget, updates.UpdateInterface):
         renderer.present.connect(self.present)
 
     def mouseDoubleClickEvent(self, event):
+        if self.mask_editor.handle_double_click(event):
+            event.accept()
+            return
         text = getattr(getattr(self, "win", None), "direct_text", None)
         if text and text.draft is not None:
             event.accept()
@@ -996,6 +1003,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
     def mousePressEvent(self, event):
         """Capture mouse press event on video preview window"""
         event.accept()
+        if self.mask_editor.handle_press(event):
+            return
         text = getattr(getattr(self, "win", None), "direct_text", None)
         if text and text.draft is not None:
             return
@@ -1098,6 +1107,17 @@ class VideoWidget(QWidget, updates.UpdateInterface):
                 self.region_rect_drag_current = QPointF(point)
                 self.update()
 
+        # Shift + edge handle crops that side (through the clip's Crop effect).
+        # Latch the gesture on press so pressing/releasing Shift mid-drag cannot mix modes.
+        self._edge_gesture = None
+        self._plane_lock = None
+        if (event.button() == Qt.LeftButton and not self.region_enabled
+                and self.transforming_clip and not self.transforming_effect
+                and self.transform_mode in self.EDGE_MODES
+                and modifiers_has(QCoreApplication.instance().keyboardModifiers(), Qt.ShiftModifier)):
+            if self._ensure_crop_effect():
+                self._edge_gesture = 'crop'
+
         # Ignore undo/redo history temporarily (to avoid a huge pile of undo/redo history)
         get_app().updates.ignore_history = True
 
@@ -1135,6 +1155,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
     def mouseReleaseEvent(self, event):
         event.accept()
         """Capture mouse release event on video preview window"""
+        if self.mask_editor.handle_release(event):
+            return
         if getattr(self, "middle_pan_active", False):
             self.mouse_pressed = False
             self.mouse_dragging = False
@@ -1149,6 +1171,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
         self.rotation_drag_value = None
         self.rotation_readout = None
         self.margin_box_drag_anchor = None
+        self._edge_gesture = None
+        self._plane_lock = None
 
         if self.region_enabled and self.region_selection_mode == "annotate":
             if self.region_rect_drag_start is not None and self.region_rect_drag_current is not None:
@@ -1411,6 +1435,9 @@ class VideoWidget(QWidget, updates.UpdateInterface):
 
     def mouseMoveEvent(self, event):
         """Capture mouse events on video preview window """
+        if self.mask_editor.handle_move(event):
+            event.accept()
+            return
         text = getattr(getattr(self, "win", None), "direct_text", None)
         if text and text.draft is not None:
             event.accept()
@@ -1769,10 +1796,18 @@ class VideoWidget(QWidget, updates.UpdateInterface):
                         'rotation', rotation - raw_properties.get('rotation').get('value'),
                         fps_float, frame_number=clip_frame_number)
 
+                elif (self.transform_mode in self.EDGE_MODES
+                        and getattr(self, '_edge_gesture', None) == 'crop'):
+                    mods_now = QCoreApplication.instance().keyboardModifiers()
+                    self._crop_clip_edge(
+                        clip_frame_number, raw_properties, x_motion, y_motion,
+                        symmetric=modifiers_has(mods_now, Qt.ControlModifier))
+
                 elif self.transform_mode.startswith('scale_'):
                     # Get current scale keyframe value
                     scale_x = max(float(raw_properties.get('scale_x').get('value')), 0.001)
                     scale_y = max(float(raw_properties.get('scale_y').get('value')), 0.001)
+                    start_x, start_y = scale_x, scale_y
 
                     half_w = self.clipBounds.width() / 2.0
                     half_h = self.clipBounds.height() / 2.0
@@ -1798,12 +1833,23 @@ class VideoWidget(QWidget, updates.UpdateInterface):
                     elif self.transform_mode == 'scale_right':
                         scale_x += x_motion / half_w
 
-                    if modifiers_has(QCoreApplication.instance().keyboardModifiers(), Qt.ControlModifier):
-                        # If CTRL key is pressed, fix the scale_y to the correct aspect ratio
-                        if scale_x:
-                            scale_y = scale_x
-                        elif scale_y:
-                            scale_x = scale_y
+                    mods_now = QCoreApplication.instance().keyboardModifiers()
+                    is_corner = self.transform_mode in self.CORNER_MODES
+                    if is_corner and modifiers_has(mods_now, Qt.ShiftModifier):
+                        # Shift: keep the aspect ratio (follow whichever axis moved more)
+                        rel_x = scale_x / start_x - 1.0
+                        rel_y = scale_y / start_y - 1.0
+                        rel = rel_x if abs(rel_x) >= abs(rel_y) else rel_y
+                        scale_x = max(start_x * (1.0 + rel), 0.001)
+                        scale_y = max(start_y * (1.0 + rel), 0.001)
+                    elif is_corner and modifiers_has(mods_now, Qt.ControlModifier):
+                        # Ctrl: only move in one plane (the direction the drag started in)
+                        if getattr(self, '_plane_lock', None) is None and (abs(x_motion) + abs(y_motion)) > 0:
+                            self._plane_lock = 'x' if abs(x_motion) >= abs(y_motion) else 'y'
+                        if getattr(self, '_plane_lock', None) == 'x':
+                            scale_y = start_y
+                        elif getattr(self, '_plane_lock', None) == 'y':
+                            scale_x = start_x
 
                     # Update keyframe value (or create new one)
                     both_scaled = scale_x != 0.001 and scale_y != 0.001
@@ -2449,6 +2495,109 @@ class VideoWidget(QWidget, updates.UpdateInterface):
             if self.transaction_id:
                 get_app().updates.transaction_id = self.transaction_id
             self.updateClipProperty(clip.id, frame, property_key, value + delta, refresh=False)
+
+    EDGE_MODES = ('scale_left', 'scale_right', 'scale_top', 'scale_bottom')
+    CORNER_MODES = ('scale_top_left', 'scale_top_right', 'scale_bottom_left', 'scale_bottom_right')
+
+    def _clip_crop_effect_id(self, clip_id):
+        clip = Clip.get(id=clip_id)
+        for effect in ((clip.data.get("effects") if clip and clip.data else None) or []):
+            if effect.get("class_name") == "Crop":
+                return effect.get("id")
+        return None
+
+    def _ensure_crop_effect(self):
+        """Return the id of the transforming clip's Crop effect, adding one when missing."""
+        clip = self.transforming_clip
+        if not clip:
+            return None
+        effect_id = self._clip_crop_effect_id(clip.id)
+        if effect_id:
+            return effect_id
+        win = get_app().window
+        try:
+            win.timeline._apply_effect_to_clip(Clip.get(id=clip.id), "Crop")
+        except Exception:
+            log.error("Could not add a Crop effect", exc_info=True)
+            return None
+        effect_id = self._clip_crop_effect_id(clip.id)
+        if effect_id:
+            # The clip data changed underneath us: refresh the cached query/native objects
+            fresh = [Clip.get(id=c.id) or c for c in self.transforming_clips]
+            objects = []
+            for c, old_obj in zip(fresh, self.transforming_clip_objects):
+                objects.append(win.timeline_sync.timeline.GetClip(c.id) or old_obj)
+            self.transforming_clips = fresh
+            self.transforming_clip_objects = objects
+            self.transforming_clip = fresh[0]
+            self.transforming_clip_object = objects[0]
+        return effect_id
+
+    def _crop_clip_edge(self, frame_number, raw_properties, x_motion, y_motion, symmetric=False):
+        """Move one edge of the clip's Crop effect (Ctrl: crop the opposite edge by the same amount)."""
+        effect_id = self._clip_crop_effect_id(self.transforming_clip.id)
+        if not effect_id:
+            return
+        effect_obj = get_app().window.timeline_sync.timeline.GetClipEffect(effect_id)
+        if effect_obj is None:
+            return
+        props = json.loads(effect_obj.PropertiesJSON(frame_number))
+        left = float(props.get('left', {}).get('value', 0.0))
+        top = float(props.get('top', {}).get('value', 0.0))
+        right = float(props.get('right', {}).get('value', 0.0))
+        bottom = float(props.get('bottom', {}).get('value', 0.0))
+
+        scale_x = max(float(raw_properties.get('scale_x').get('value')), 0.001)
+        scale_y = max(float(raw_properties.get('scale_y').get('value')), 0.001)
+        width = max(self.clipBounds.width() * scale_x, 0.0001)
+        height = max(self.clipBounds.height() * scale_y, 0.0001)
+
+        new_left, new_top, new_right, new_bottom = left, top, right, bottom
+        mode = self.transform_mode
+        if mode == 'scale_left':
+            delta = x_motion / width
+            new_left += delta
+            if symmetric:
+                new_right += delta
+        elif mode == 'scale_right':
+            delta = x_motion / width
+            new_right -= delta
+            if symmetric:
+                new_left -= delta
+        elif mode == 'scale_top':
+            delta = y_motion / height
+            new_top += delta
+            if symmetric:
+                new_bottom += delta
+        elif mode == 'scale_bottom':
+            delta = y_motion / height
+            new_bottom -= delta
+            if symmetric:
+                new_top -= delta
+
+        # Always leave at least 1% of the picture visible
+        new_left = min(max(new_left, 0.0), 0.99)
+        new_right = min(max(new_right, 0.0), 0.99)
+        new_top = min(max(new_top, 0.0), 0.99)
+        new_bottom = min(max(new_bottom, 0.0), 0.99)
+        if new_left + new_right > 0.99:
+            if 'left' in mode:
+                new_left = 0.99 - new_right
+            else:
+                new_right = 0.99 - new_left
+        if new_top + new_bottom > 0.99:
+            if 'top' in mode:
+                new_top = 0.99 - new_bottom
+            else:
+                new_bottom = 0.99 - new_top
+
+        updates = {}
+        for key, old_value, new_value in (('left', left, new_left), ('top', top, new_top),
+                                          ('right', right, new_right), ('bottom', bottom, new_bottom)):
+            if abs(new_value - old_value) > 0.0001:
+                updates[key] = new_value
+        if updates:
+            self.updateEffectProperties(effect_id, frame_number, None, updates)
 
     def _crop_resize_rect(self, width, height, left, top, right, bottom, x_off, y_off):
         width = float(max(width, 0.0))
@@ -3122,6 +3271,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
         super().__init__(*args)
         self.watch_project = bool(watch_project)
         self.rotation_readout = None    # angle shown next to the pointer while rotating a clip
+        from windows.mask_editor import MaskEditor
+        self.mask_editor = MaskEditor(self)    # draws squares / pen shapes as masks on the clip
         if self.watch_project:
             safe_zones.add_listener(self.update)    # redraw when a safe-zone overlay is switched
 

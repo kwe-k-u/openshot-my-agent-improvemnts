@@ -835,6 +835,16 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
                 # Photo editor pages saved with this project
                 self.restore_photo_design()
 
+                # Redraw the pictures of drawn masks when they are missing here (project moved to another computer)
+                try:
+                    from classes import shape_mask_ops
+                    app.updates.ignore_history = True
+                    shape_mask_ops.refresh_all()
+                except Exception:
+                    log.warning("Could not restore the drawn masks", exc_info=True)
+                finally:
+                    app.updates.ignore_history = False
+
                 # Refresh files views
                 self.refreshFilesSignal.emit()
 
@@ -3236,6 +3246,31 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
     def actionZoomToTimeline(self):
         self.sliderZoomWidget.zoomToTimeline()
 
+    def _make_fit_icon(self):
+        """Two arrows pointing at each other between brackets."""
+        from qt_api import QPixmap, QPainter, QPen, QIcon, QPalette, QPointF, QPolygonF
+        size = 24
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = self.palette().color(QPalette.ButtonText)
+        painter.setPen(QPen(color, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.drawLine(QPointF(4, 5), QPointF(4, 19))
+        painter.drawLine(QPointF(20, 5), QPointF(20, 19))
+        painter.drawLine(QPointF(7, 12), QPointF(11, 12))
+        painter.drawLine(QPointF(17, 12), QPointF(13, 12))
+        painter.drawPolyline(QPolygonF([QPointF(9, 9.5), QPointF(11.5, 12), QPointF(9, 14.5)]))
+        painter.drawPolyline(QPolygonF([QPointF(15, 9.5), QPointF(12.5, 12), QPointF(15, 14.5)]))
+        painter.end()
+        return QIcon(pixmap)
+
+    def actionFitToClips_trigger(self, checked=True):
+        """Zoom the timeline to the selected clips (or all clips if none are selected)."""
+        timeline = getattr(self, "timeline", None)
+        if timeline is not None and hasattr(timeline, "fit_to_clips"):
+            timeline.fit_to_clips()
+
     def actionTimelineZoomIn_trigger(self):
         self.sliderZoomWidget.zoomIn()
 
@@ -4822,6 +4857,16 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         self.sliderZoomWidget.setMinimumHeight(20)
         self.sliderZoomWidget.setZoomFactor(initial_scale, emit=False)
 
+        # Fit-to-clips button: zoom the timeline to the selected clips (or all clips)
+        self.actionFitToClips = QAction(self._make_fit_icon(), _("Fit"), self)
+        self.actionFitToClips.setObjectName("actionFitToClips")
+        self.actionFitToClips.setToolTip(_("Fit the timeline to the selected clips (or all clips)"))
+        self.actionFitToClips.triggered.connect(self.actionFitToClips_trigger)
+        self.timelineToolbar.addAction(self.actionFitToClips)
+        fit_button = self.timelineToolbar.widgetForAction(self.actionFitToClips)
+        if fit_button is not None:
+            fit_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+
         # add zoom widgets
         self.timelineToolbar.addWidget(self.sliderZoomWidget)
 
@@ -6195,7 +6240,11 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         self.propertyTableView.setTabKeyNavigation(False)
         self.selectionLabel = SelectionLabel(self)
         self.dockPropertiesContents.layout().addWidget(self.selectionLabel, 0, 1)
-        self.dockPropertiesContents.layout().addWidget(self.propertyTableView, 2, 1)
+        # Grouped inspector (value boxes, dropdowns) hosts the classic table for
+        # property types it does not render itself (colors, fonts, color grading...)
+        from windows.views.inspector_panel import InspectorPanel
+        self.inspectorPanel = InspectorPanel(self.propertyTableView, self)
+        self.dockPropertiesContents.layout().addWidget(self.inspectorPanel, 2, 1)
 
         # Show Property timer
         # Timer to use a delay before showing properties

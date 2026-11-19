@@ -2572,6 +2572,53 @@ class TimelineWidgetBase(RazorMixin, QWidget):
             self.end_properties_layout_change()
         self._apply_zoom_steps(-1.0, emit=True)
 
+    def fit_to_clips(self, clip_ids=None, margin=0.04):
+        """Zoom and scroll so the selected clips (or every clip, when none are selected)
+        fill the visible timeline.  Returns True when the view changed."""
+        window = get_app().window
+        if clip_ids is None:
+            clip_ids = list(getattr(window, "selected_clips", []) or [])
+        spans = []
+        for clip in Clip.filter():
+            if clip_ids and clip.id not in clip_ids:
+                continue
+            data = clip.data if isinstance(clip.data, dict) else {}
+            position = float(data.get("position", 0.0) or 0.0)
+            start = float(data.get("start", 0.0) or 0.0)
+            end = float(data.get("end", start) or start)
+            duration = max(0.0, end - start)
+            if duration > 0.0:
+                spans.append((position, position + duration))
+        if not spans:
+            return False
+
+        first = min(s[0] for s in spans)
+        last = max(s[1] for s in spans)
+        span = max(last - first, 0.1)
+        pad = span * float(margin)
+        view_w = float(self.scrollbar_position[3] or 0.0)
+        if view_w <= 0.0:
+            return False
+        tick_pixels = float(get_app().project.get("tick_pixels") or 100.0)
+
+        if getattr(self, "_properties_layout_anchor", None) is not None:
+            self.end_properties_layout_change()
+        self.is_auto_center = False
+        self._zoom_playhead_anchor = None
+        self.setZoomFactor((span + 2.0 * pad) * tick_pixels / view_w, emit=False)
+
+        timeline_w = float(self.scrollbar_position[2] or 0.0)
+        if timeline_w > 0.0:
+            self.set_scroll_left(max(0.0, first - pad) * self.pixels_per_second / timeline_w)
+
+        positions = list(self.scrollbar_position)
+        slider = getattr(self.win, "sliderZoomWidget", None)
+        if slider:
+            slider.update_scrollbars(positions)
+        self._emit_zoom_signals(positions)
+        self.update()
+        return True
+
     def update_scrollbars(self, new_positions):
         """Consume the current scroll bar positions from the timeline view."""
         if self.mouse_dragging:

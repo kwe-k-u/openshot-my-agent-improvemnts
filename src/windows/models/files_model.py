@@ -114,8 +114,78 @@ class SingleColumnProxyModel(QSortFilterProxyModel):
 class FileFilterProxyModel(QSortFilterProxyModel):
     """Proxy class used for sorting and filtering model data"""
 
+    SORT_MODES = ("added", "name", "created", "modified", "type", "duration", "size")
+    sort_mode = None            # None: keep the project's own order (and header-click sorting)
+    sort_descending = False
+    _sort_cache = None
+
     def __init__(self, parent=None):
         super().__init__(parent=parent)
+
+    # ---- sort menu support ("Sort by" in the Project Files bar)
+    def set_custom_sort(self, mode, descending=False):
+        """Sort the file list by name, date created, date added (import order), type, ... """
+        self.sort_mode = mode if mode in self.SORT_MODES else None
+        self.sort_descending = bool(descending)
+        self._sort_cache = {}
+        if self.sort_mode is None or (self.sort_mode == "added" and not self.sort_descending):
+            self.sort(-1)
+        else:
+            self.sort(1, Qt.DescendingOrder if self.sort_descending else Qt.AscendingOrder)
+
+    def clear_custom_sort(self):
+        """A header click takes over from the sort menu."""
+        self.sort_mode = None
+        self._sort_cache = {}
+
+    @staticmethod
+    def _natural(text):
+        return re.sub(r"\d+", lambda m: m.group().zfill(12), (text or "").lower())
+
+    def _sort_key(self, file_id):
+        if self._sort_cache is None:
+            self._sort_cache = {}
+        if file_id in self._sort_cache:
+            return self._sort_cache[file_id]
+        key = (0, "")
+        file = File.get(id=file_id) if file_id else None
+        if file is not None:
+            data = file.data
+            path = data.get("path") or ""
+            name = data.get("name") or os.path.basename(path)
+            name_key = self._natural(name)
+            mode = self.sort_mode
+            try:
+                if mode == "name":
+                    key = (name_key, "")
+                elif mode == "created":
+                    key = (os.path.getctime(path), name_key)
+                elif mode == "modified":
+                    key = (os.path.getmtime(path), name_key)
+                elif mode == "size":
+                    key = (os.path.getsize(path), name_key)
+                elif mode == "duration":
+                    key = (float(data.get("duration") or 0.0), name_key)
+                elif mode == "type":
+                    key = (str(data.get("media_type") or ""), name_key)
+            except OSError:
+                key = (0, name_key)
+        self._sort_cache[file_id] = key
+        return key
+
+    def lessThan(self, left, right):
+        mode = self.sort_mode
+        if mode is None:
+            return super().lessThan(left, right)
+        if mode == "added":
+            return left.row() < right.row()
+        source = self.sourceModel()
+        left_id = source.index(left.row(), 5, left.parent()).data()
+        right_id = source.index(right.row(), 5, right.parent()).data()
+        left_key, right_key = self._sort_key(left_id), self._sort_key(right_id)
+        if left_key == right_key:
+            return left.row() < right.row()
+        return left_key < right_key
 
     def data(self, index, role=Qt.DisplayRole):
         """Hide text in column 0 for TreeView - name is shown in column 1"""
@@ -335,6 +405,40 @@ class FilesModel(QObject, updates.UpdateInterface):
         """New imports land in the folder being viewed."""
         bar = getattr(get_app().window, "file_folders", None)
         return bar.current if bar is not None else ""
+
+    @staticmethod
+    def _import_key(filepath):
+        return os.path.normcase(os.path.normpath(filepath))
+
+    def _folder_for_import(self, filepath):
+        """Project folder a file goes into: the folder it was imported with, else the one being viewed."""
+        mapping = getattr(self, "_import_folder_map", None) or {}
+        folder = mapping.get(self._import_key(filepath))
+        return folder if folder else self._new_file_folder()
+
+    def _plan_folder_import(self, folder_path, recursive=True, media_paths=None):
+        """Make a project folder named after `folder_path` (and one per subfolder holding media) and
+        remember which project folder every media file belongs in.  Returns the new top folder."""
+        from windows import file_folders
+        app = get_app()
+        root = os.path.normpath(folder_path)
+        name = file_folders.clean_name(os.path.basename(root)) or file_folders.clean_name(root.replace(":", "").replace("\\", "")) or "Folder"
+        base = file_folders.join(self._new_file_folder(), name)
+        if media_paths is None:
+            media_paths = self.find_media_in_folder(root, recursive)
+        if getattr(self, "_import_folder_map", None) is None:
+            self._import_folder_map = {}
+        created = {base}
+        for path in media_paths:
+            rel = os.path.relpath(os.path.dirname(path), root)
+            parts = [] if rel in (".", "") else [file_folders.clean_name(p) for p in rel.split(os.sep) if p and p != ".."]
+            target = base
+            for part in parts:
+                target = file_folders.join(target, part)
+                created.add(target)
+            self._import_folder_map[self._import_key(path)] = target
+        file_folders.store_folders(app, file_folders.all_folders(app) + sorted(created))
+        return base
 
     def update_model(self, clear=True, delete_file_id=None, update_file_id=None, progressive_ui=True):
         log.debug("updating files model.")
@@ -581,9 +685,10 @@ class FilesModel(QObject, updates.UpdateInterface):
                     # Log our not-an-image-sequence import
                     log.info("Imported media file {}".format(filepath))
 
-                # Save file (into the folder being viewed)
-                if self._new_file_folder():
-                    new_file.data["folder"] = self._new_file_folder()
+                # Save file (into the folder it was imported with, else the folder being viewed)
+                target_folder = self._folder_for_import(filepath)
+                if target_folder:
+                    new_file.data["folder"] = target_folder
                 new_file.save()
                 scroll_to_files.append(new_file)
 
@@ -721,8 +826,9 @@ class FilesModel(QObject, updates.UpdateInterface):
 
             new_file = File()
             new_file.data = file_data
-            if self._new_file_folder():
-                new_file.data["folder"] = self._new_file_folder()
+            target_folder = self._folder_for_import(filepath)
+            if target_folder:
+                new_file.data["folder"] = target_folder
             new_file.save()
             log.info("Imported media file {}".format(filepath))
             return new_file
@@ -828,9 +934,18 @@ class FilesModel(QObject, updates.UpdateInterface):
         log.info("Importing %d media files from folder %s", len(media_paths), folder_path)
         settings = app.get_settings()
         settings.setDefaultPath(settings.actionType.IMPORT, folder_path)
-        # One transaction, so the whole folder import is a single Undo step
+        # One transaction, so the whole folder import (folders included) is a single Undo step
+        transaction_id = str(uuid.uuid4())
+        app.updates.transaction_id = transaction_id
+        try:
+            base_folder = self._plan_folder_import(folder_path, recursive, media_paths)
+        finally:
+            app.updates.transaction_id = None
         self.import_files_async(media_paths, quiet=True, prevent_recent_folder=True,
-                                transaction_id=str(uuid.uuid4()))
+                                transaction_id=transaction_id)
+        bar = getattr(app.window, "file_folders", None)
+        if bar is not None:
+            bar.open_folder(base_folder)
         return len(media_paths)
 
     def shutdown_import(self):
@@ -910,6 +1025,15 @@ class FilesModel(QObject, updates.UpdateInterface):
         }
         return parameters
 
+    def _plan_dropped_folders(self, paths):
+        """Folders dropped on the Project Files keep their folder structure inside the project."""
+        for path in paths:
+            if path and os.path.isdir(path):
+                try:
+                    self._plan_folder_import(path, True)
+                except Exception:
+                    log.warning("Could not plan the folder structure for %s", path, exc_info=True)
+
     def process_urls(self, qurl_list, import_quietly=False, prevent_image_seq=False,
                      transaction_id=None, background=False):
         """Recursively process QUrls from a QDropEvent
@@ -926,6 +1050,7 @@ class FilesModel(QObject, updates.UpdateInterface):
                 self.ScanFinished.connect(self._after_scan)
                 self._scan_connected = True
             paths = [uri.toLocalFile() for uri in qurl_list]
+            self._plan_dropped_folders(paths)
             request = {"paths": paths, "quiet": import_quietly, "prevent_image_seq": prevent_image_seq,
                        "transaction_id": transaction_id}
             from classes.worker_process import get_worker
@@ -953,10 +1078,14 @@ class FilesModel(QObject, updates.UpdateInterface):
                 import_quietly = True
                 log.info("Recursively importing {}".format(filepath))
                 try:
+                    found = []
                     for r, dirs, f in os.walk(filepath):
                         dirs.sort()
-                        media_paths.extend(
-                            [os.path.join(r, p) for p in sorted(f)])
+                        found.extend([os.path.join(r, p) for p in sorted(f)])
+                    media_paths.extend(found)
+                    planner = getattr(self, "_plan_folder_import", None)
+                    if planner is not None:
+                        planner(filepath, True, found)
                 except OSError:
                     log.warning("Directory recursion failed", exc_info=1)
             elif os.path.isfile(filepath):

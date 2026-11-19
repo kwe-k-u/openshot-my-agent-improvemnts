@@ -500,6 +500,8 @@ class FilesTreeView(NameColumnKeyboardSearchMixin, QTreeView):
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.setSelectionModel(self.files_model.selection_model)
+        # Connected before sorting is enabled, so a header click clears the sort menu choice first
+        self.header().sortIndicatorChanged.connect(lambda *_: self.files_model.proxy_model.clear_custom_sort())
         self.setSortingEnabled(True)
         # Keep "sortable" behavior available from the header, but do not apply
         # an initial forced sort so new imports keep insertion order by default.

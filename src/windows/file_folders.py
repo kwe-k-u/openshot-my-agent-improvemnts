@@ -124,6 +124,13 @@ class FolderBar(QtWidgets.QFrame):
         self.chip_row.setSpacing(2)
         outer.addLayout(self.chip_row)
         outer.addStretch(1)
+        self.sort_button = QtWidgets.QToolButton()
+        self.sort_button.setText("Sort")
+        self.sort_button.setAutoRaise(True)
+        self.sort_button.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.sort_button.setToolTip("Sort the files in this panel")
+        self.sort_button.setMenu(self._build_sort_menu())
+        outer.addWidget(self.sort_button)
         self.new_button = QtWidgets.QToolButton()
         self.new_button.setText("New folder")
         self.new_button.setAutoRaise(True)
@@ -131,6 +138,54 @@ class FolderBar(QtWidgets.QFrame):
         self.new_button.clicked.connect(self.new_folder)
         outer.addWidget(self.new_button)
         self.refresh()
+
+    # ---- sorting
+    SORT_CHOICES = (
+        ("added", "Date added (import order)"),
+        ("name", "Name"),
+        ("created", "Date created"),
+        ("modified", "Date modified"),
+        ("type", "Type"),
+        ("duration", "Duration"),
+        ("size", "File size"),
+    )
+
+    def _build_sort_menu(self):
+        menu = QtWidgets.QMenu(self)
+        self._sort_group = QtWidgets.QActionGroup(menu)
+        self._sort_group.setExclusive(True)
+        self._sort_actions = {}
+        for mode, label in self.SORT_CHOICES:
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setData(mode)
+            self._sort_group.addAction(action)
+            self._sort_actions[mode] = action
+            action.triggered.connect(lambda _=False, m=mode: self.apply_sort(mode=m))
+        self._sort_actions["added"].setChecked(True)
+        menu.addSeparator()
+        self._descending_action = menu.addAction("Descending order")
+        self._descending_action.setCheckable(True)
+        self._descending_action.triggered.connect(lambda _=False: self.apply_sort())
+        menu.aboutToShow.connect(self._sync_sort_menu)
+        return menu
+
+    def _sync_sort_menu(self):
+        proxy = self.model.proxy_model
+        mode = proxy.sort_mode or "added"
+        if mode in self._sort_actions:
+            self._sort_actions[mode].setChecked(True)
+        self._descending_action.setChecked(bool(proxy.sort_descending) and proxy.sort_mode is not None)
+
+    def apply_sort(self, mode=None):
+        if mode is None:
+            checked = self._sort_group.checkedAction()
+            mode = checked.data() if checked is not None else "added"
+        descending = self._descending_action.isChecked()
+        self.model.proxy_model.set_custom_sort(mode, descending)
+        label = dict(self.SORT_CHOICES).get(mode, mode)
+        self.sort_button.setText("Sort: " + label.split(" (")[0] + (" \u25BC" if descending else " \u25B2"))
+        self.changed.emit()
 
     # ---- state
     def refresh(self):
