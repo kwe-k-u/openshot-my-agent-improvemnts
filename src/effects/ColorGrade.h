@@ -24,6 +24,8 @@
 #include <QColor>
 
 #include <array>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -77,8 +79,14 @@ namespace openshot
 		std::string lut_path;
 		bool lut_dirty;
 
+		/// The grade baked into a 3D table (RGB in, RGB out), rebuilt only when a control changes.
+		std::mutex cube_mutex;
+		std::vector<float> cube_key;
+		std::shared_ptr<const std::vector<float>> cube;
+
 		void init_effect_details();
 		void sync_lut_effect();
+		std::shared_ptr<const std::vector<float>> grade_cube(const std::vector<float>& key);
 
 		static float Clamp01(float value);
 
