@@ -66,7 +66,9 @@ namespace openshot
 	void stopPlayback();
 
 	/// Get the next frame (based on speed and direction)
-	std::shared_ptr<openshot::Frame> getFrame();
+	/// Decode the frame at the playhead. `stale` (optional) is set when a newer seek arrived while decoding:
+	/// the frame is then returned but not kept as the current one.
+	std::shared_ptr<openshot::Frame> getFrame(bool* stale = nullptr);
 
 	/// The parent class of PlayerPrivate
 	friend struct AudioPlaybackThreadTestAccess;

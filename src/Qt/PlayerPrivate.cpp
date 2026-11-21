@@ -100,11 +100,21 @@ namespace openshot
 
             // Get the current video frame
             const uint64_t frame_seek_generation = seek_generation.load();
-            auto frame_to_render = getFrame();
-            // A seek during decoding invalidates the old frame. Do not hand
-            // that frame to the renderer or overwrite the new playhead.
-            if (seek_generation.load() != frame_seek_generation)
+            bool stale = false;
+            auto frame_to_render = getFrame(&stale);
+            // A seek during decoding invalidates the old frame: it must not
+            // overwrite the new playhead. While scrubbing (paused) show it
+            // anyway, so the picture keeps up with the playhead even when each
+            // frame takes longer to decode than the pointer takes to move; the
+            // newest position is decoded next.
+            if (stale || seek_generation.load() != frame_seek_generation) {
+                if (speed == 0 && frame_to_render) {
+                    videoPlayback->SetFrame(std::move(frame_to_render));
+                    videoPlayback->rendered.reset();
+                    videoPlayback->render.signal();
+                }
                 continue;
+            }
             const int64_t rendered_position = video_position.load();
 
             // Set the video frame on the video thread and render frame
@@ -152,7 +162,7 @@ namespace openshot
     }
 
     // Get the next displayed frame (based on speed and direction)
-    std::shared_ptr<openshot::Frame> PlayerPrivate::getFrame()
+    std::shared_ptr<openshot::Frame> PlayerPrivate::getFrame(bool* stale)
     {
 	int64_t position;
 	uint64_t generation;
@@ -196,8 +206,13 @@ namespace openshot
 	}
 	{
 		std::lock_guard<std::mutex> lock(frame_mutex);
-		if (seek_generation.load() != generation)
+		if (seek_generation.load() != generation) {
+			if (stale) {
+				*stale = true;
+				return decoded;
+			}
 			return {};
+		}
 		frame = std::move(decoded);
 		return frame;
 	}

@@ -249,11 +249,13 @@ namespace openshot
                         should_clear_cache = false;
                         new_cached_count = cache->Count();
                     } else {
-                        // Paused same-frame edit refresh: force full cache refresh.
-                        if (Timeline* timeline = dynamic_cast<Timeline*>(reader)) {
-                            timeline->RequestClearAllCache();
+                        // Paused same-frame refresh: re-render this frame only. Edits already drop the
+                        // frames they change (Timeline::ApplyJsonDiff removes each changed clip's range),
+                        // so every other rendered frame stays in memory and is reused.
+                        if (cache && cache_contains) {
+                            cache->Remove(clamped_new_position);
                         }
-                        new_cached_count = 0;
+                        new_cached_count = cache ? cache->Count() : 0;
                         should_mark_seek = true;
                         should_preroll = true;
                         should_clear_cache = false;
@@ -663,16 +665,15 @@ namespace openshot
                 ? std::min<int64_t>(max_bytes / bytes_per_frame, settings->VIDEO_CACHE_MAX_FRAMES)
                 : 0;
             int64_t ahead_count = std::max<int64_t>(0, std::min<int64_t>(capacity - 1, static_cast<int64_t>(capacity * settings->VIDEO_CACHE_PERCENT_AHEAD)));
-            // Render on demand: nobody knows where on the timeline the user will play next, so don't decode a long
-            // stretch in the background. Paused, keep only a short preroll after the playhead (enough to start
-            // playing at once); playing, stream about three seconds ahead. Memory then stays small at any preview
-            // resolution, and switching resolution only has a few frames to throw away.
-            {
+            // Paused, render about four seconds after the playhead in the background, so playback starts smooth
+            // and scrubbing forward finds frames ready; playing, use the whole look-ahead the cache allows.
+            // Rendered frames stay in memory (least recently used go first when the cache is full), so going
+            // back over a stretch that has not changed is instant.
+            if (paused) {
                 const double fps = reader->info.fps.ToDouble();
-                const int64_t paused_ahead = std::max<int64_t>(preroll_frames, 4);
-                const int64_t playing_ahead = std::max<int64_t>(paused_ahead,
-                    static_cast<int64_t>((fps > 0.0 ? fps : 30.0) * 3.0 * std::max(1, std::abs(speed.load()))));
-                ahead_count = std::min<int64_t>(ahead_count, paused ? paused_ahead : playing_ahead);
+                const int64_t paused_ahead = std::max<int64_t>(preroll_frames,
+                    static_cast<int64_t>((fps > 0.0 ? fps : 30.0) * 4.0));
+                ahead_count = std::min<int64_t>(ahead_count, paused_ahead);
             }
             int64_t window_begin, window_end;
             computeWindowBounds(playhead, dir, ahead_count, timeline_end, window_begin, window_end);
