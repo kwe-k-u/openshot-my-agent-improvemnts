@@ -47,6 +47,8 @@ from qt_api import (
 )
 from qt_api import QSizePolicy, QWidget
 
+TIMELINE_ROOM = 20.0    # seconds of empty timeline kept after the last clip
+
 from ..geometry import Geometry
 from ..paint import (
     BackgroundPainter,
@@ -75,6 +77,7 @@ from classes.clip_utils import is_single_image_media
 from .thumbnails import TimelineThumbnailManager
 from .timecode import TimecodeLineEdit
 from .razor import RazorMixin
+from .touch import TouchPanMixin
 
 
 class TimelineEvents(QObject):
@@ -154,7 +157,7 @@ def _resize_hit_at(widget, pos):
     return None
 
 
-class TimelineWidgetBase(RazorMixin, QWidget):
+class TimelineWidgetBase(TouchPanMixin, RazorMixin, QWidget):
     def __init__(self, parent=None, *, snapshot=False):
         super().__init__(parent)
         # Read-only offscreen instances reuse the actual painters without wiring
@@ -419,6 +422,9 @@ class TimelineWidgetBase(RazorMixin, QWidget):
 
         # Set mouse tracking
         self.setMouseTracking(True)
+        # Touch screen: two fingers pan the view, one finger acts as the mouse
+        if not snapshot:
+            self._init_touch()
 
         if not snapshot:
             # Get a reference to the window object
@@ -1026,6 +1032,16 @@ class TimelineWidgetBase(RazorMixin, QWidget):
         # Mirror some attributes for compatibility
         self.track_list = self.geometry.track_list
 
+        # Keep the timeline about 20 s longer than its last clip (after the change has been applied)
+        if action is not None and (action.type == "load" or (action.key and action.key[0] in ("clips", "effects"))):
+            timer = getattr(self, "_auto_length_timer", None)
+            if timer is None:
+                timer = self._auto_length_timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.setInterval(120)
+                timer.timeout.connect(self._update_project_duration)
+            timer.start()
+
         # Schedule repaint unless updates are currently suspended
         if self._suspend_changed_update <= 0:
             self.update()
@@ -1424,11 +1440,21 @@ class TimelineWidgetBase(RazorMixin, QWidget):
             coords = self._event_seconds_track(event)
             if coords is None:
                 self._reset_drag_preview()
+                self._edge_scroll_stop()
                 return
             pos_seconds, track_num, _ = coords
             if not self._ensure_drag_preview(pos_seconds, track_num):
                 return
             self._update_drag_preview_position(pos_seconds, track_num)
+            # Near the left / right edge the view scrolls, and the dropped item follows the pointer
+            point = QPointF(_event_posf(event))
+            fake = SimpleNamespace(position=lambda p=point: p)
+
+            def follow(fake=fake):
+                again = self._event_seconds_track(fake)
+                if again is not None and self._drag_preview_items:
+                    self._update_drag_preview_position(again[0], again[1])
+            self._edge_scroll_check(point.x(), follow, external=True, y=point.y())
         else:
             if payload and payload.get("type") == "effect":
                 return
@@ -1438,6 +1464,7 @@ class TimelineWidgetBase(RazorMixin, QWidget):
 
     def dropEvent(self, event):
         event.accept()
+        self._edge_scroll_stop()
 
         if self._drag_preview_items:
             self._finalize_drag_preview()
@@ -1560,6 +1587,7 @@ class TimelineWidgetBase(RazorMixin, QWidget):
 
     def dragLeaveEvent(self, event):
         event.accept()
+        self._edge_scroll_stop()
         self._reset_drag_preview()
 
     def _ensure_drag_payload_from_event(self, event):
@@ -2407,6 +2435,13 @@ class TimelineWidgetBase(RazorMixin, QWidget):
         if not view_ratio:
             return
 
+        # Scrolling on past the end: give the timeline more room (it shrinks back to its clips on the next edit)
+        if delta > 0 and self.scrollbar_position[1] >= 1.0 - 1e-4:
+            if self._extend_for_scroll(10.0):
+                self._pending_hscroll_delta += delta
+                self._hscroll_timer.start(30)
+                return
+
         new_left = self.scrollbar_position[0] + delta * view_ratio * 0.1
         new_left = max(0.0, min(new_left, 1.0 - view_ratio))
         self.scrollbar_position[0] = new_left
@@ -2912,13 +2947,125 @@ class TimelineWidgetBase(RazorMixin, QWidget):
         if not timeline:
             return
 
+        # The timeline is always about TIMELINE_ROOM seconds longer than its last clip, shrinking as well as
+        # growing, so the scrollbar covers the edit and not minutes of empty track. Scrolling or dragging a clip
+        # past the end adds room as needed (see _extend_for_scroll). Not while the end is being dragged by hand
+        # or a clip is being dragged.
+        if getattr(self, "_project_duration_override", None) is not None or getattr(self, "mouse_dragging", False):
+            return
         furthest = self._furthest_timeline_edge()
         current = float(get_app().project.get("duration") or 0.0)
-        # Respect a manually shortened timeline, including one ending exactly at
-        # the last clip. Add working room only when content exceeds its boundary.
-        if furthest > current + 1e-3:
-            desired = furthest + 10.0
-            timeline.resizeTimeline(desired)
+        desired = round(max(TIMELINE_ROOM, furthest + TIMELINE_ROOM), 2)
+        if abs(desired - current) > 0.5:
+            self._resize_timeline_quietly(timeline, desired)
+
+    @staticmethod
+    def _resize_timeline_quietly(timeline, seconds):
+        """Change the timeline's length without marking the project unsaved: the length follows the clips
+        automatically (export uses the last clip, not this), so opening a project must not ask to save it."""
+        project = get_app().project
+        was_dirty = bool(getattr(project, "has_unsaved_changes", False))
+        timeline.resizeTimeline(seconds)
+        if not was_dirty:
+            project.has_unsaved_changes = False
+
+    # ------------------------------------------------------------------ scroll while dragging near an edge
+    EDGE_ZONE = 40.0          # pixels from the left / right edge where a drag starts scrolling the view
+    EDGE_STEP = 16.0          # pixels scrolled per tick at full speed (ticks every 30 ms)
+
+    def _edge_scroll_check(self, x, on_tick, external=False, y=None):
+        """While dragging, a pointer near the left / right edge scrolls through time, and near the top / bottom of
+        the tracks scrolls through the tracks, faster the closer it is to the edge; `on_tick` re-places the
+        dragged items after each scroll step."""
+        left = float(self.track_name_width)
+        right = float(self.width() - self.scroll_bar_thickness)
+        speed = 0.0
+        if x < left + self.EDGE_ZONE:
+            speed = -min(1.5, ((left + self.EDGE_ZONE) - x) / self.EDGE_ZONE)
+        elif x > right - self.EDGE_ZONE:
+            speed = min(1.5, (x - (right - self.EDGE_ZONE)) / self.EDGE_ZONE)
+        vspeed = 0.0
+        if y is not None:
+            top = float(self.ruler_height)
+            bottom = float(self.height() - self.scroll_bar_thickness)
+            zone = self.EDGE_ZONE * 0.75
+            if top <= y < top + zone:
+                vspeed = -min(1.5, ((top + zone) - y) / zone)
+            elif y > bottom - zone:
+                vspeed = min(1.5, (y - (bottom - zone)) / zone)
+        self._edge_scroll_vspeed = vspeed
+        self._edge_scroll_speed = speed
+        self._edge_scroll_tick_cb = on_tick
+        self._edge_scroll_external = external
+        timer = getattr(self, "_edge_scroll_timer", None)
+        if timer is None:
+            timer = self._edge_scroll_timer = QTimer(self)
+            timer.setInterval(30)
+            timer.timeout.connect(self._edge_scroll_tick)
+        if (speed or vspeed) and not timer.isActive():
+            timer.start()
+        elif not (speed or vspeed) and timer.isActive():
+            timer.stop()
+
+    def _edge_scroll_stop(self):
+        timer = getattr(self, "_edge_scroll_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._edge_scroll_speed = 0.0
+        self._edge_scroll_vspeed = 0.0
+
+    def _edge_scroll_tick(self):
+        speed = float(getattr(self, "_edge_scroll_speed", 0.0) or 0.0)
+        vspeed = float(getattr(self, "_edge_scroll_vspeed", 0.0) or 0.0)
+        button_down = bool(QApplication.mouseButtons() & Qt.LeftButton) or bool(
+            getattr(self, "_touch_mouse_down", False))
+        still_dragging = (bool(getattr(self, "_edge_scroll_external", False))
+                          or (bool(getattr(self, "dragging_items", None)) and button_down))
+        if not (speed or vspeed) or not still_dragging:
+            self._edge_scroll_stop()
+            return
+        moved = bool(speed) and self._scroll_view_by(speed * self.EDGE_STEP)
+        moved = (bool(vspeed) and self._scroll_tracks_by(vspeed * self.EDGE_STEP * 0.6)) or moved
+        if moved:
+            callback = getattr(self, "_edge_scroll_tick_cb", None)
+            if callback is not None:
+                callback()
+
+    def _scroll_view_by(self, pixels):
+        """Scroll the view sideways by `pixels`, adding timeline room at the right end. True when it moved."""
+        view_w = float(self.scrollbar_position[3] or 0.0)
+        if view_w <= 0.0:
+            return False
+        timeline_w = float(self.scrollbar_position[2] or view_w)
+        offset = float(getattr(self, "h_scroll_offset", 0.0) or 0.0)
+        max_offset = max(0.0, timeline_w - view_w)
+        if pixels > 0 and offset >= max_offset - 0.5:
+            self._extend_for_scroll(5.0)
+            timeline_w = float(self.scrollbar_position[2] or view_w)
+            max_offset = max(0.0, timeline_w - view_w)
+        new_offset = max(0.0, min(offset + pixels, max_offset))
+        if abs(new_offset - offset) < 0.01 or timeline_w <= 0.0:
+            return False
+        self.h_scroll_offset = new_offset
+        self.scrollbar_position[0] = new_offset / timeline_w
+        self.scrollbar_position[1] = min(1.0, (new_offset + view_w) / timeline_w)
+        self.is_auto_center = False
+        self.geometry.mark_dirty()
+        self._update_scrollbar_handles()
+        get_app().window.TimelineScrolled.emit(list(self.scrollbar_position))
+        self._schedule_viewport_thumbnail_reset()
+        self.update()
+        return True
+
+    def _extend_for_scroll(self, seconds=10.0):
+        """Scrolled (or dragged a clip) right up to the end: make the timeline a little longer. The extra room
+        lasts until the next edit, which sizes the timeline to its clips again."""
+        timeline = getattr(self.win, "timeline", None)
+        if not timeline:
+            return False
+        current = float(get_app().project.get("duration") or 0.0)
+        self._resize_timeline_quietly(timeline, current + seconds)
+        return True
 
     def _clip_menu_rect(self, rect):
         if not self.clip_painter.menu_pix:

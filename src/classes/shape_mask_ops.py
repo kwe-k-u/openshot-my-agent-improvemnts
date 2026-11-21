@@ -66,7 +66,40 @@ def valid_shape(shape):
         return float(shape.get("w", 0.0)) > 0.002 and float(shape.get("h", 0.0)) > 0.002
     if shape.get("type") == "pen":
         return len(shape.get("points") or []) >= 3
+    if shape.get("type") == "curve":
+        nodes = shape.get("nodes") or []
+        return len(nodes) >= 2 and all(isinstance(n, dict) and "p" in n for n in nodes)
     return False
+
+
+SETTINGS_KEY = "cutout_mask_settings"    # a clip's cut-out Soft edge / Invert, kept while it has no shapes
+
+
+def get_settings(clip_id, effect_id=None):
+    """Soft edge and Invert of a mask, also when it has no shapes (they are kept when the shapes are removed)."""
+    settings = {"feather": 8.0, "invert": False}
+    clip = Clip.get(id=clip_id)
+    if not clip or not isinstance(clip.data, dict):
+        return settings
+    if effect_id:
+        saved = (find_effect(clip.data, effect_id) or {}).get("shape_mask") or {}
+    else:
+        saved = (find_cutout(clip.data) or {}).get("shape_mask") or clip.data.get(SETTINGS_KEY) or {}
+    if isinstance(saved, dict):
+        if saved.get("feather") is not None:
+            settings["feather"] = float(saved.get("feather") or 0)
+        settings["invert"] = bool(saved.get("invert", False))
+    return settings
+
+
+def mask_or_settings(clip_id, effect_id=None):
+    """The mask to edit: the saved shapes, or none yet with the saved Soft edge / Invert."""
+    mask = get_mask(clip_id, effect_id)
+    if mask:
+        return mask
+    mask = empty_mask()
+    mask.update(get_settings(clip_id, effect_id))
+    return mask
 
 
 def _next_order(effects):
@@ -92,16 +125,24 @@ def apply_mask(clip_id, effect_id, mask):
     target = find_effect(data, effect_id) if effect_id else find_cutout(data)
     cutout = effect_id is None or bool(target and target.get("ui-menu") == MARK)
 
+    settings = {"feather": feather, "invert": invert}
     if not shapes:
-        if target is None:
-            return False
+        # The shapes go, but the Soft edge / Invert chosen for this mask stay for the next one drawn
         if cutout:
-            effects.remove(target)
+            changed = data.get(SETTINGS_KEY) != settings
+            data[SETTINGS_KEY] = settings
+            if target is not None:
+                effects.remove(target)
+            elif not changed:
+                return False
         else:
+            if target is None:
+                return False
             target["mask_reader"] = {}
-            target["mask_invert"] = False
-            target["shape_mask"] = {}    # (a removed key would be kept when the project merges the clip back in)
+            target["shape_mask"] = {"shapes": [], "feather": feather, "invert": invert}
     else:
+        if cutout:
+            data[SETTINGS_KEY] = settings
         if target is None:
             effect = openshot.EffectInfo().CreateEffect("Mask")
             effect.Id(get_app().project.generate_id())

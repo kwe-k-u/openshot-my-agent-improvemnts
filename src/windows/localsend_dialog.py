@@ -520,6 +520,10 @@ class LocalSendDialog(QtWidgets.QDialog):
         # 99% at most until the other device has confirmed every file
         percent = 100 if transfer.state == "done" else (min(99, int(100 * transfer.sent / transfer.total)) if transfer.total else 0)
         bar.setValue(percent)
+        # Green when the transfer worked, red when it failed, grey when cancelled
+        from windows.task_center import color_bar
+        color_bar(bar, transfer.state)
+        bar.setFormat({"failed": _("Failed"), "cancelled": _("Cancelled")}.get(transfer.state, "%p%"))
         attempt = _(" (attempt %d)") % transfer.attempt if transfer.attempt > 1 else ""
         if transfer.state == "waiting":
             text = _("Waiting for %s to accept...") % alias

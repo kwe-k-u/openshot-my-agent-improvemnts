@@ -162,10 +162,38 @@ def smooth_closed_path(points):
     return path
 
 
+def curve_path(nodes, width, height, closed=True):
+    """A Bezier path through curve nodes. Each node is {"p": [x, y], "i": [x, y], "o": [x, y]} in 0..1 picture
+    coordinates: the anchor point and its incoming / outgoing handles (a handle on its anchor makes a corner)."""
+    path = QtGui.QPainterPath()
+    pts = []
+    for node in nodes or []:
+        try:
+            p, i, o = node["p"], node.get("i", node["p"]), node.get("o", node["p"])
+            pts.append((QtCore.QPointF(float(p[0]) * width, float(p[1]) * height),
+                        QtCore.QPointF(float(i[0]) * width, float(i[1]) * height),
+                        QtCore.QPointF(float(o[0]) * width, float(o[1]) * height)))
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+    if not pts:
+        return path
+    path.moveTo(pts[0][0])
+    count = len(pts)
+    for index in range(count if closed else count - 1):
+        a, b = pts[index], pts[(index + 1) % count]
+        path.cubicTo(a[2], b[1], b[0])
+    if closed:
+        path.closeSubpath()
+    return path
+
+
 def shape_path(shape, width, height):
     """One drawn shape as a QPainterPath in pixel coordinates of a width x height picture."""
     path = QtGui.QPainterPath()
     kind = (shape or {}).get("type")
+    if kind == "curve":
+        nodes = shape.get("nodes") or []
+        return curve_path(nodes, width, height) if len(nodes) >= 2 else path
     if kind == "rect":
         x, y = float(shape.get("x", 0.0)) * width, float(shape.get("y", 0.0)) * height
         w, h = float(shape.get("w", 0.0)) * width, float(shape.get("h", 0.0)) * height
@@ -210,6 +238,9 @@ def shapes_path(shapes, feather, invert, width, height):
         for key, value in sorted((shape or {}).items()):
             if key == "points":
                 out[key] = [[round(float(a), 4), round(float(b), 4)] for a, b in value]
+            elif key == "nodes":
+                out[key] = [{k: [round(float(v[0]), 4), round(float(v[1]), 4)] for k, v in sorted(node.items())}
+                            for node in value]
             elif isinstance(value, float):
                 out[key] = round(value, 4)
             else:

@@ -269,24 +269,30 @@ class TimelineHelperTests(unittest.TestCase):
                     mixin._projectResizeEdgeTick(helper)
                     helper._project_resize_timer.stop.assert_called_once()
 
-    def test_project_duration_only_grows_when_content_exceeds_chosen_end(self):
+    def test_project_duration_follows_content_with_twenty_seconds_of_room(self):
+        # The timeline is always about 20 s longer than its last clip: it grows and shrinks with the content
+        # (export ends at the last clip, so the room is never rendered), and a small difference is left alone.
         for current, furthest, expected in (
-            (60.0, 40.0, None), (40.0, 40.0, None),
-            (400.0, 395.0, None), (40.0, 40.1, 50.1),
+            (60.0, 40.0, None), (40.0, 40.0, 60.0),
+            (400.0, 395.0, 415.0), (420.0, 400.2, None), (40.0, 40.1, 60.1), (300.0, 8.0, 28.0), (0.0, 0.0, 20.0),
         ):
             with self.subTest(current=current, furthest=furthest):
                 resize = MagicMock()
                 helper = types.SimpleNamespace(
                     win=types.SimpleNamespace(timeline=types.SimpleNamespace(resizeTimeline=resize)),
                     _furthest_timeline_edge=lambda: furthest,
+                    _resize_timeline_quietly=self.qwidget_base_module.TimelineWidgetBase._resize_timeline_quietly,
                 )
-                app = types.SimpleNamespace(project={"duration": current})
+                project = types.SimpleNamespace(get=lambda key, current=current: current if key == "duration" else None,
+                                                has_unsaved_changes=False)
+                app = types.SimpleNamespace(project=project)
                 with patch.object(self.qwidget_base_module, "get_app", return_value=app):
                     self.qwidget_base_module.TimelineWidgetBase._update_project_duration(helper)
                 if expected is None:
                     resize.assert_not_called()
                 else:
                     resize.assert_called_once_with(expected)
+                self.assertFalse(project.has_unsaved_changes)
 
     def test_dense_top_clip_border_is_not_overpainted_by_cache_lane(self):
         for theme_class in (self.humanity_theme_module.HumanityDarkTimelineTheme,

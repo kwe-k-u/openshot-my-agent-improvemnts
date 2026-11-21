@@ -987,7 +987,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
         renderer.present.connect(self.present)
 
     def mouseDoubleClickEvent(self, event):
-        if self.mask_editor.handle_double_click(event):
+        if getattr(self, "mask_editor", None) is not None and self.mask_editor.handle_double_click(event):
             event.accept()
             return
         text = getattr(getattr(self, "win", None), "direct_text", None)
@@ -1005,7 +1005,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
     def mousePressEvent(self, event):
         """Capture mouse press event on video preview window"""
         event.accept()
-        if self.mask_editor.handle_press(event):
+        if getattr(self, "mask_editor", None) is not None and self.mask_editor.handle_press(event):
             return
         text = getattr(getattr(self, "win", None), "direct_text", None)
         if text and text.draft is not None:
@@ -1157,7 +1157,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
     def mouseReleaseEvent(self, event):
         event.accept()
         """Capture mouse release event on video preview window"""
-        if self.mask_editor.handle_release(event):
+        if getattr(self, "mask_editor", None) is not None and self.mask_editor.handle_release(event):
             return
         if getattr(self, "middle_pan_active", False):
             self.mouse_pressed = False
@@ -1437,7 +1437,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
 
     def mouseMoveEvent(self, event):
         """Capture mouse events on video preview window """
-        if self.mask_editor.handle_move(event):
+        if getattr(self, "mask_editor", None) is not None and self.mask_editor.handle_move(event):
             event.accept()
             return
         text = getattr(getattr(self, "win", None), "direct_text", None)
@@ -1837,8 +1837,13 @@ class VideoWidget(QWidget, updates.UpdateInterface):
 
                     mods_now = QCoreApplication.instance().keyboardModifiers()
                     is_corner = self.transform_mode in self.CORNER_MODES
-                    if is_corner and modifiers_has(mods_now, Qt.ShiftModifier):
-                        # Shift: keep the aspect ratio (follow whichever axis moved more)
+                    # Corners follow the X / Y link of the inspector's Scale: linked keeps the aspect ratio.
+                    # Shift does the opposite of the link for this drag (free when linked, locked when not).
+                    panel = getattr(getattr(self, "win", None), "inspectorPanel", None)
+                    linked = bool(getattr(panel, "_link_scale", False))
+                    keep_ratio = linked != modifiers_has(mods_now, Qt.ShiftModifier)
+                    if is_corner and keep_ratio and not modifiers_has(mods_now, Qt.ControlModifier):
+                        # keep the aspect ratio (follow whichever axis moved more)
                         rel_x = scale_x / start_x - 1.0
                         rel_y = scale_y / start_y - 1.0
                         rel = rel_x if abs(rel_x) >= abs(rel_y) else rel_y

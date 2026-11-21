@@ -55,6 +55,8 @@ class MaskEditor(QObject):
         self.pen_down = None
         self.pen_free = False
         self.pen_cursor = None
+        self.curve_nodes = []       # curve pen: nodes placed so far ({"p", "i", "o"} in 0..1)
+        self.curve_pulling = False  # the button is held after placing a node: dragging out its handles
         self.drag = None
         self._filter_installed = False
 
@@ -62,7 +64,7 @@ class MaskEditor(QObject):
     def start(self, clip_id, effect_id=None, tool=None):
         """Begin editing the mask of a clip (cut-out) or of one of its effects."""
         self.clip_id, self.effect_id = clip_id, effect_id
-        self.mask = ops.get_mask(clip_id, effect_id) or ops.empty_mask()
+        self.mask = ops.mask_or_settings(clip_id, effect_id)
         self.sel = len(self.mask["shapes"]) - 1 if self.mask["shapes"] else -1
         self.active = True
         self._geom_key = None
@@ -131,6 +133,8 @@ class MaskEditor(QObject):
         self.pen_down = None
         self.pen_free = False
         self.pen_cursor = None
+        self.curve_nodes = []
+        self.curve_pulling = False
         self.drag = None
 
     def _cursor(self):
@@ -197,8 +201,19 @@ class MaskEditor(QObject):
                 "br": (x + w, y + h), "b": (x + w / 2, y + h), "bl": (x, y + h), "l": (x, y + h / 2)}
 
     def _hit_handle(self, shape, pos):
-        """Handle of the selected shape under `pos`: ("rect", name) or ("point", index)."""
+        """Handle of the selected shape under `pos`: ("rect", name), ("point", index), or for a curve
+        ("in" | "out" | "anchor", index)."""
         if shape is None:
+            return None
+        if shape["type"] == "curve":
+            nodes = shape.get("nodes") or []
+            for index, node in enumerate(nodes):       # handles first: they sit on top of the anchors
+                for which in ("o", "i"):
+                    if node[which] != node["p"] and self._dist(self.to_screen(*node[which]), pos) <= PICK:
+                        return ("out" if which == "o" else "in", index)
+            for index, node in enumerate(nodes):
+                if self._dist(self.to_screen(*node["p"]), pos) <= PICK:
+                    return ("anchor", index)
             return None
         if shape["type"] == "rect":
             for name, (nx, ny) in self._rect_handle_points(shape).items():
@@ -226,6 +241,56 @@ class MaskEditor(QObject):
             if self._dist(closest, pos) <= 6.0:
                 return i + 1
         return None
+
+    @staticmethod
+    def _bezier(p0, p1, p2, p3, t):
+        u = 1.0 - t
+        return [u * u * u * p0[k] + 3 * u * u * t * p1[k] + 3 * u * t * t * p2[k] + t * t * t * p3[k] for k in (0, 1)]
+
+    def _hit_curve_edge(self, shape, pos):
+        """(segment index, t) of the curve edge under `pos`, or None."""
+        nodes = shape.get("nodes") or []
+        count = len(nodes)
+        best = None
+        for index in range(count):
+            a, b = nodes[index], nodes[(index + 1) % count]
+            for step in range(25):
+                t = step / 24.0
+                point = self._bezier(a["p"], a["o"], b["i"], b["p"], t)
+                dist = self._dist(self.to_screen(*point), pos)
+                if dist <= 6.0 and (best is None or dist < best[0]):
+                    best = (dist, index, t)
+        return (best[1], best[2]) if best else None
+
+    @staticmethod
+    def _split_curve(shape, index, t):
+        """Add a node on segment `index` at `t` without changing the curve's shape (de Casteljau)."""
+        nodes = shape["nodes"]
+        a, b = nodes[index], nodes[(index + 1) % len(nodes)]
+        lerp = lambda u, v: [u[0] + (v[0] - u[0]) * t, u[1] + (v[1] - u[1]) * t]
+        p01, p12, p23 = lerp(a["p"], a["o"]), lerp(a["o"], b["i"]), lerp(b["i"], b["p"])
+        p012, p123 = lerp(p01, p12), lerp(p12, p23)
+        point = lerp(p012, p123)
+        a["o"], b["i"] = p01, p23
+        nodes.insert(index + 1, {"p": point, "i": p012, "o": p123})
+        return index + 1
+
+    @staticmethod
+    def _toggle_corner(shape, index):
+        """Double-click on a curve anchor: a corner gets smooth handles, a smooth node becomes a corner."""
+        nodes = shape["nodes"]
+        node = nodes[index]
+        if node["i"] != node["p"] or node["o"] != node["p"]:
+            node["i"], node["o"] = list(node["p"]), list(node["p"])
+            return
+        prev, nxt = nodes[index - 1]["p"], nodes[(index + 1) % len(nodes)]["p"]
+        dx, dy = nxt[0] - prev[0], nxt[1] - prev[1]
+        length = math.hypot(dx, dy) or 1.0
+        reach = min(math.hypot(nxt[0] - node["p"][0], nxt[1] - node["p"][1]),
+                    math.hypot(prev[0] - node["p"][0], prev[1] - node["p"][1])) / 3.0
+        ux, uy = dx / length * reach, dy / length * reach
+        node["o"] = [node["p"][0] + ux, node["p"][1] + uy]
+        node["i"] = [node["p"][0] - ux, node["p"][1] - uy]
 
     def _shape_at(self, nx, ny):
         for index in range(len(self.mask["shapes"]) - 1, -1, -1):
@@ -263,6 +328,19 @@ class MaskEditor(QObject):
             self.commit()
         self.vw.update()
 
+    def _finish_curve(self):
+        nodes = [copy.deepcopy(n) for n in self.curve_nodes]
+        self.curve_nodes = []
+        self.curve_pulling = False
+        self.pen_cursor = None
+        if len(nodes) >= 2:
+            self.mask["shapes"].append({"type": "curve", "nodes": nodes})
+            self.sel = len(self.mask["shapes"]) - 1
+            self.tool = None
+            self._cursor()
+            self.commit()
+        self.vw.update()
+
     # ------------------------------------------------------------------ mouse
     def handle_press(self, event):
         if not self.active or not self._geometry():
@@ -275,6 +353,10 @@ class MaskEditor(QObject):
             hit = self._hit_handle(shape, pos)
             if hit and hit[0] == "point" and len(shape["points"]) > 3:
                 del shape["points"][hit[1]]
+                self.commit()
+                self.vw.update()
+            elif hit and hit[0] == "anchor" and len(shape["nodes"]) > 2:
+                del shape["nodes"][hit[1]]
                 self.commit()
                 self.vw.update()
             return True
@@ -291,11 +373,26 @@ class MaskEditor(QObject):
             self.pen_points.append((nxc, nyc))
             self.pen_down = QPointF(pos)
             self.pen_free = False
+        elif self.tool == "curve":
+            if len(self.curve_nodes) >= 2 and self._dist(self.to_screen(*self.curve_nodes[0]["p"]), pos) <= PICK:
+                self._finish_curve()
+                return True
+            self.curve_nodes.append({"p": [nxc, nyc], "i": [nxc, nyc], "o": [nxc, nyc]})
+            self.curve_pulling = True
         else:
             shape = self._selected()
             hit = self._hit_handle(shape, pos)
+            # On the selected shape's edge: add a point there (checked before "inside", since the edge is inside too)
+            curve_edge = self._hit_curve_edge(shape, pos) if not hit and shape and shape["type"] == "curve" else None
+            edge = self._hit_edge(shape, pos) if not hit and shape and shape["type"] == "pen" else None
             if hit:
                 self.drag = {"kind": hit[0], "which": hit[1], "start": (nxc, nyc), "orig": copy.deepcopy(shape)}
+            elif curve_edge is not None:
+                index = self._split_curve(shape, *curve_edge)
+                self.drag = {"kind": "anchor", "which": index, "start": (nxc, nyc), "orig": copy.deepcopy(shape)}
+            elif edge is not None:
+                shape["points"].insert(edge, [nxc, nyc])
+                self.drag = {"kind": "point", "which": edge, "start": (nxc, nyc), "orig": copy.deepcopy(shape)}
             else:
                 index = self._shape_at(nx, ny)
                 if index >= 0:
@@ -303,14 +400,8 @@ class MaskEditor(QObject):
                     self.drag = {"kind": "move", "start": (nxc, nyc), "orig": copy.deepcopy(self.mask["shapes"][index])}
                     self.changed.emit()
                 else:
-                    shape = self._selected()
-                    edge = self._hit_edge(shape, pos) if shape and shape["type"] == "pen" else None
-                    if edge is not None:
-                        shape["points"].insert(edge, [nxc, nyc])
-                        self.drag = {"kind": "point", "which": edge, "start": (nxc, nyc), "orig": copy.deepcopy(shape)}
-                    else:
-                        self.sel = -1
-                        self.changed.emit()
+                    self.sel = -1
+                    self.changed.emit()
         self.vw.update()
         return True
 
@@ -334,12 +425,21 @@ class MaskEditor(QObject):
                     last = self.to_screen(*self.pen_points[-1])
                     if self._dist(last, pos) >= FREEHAND_STEP:
                         self.pen_points.append((nxc, nyc))
+        elif self.tool == "curve":
+            self.pen_cursor = (nxc, nyc)
+            if self.curve_pulling and self.curve_nodes and (buttons & Qt.LeftButton):
+                # Dragging after a click pulls out the node's handles, mirrored on both sides
+                node = self.curve_nodes[-1]
+                px, py = node["p"]
+                if self._dist(self.to_screen(px, py), pos) > 2.0:
+                    node["o"] = [nx, ny]
+                    node["i"] = [2 * px - nx, 2 * py - ny]
         elif self.drag is not None and (buttons & Qt.LeftButton):
-            self._apply_drag(nxc, nyc)
+            self._apply_drag(nxc, nyc, nx, ny, event.modifiers())
         else:
             hit = self._hit_handle(self._selected(), pos) if self.tool is None else None
             if hit:
-                self.vw.setCursor(QCursor(Qt.SizeAllCursor if hit[0] == "point" else Qt.PointingHandCursor))
+                self.vw.setCursor(QCursor(Qt.PointingHandCursor if hit[0] == "rect" else Qt.SizeAllCursor))
             elif self.tool is None and self._shape_at(nx, ny) >= 0:
                 self.vw.setCursor(QCursor(Qt.SizeAllCursor))
             else:
@@ -359,6 +459,8 @@ class MaskEditor(QObject):
                 self._finish_pen(smooth=True)
             self.pen_down = None
             self.pen_free = False
+        elif self.tool == "curve":
+            self.curve_pulling = False
         elif self.drag is not None:
             self.drag = None
             self.commit()
@@ -371,16 +473,34 @@ class MaskEditor(QObject):
         if self.tool == "pen" and len(self.pen_points) >= 3:
             self.pen_points.pop()      # the second click of the double-click added a duplicate point
             self._finish_pen(smooth=False)
+        elif self.tool == "curve":
+            nodes = self.curve_nodes
+            if len(nodes) >= 2 and self._dist(self.to_screen(*nodes[-1]["p"]), self.to_screen(*nodes[-2]["p"])) <= PICK:
+                nodes.pop()            # the second click of the double-click added the same node again
+            self._finish_curve()
+        elif self.tool is None and self._geometry():
+            shape = self._selected()
+            hit = self._hit_handle(shape, event.pos())
+            if hit and hit[0] == "anchor":
+                self.drag = None
+                self._toggle_corner(shape, hit[1])
+                self.commit()
+                self.vw.update()
         return True
 
     # ------------------------------------------------------------------ dragging existing shapes
-    def _apply_drag(self, nx, ny):
+    def _apply_drag(self, nx, ny, raw_x=None, raw_y=None, modifiers=Qt.NoModifier):
         drag = self.drag
         shape = self._selected()
         if shape is None:
             return
         orig = drag["orig"]
+        raw_x = nx if raw_x is None else raw_x
+        raw_y = ny if raw_y is None else raw_y
         dx, dy = nx - drag["start"][0], ny - drag["start"][1]
+        if orig["type"] == "curve" and drag["kind"] in ("move", "anchor", "in", "out"):
+            self._drag_curve(shape, orig, drag, nx, ny, raw_x, raw_y, dx, dy, modifiers)
+            return
         if drag["kind"] == "move":
             if orig["type"] == "rect":
                 shape["x"] = _clamp(orig["x"] + dx, 0.0, 1.0 - orig["w"])
@@ -407,6 +527,42 @@ class MaskEditor(QObject):
                 bottom = _clamp(ny, top + MIN_SIZE, 1.0)
             shape.update(x=left, y=top, w=right - left, h=bottom - top)
 
+    @staticmethod
+    def _drag_curve(shape, orig, drag, nx, ny, raw_x, raw_y, dx, dy, modifiers):
+        """Move a whole curve, one anchor (its handles come along) or one handle. A handle keeps the opposite one
+        in line (a smooth curve) unless Alt is held, which breaks them apart for a sharp turn."""
+        shift = lambda point, ax, ay: [point[0] + ax, point[1] + ay]
+        nodes = orig["nodes"]
+        if drag["kind"] == "move":
+            xs = [n["p"][0] for n in nodes]
+            ys = [n["p"][1] for n in nodes]
+            dx = _clamp(dx, -min(xs), 1.0 - max(xs))
+            dy = _clamp(dy, -min(ys), 1.0 - max(ys))
+            shape["nodes"] = [{k: shift(v, dx, dy) for k, v in n.items()} for n in nodes]
+            return
+        index = drag["which"]
+        if index >= len(nodes) or index >= len(shape["nodes"]):
+            return
+        node = nodes[index]
+        target = shape["nodes"][index]
+        if drag["kind"] == "anchor":
+            ax, ay = nx - node["p"][0], ny - node["p"][1]
+            shape["nodes"][index] = {k: shift(v, ax, ay) for k, v in node.items()}
+            return
+        mine, other = ("o", "i") if drag["kind"] == "out" else ("i", "o")
+        px, py = node["p"]
+        target[mine] = [raw_x, raw_y]
+        if not (modifiers & Qt.AltModifier):
+            ox, oy = node[other][0] - px, node[other][1] - py
+            other_len = math.hypot(ox, oy)
+            if other_len > 1e-6:
+                vx, vy = raw_x - px, raw_y - py
+                length = math.hypot(vx, vy)
+                if length > 1e-6:
+                    target[other] = [px - vx / length * other_len, py - vy / length * other_len]
+            else:
+                target[other] = list(node[other])
+
     # ------------------------------------------------------------------ keyboard (installed app-wide while editing)
     def _install_filter(self, on):
         app = QApplication.instance()
@@ -428,11 +584,18 @@ class MaskEditor(QObject):
         if key in (Qt.Key_Return, Qt.Key_Enter):
             if self.tool == "pen" and len(self.pen_points) >= 3:
                 self._finish_pen(smooth=False)
+            elif self.tool == "curve" and len(self.curve_nodes) >= 2:
+                self._finish_curve()
             else:
                 self.stop()
             return True
+        if key == Qt.Key_Backspace and self.tool == "curve" and self.curve_nodes:
+            self.curve_nodes.pop()
+            self.curve_pulling = False
+            self.vw.update()
+            return True
         if key == Qt.Key_Escape:
-            if self.rect_start is not None or self.pen_points:
+            if self.rect_start is not None or self.pen_points or self.curve_nodes:
                 self._cancel_gesture()
                 self.vw.update()
             elif self.tool:
@@ -497,6 +660,18 @@ class MaskEditor(QObject):
                 painter.drawLine(a, b)
             if self.pen_cursor is not None and self.pen_down is None:
                 painter.drawLine(pts[-1], QPointF(self.pen_cursor[0] * sw, self.pen_cursor[1] * sh))
+        if self.curve_nodes:
+            painter.setPen(dash)
+            painter.setBrush(QBrush(QColor(47, 140, 255, 40)) if len(self.curve_nodes) >= 2 else Qt.NoBrush)
+            painter.drawPath(shape_masks.curve_path(self.curve_nodes, sw, sh, closed=False))
+            if self.pen_cursor is not None and not self.curve_pulling:
+                last = self.curve_nodes[-1]
+                rubber = QPainterPath(QPointF(last["p"][0] * sw, last["p"][1] * sh))
+                rubber.cubicTo(QPointF(last["o"][0] * sw, last["o"][1] * sh),
+                               QPointF(self.pen_cursor[0] * sw, self.pen_cursor[1] * sh),
+                               QPointF(self.pen_cursor[0] * sw, self.pen_cursor[1] * sh))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(rubber)
 
         # handles and point markers are drawn in screen space so they keep their size
         painter.resetTransform()
@@ -504,7 +679,9 @@ class MaskEditor(QObject):
         painter.setBrush(QBrush(QColor("white")))
         shape = self._selected()
         if shape is not None and self.tool is None:
-            if shape["type"] == "rect":
+            if shape["type"] == "curve":
+                self._paint_curve_handles(painter, shape.get("nodes") or [], accent)
+            elif shape["type"] == "rect":
                 for nx, ny in self._rect_handle_points(shape).values():
                     p = self.to_screen(nx, ny)
                     painter.drawRect(QRectF(p.x() - HANDLE, p.y() - HANDLE, 2 * HANDLE, 2 * HANDLE))
@@ -517,8 +694,31 @@ class MaskEditor(QObject):
                 p = self.to_screen(nx, ny)
                 painter.setBrush(QBrush(accent if i == 0 else QColor("white")))
                 painter.drawEllipse(p, HANDLE if i == 0 else HANDLE - 1.5, HANDLE if i == 0 else HANDLE - 1.5)
+        if self.curve_nodes:
+            self._paint_curve_handles(painter, self.curve_nodes, accent, first_marked=True,
+                                      only=[len(self.curve_nodes) - 1])
         self._paint_hint(painter)
         painter.restore()
+
+    def _paint_curve_handles(self, painter, nodes, accent, first_marked=False, only=None):
+        """Anchors as squares, handles as dots on thin lines (only the nodes in `only` show their handles)."""
+        line = QPen(QColor(255, 255, 255, 200), 1.0)
+        line.setCosmetic(True)
+        for index, node in enumerate(nodes):
+            anchor = self.to_screen(*node["p"])
+            if only is None or index in only:
+                for which in ("i", "o"):
+                    if node[which] != node["p"]:
+                        handle = self.to_screen(*node[which])
+                        painter.setPen(line)
+                        painter.drawLine(anchor, handle)
+                        painter.setPen(QPen(accent, 1.5))
+                        painter.setBrush(QBrush(accent))
+                        painter.drawEllipse(handle, HANDLE - 1.5, HANDLE - 1.5)
+            painter.setPen(QPen(accent, 1.5))
+            painter.setBrush(QBrush(accent if (first_marked and index == 0) else QColor("white")))
+            size = HANDLE - 0.5
+            painter.drawRect(QRectF(anchor.x() - size, anchor.y() - size, 2 * size, 2 * size))
 
     def _hint(self):
         _ = get_app()._tr
@@ -526,9 +726,14 @@ class MaskEditor(QObject):
             return _("Square: drag on the picture. Esc cancels.")
         if self.tool == "pen":
             return _("Pen: click to add points, or drag to draw freehand. Click the first point, double-click or press Enter to close. Backspace removes a point. Esc cancels.")
+        if self.tool == "curve":
+            return _("Curve: click for a corner, click and drag to pull out handles. Click the first point, double-click or press Enter to close. Backspace removes a point. Esc cancels.")
+        shape = self._selected()
+        if shape is not None and shape.get("type") == "curve":
+            return _("Drag points or handles to reshape (Alt breaks a handle pair). Click the edge to add a point, double-click a point for corner / smooth, right-click to delete it.")
         if self.mask["shapes"]:
             return _("Drag a handle to reshape, drag inside a shape to move it, right-click a pen point to delete it. Delete removes the shape. Esc or Enter when finished.")
-        return _("Choose Square or Pen to draw the mask.")
+        return _("Choose Square, Pen or Curve to draw the mask.")
 
     def _paint_hint(self, painter):
         text = self._hint()

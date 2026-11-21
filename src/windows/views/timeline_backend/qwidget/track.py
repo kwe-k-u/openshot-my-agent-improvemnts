@@ -355,6 +355,20 @@ class TrackInteractionMixin:
             tag = track_types.tag(track.data.get("track_type"))
             if tag:
                 label = "%s · %s" % (label, tag)
+            # what the track menu has switched on, so it can be seen at a glance
+            try:
+                from windows.shell.tracks import is_muted, track_kinds
+                from classes import track_audio
+                number = track.data.get("number")
+                kind = track_kinds().get(number, ("video",))[0]
+                if kind == "video" and is_muted(number):
+                    label += " · Muted"
+                if track.data.get(track_audio.MAGNET_KEY):
+                    label += " · Magnet"
+                if track.data.get(track_audio.LIMIT_KEY) is not None:
+                    label += " · ≤%s dB" % track.data.get(track_audio.LIMIT_KEY)
+            except Exception:    # pylint: disable=broad-except
+                pass
         return label
 
     def _track_base_label(self, track):

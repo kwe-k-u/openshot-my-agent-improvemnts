@@ -54,6 +54,9 @@ from classes import ui_util
 from classes import openshot_rc  # noqa
 from classes.logger import log
 from classes.app import get_app
+from classes import track_audio
+
+EVERY_TIMELINE = "__every_timeline__"     # "Every timeline" in the timeline picker
 from classes.metrics import track_metric_screen, track_metric_error
 from classes.query import File
 from windows.confetti import celebrate_export
@@ -1041,7 +1044,64 @@ class Export(QDialog):
         return sorted(widgets, key=_pos_key)
 
     def accept(self):
-        """ Start exporting video """
+        """ Start exporting video (every timeline in turn when "Every timeline" is picked) """
+        if getattr(self, "export_every_timeline", False) and not getattr(self, "_batch_active", False):
+            return self._accept_every_timeline()
+        return self._accept_one()
+
+    def _accept_every_timeline(self):
+        """Export each timeline of the project with the same settings, one file each, named
+        "<name> - <timeline>". Stops when one fails or is cancelled. One LocalSend offer at the end."""
+        from classes import timelines as project_timelines
+        _ = get_app()._tr
+        ids = [entry.get("id") for entry in project_timelines.entries() if entry.get("id")]
+        # the name in the box, without a " - <timeline>" a single-timeline export may have added
+        base = self.txtFileName.text().strip() or getattr(self, "_project_file_name", "") or "Untitled Project"
+        for entry in project_timelines.entries():
+            suffix = " - %s" % (entry.get("name") or "")
+            if base.endswith(suffix) and len(base) > len(suffix):
+                base = base[:-len(suffix)]
+                break
+        host = getattr(self, "host", None)
+        batch = host.begin_offer_batch() if host is not None and hasattr(host, "begin_offer_batch") else None
+        self._batch_active = True
+        finished = []
+        try:
+            for number, timeline_id in enumerate(ids, 1):
+                self.export_timeline_id = timeline_id
+                try:
+                    self.timeline.Close()
+                except Exception:    # pylint: disable=broad-except
+                    pass
+                if not self.load_export_timeline():
+                    break
+                self.updateFrameRate(set_limits=True)    # the whole of this timeline
+                self.txtFileName.setText("%s - %s" % (base, project_timelines.name_of(timeline_id)))
+                try:
+                    get_app().window.statusBar.showMessage(
+                        _("Exporting timeline %(n)d of %(total)d: %(name)s") % {
+                            "n": number, "total": len(ids), "name": project_timelines.name_of(timeline_id)}, 8000)
+                except Exception:    # pylint: disable=broad-except
+                    pass
+                self._last_export_ok = False
+                self._accept_one()
+                if not getattr(self, "_last_export_ok", False):
+                    break
+                finished.append(timeline_id)
+        finally:
+            self._batch_active = False
+            self.txtFileName.setText(base)
+            if batch is not None:
+                host.finish_offer_batch(batch)
+        try:
+            get_app().window.statusBar.showMessage(
+                _("Exported %(done)d of %(total)d timelines") % {"done": len(finished), "total": len(ids)}, 12000)
+        except Exception:    # pylint: disable=broad-except
+            pass
+        return finished
+
+    def _accept_one(self):
+        """ Export the chosen timeline """
         # Don't start an export that FFmpeg would reject
         validation = getattr(self, "validation", None)
         if validation:
@@ -1181,7 +1241,7 @@ class Export(QDialog):
             self.project.apply_profile(profile)
 
             # Update the timeline with rescaled keyframes and adjusted profile's FPS precision
-            self.timeline.SetJson(json.dumps(self.project._data))
+            self.timeline.SetJson(json.dumps(track_audio.engine_project(self.project._data)))
 
         # Re-update the timeline FPS again (since the timeline just got clobbered)
         self.updateFrameRate(set_limits=False)
@@ -1351,6 +1411,9 @@ class Export(QDialog):
                 msg.setText(_("Sorry, there was an error exporting your video: \n%s") % friendly_error)
                 msg.exec_()
 
+        # Remember how it went (exporting every timeline stops at the first that does not finish)
+        self._last_export_ok = bool(export_succeeded) and not export_error
+
         # Notify window of export started
         self.ExportEnded.emit(export_file_path)
 
@@ -1371,8 +1434,8 @@ class Export(QDialog):
         get_app().window.timeline_sync.timeline.SetCache(self.old_cache_object)
         get_app().window.cache_object = self.old_cache_object
 
-        # Handle end of export (for non-canceled exports)
-        if self.s.get("show_finished_window") and self.exporting:
+        # Handle end of export (for non-canceled exports). While exporting every timeline the dialog stays open.
+        if (self.s.get("show_finished_window") or getattr(self, "_batch_active", False)) and self.exporting:
             # Done replaces Cancel; Export stays, for another run with different settings
             self.cancel_button.setVisible(False)
             self.close_button.setVisible(True)
@@ -1435,7 +1498,7 @@ class Export(QDialog):
         settings = openshot.Settings.Instance()
         start, end = video_settings.get("start_frame"), video_settings.get("end_frame")
         job = Path(tempfile.mkdtemp(prefix="openshot-export-"))
-        spec = {"project": json.loads(json.dumps(self.project._data)), "output": export_file_path,
+        spec = {"project": json.loads(json.dumps(track_audio.engine_project(self.project._data))), "output": export_file_path,
                 "job_id": job.name.split("-")[-1], "start": start, "end": end,
                 "max_size": [video_settings.get("width"), video_settings.get("height")],
                 "video": video_settings, "audio": audio_settings,
@@ -1555,6 +1618,9 @@ class Export(QDialog):
         self.cboTimeline = QComboBox(self)
         for item in items:
             self.cboTimeline.addItem(item.get("name") or "Timeline", item.get("id"))
+        if len(items) > 1:
+            self.cboTimeline.addItem(get_app()._tr("Every timeline (a file each)"), EVERY_TIMELINE)
+        self.export_every_timeline = False
         self.cboTimeline.setCurrentIndex(max(0, self.cboTimeline.findData(self.export_timeline_id)))
         self.cboTimeline.currentIndexChanged.connect(self._timeline_picked)
         row = QWidget(self)
@@ -1592,6 +1658,14 @@ class Export(QDialog):
 
     def _timeline_picked(self, _index):
         timeline_id = self.cboTimeline.currentData()
+        if timeline_id == EVERY_TIMELINE:
+            # each timeline is loaded in turn when the export starts; the name gets " - <timeline>" then
+            self.export_every_timeline = True
+            base = getattr(self, "_project_file_name", "")
+            if base:
+                self.txtFileName.setText(base)
+            return
+        self.export_every_timeline = False
         if not timeline_id or timeline_id == self.export_timeline_id or self.exporting:
             return
         self.export_timeline_id = timeline_id
@@ -1643,7 +1717,7 @@ class Export(QDialog):
 
         # Load the "export" Timeline reader with the JSON from the real timeline
         try:
-            json_timeline = json.dumps(self.project._data)
+            json_timeline = json.dumps(track_audio.engine_project(self.project._data))  # track volume limits applied
             self.timeline.SetJson(json_timeline)
         except Exception as ex:
             msg = QMessageBox()

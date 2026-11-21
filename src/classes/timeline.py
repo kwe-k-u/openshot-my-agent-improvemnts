@@ -70,8 +70,43 @@ class TimelineSync(UpdateInterface):
         # Connect to signal
         self.window.MaxSizeChanged.connect(self.MaxSizeChangedCB)
 
+        # Background rendering resumes this long after the last edit (see _resume_caching)
+        self._resume_timer = QTimer()
+        self._resume_timer.setSingleShot(True)
+        self._resume_timer.setInterval(700)
+        self._resume_timer.timeout.connect(self._resume_caching)
+        self._track_limits = {}
+
+    def _resume_caching(self):
+        """An edit has settled: let the preview render ahead in the background again (it was paused so a live
+        drag does not render frames that are about to change). Waits while a drag or a live edit is going on."""
+        from qt_api import QApplication, Qt
+        updates = self.app.updates
+        if QApplication.mouseButtons() != Qt.NoButton or updates.ignore_history or updates.transaction_id:
+            self._resume_timer.start()
+            return
+        openshot.Settings.Instance().ENABLE_PLAYBACK_CACHING = True
+
+    def _check_track_limits(self):
+        """A track's volume limit changed (also by undo / redo): send that track's clips to the engine again."""
+        from classes import track_audio
+        now = track_audio.limits(self.app.project._data)
+        before = getattr(self, "_track_limits", {})
+        self._track_limits = now
+        changed = {n for n in set(now) | set(before) if now.get(n) != before.get(n)}
+        for number in changed:
+            try:
+                track_audio.push_layer(self.timeline, self.app.project._data, number)
+            except Exception:    # pylint: disable=broad-except
+                log.debug("Could not re-send a track after its volume limit changed", exc_info=True)
+        if changed:
+            self.window.refreshFrameSignal.emit()
+
     def changed(self, action):
         """ This method is invoked by the UpdateManager each time a change happens (i.e UpdateInterface) """
+
+        if action and action.key and action.key[0] == "layers":
+            QTimer.singleShot(0, self._check_track_limits)
 
         # Ignore changes that don't affect libopenshot
         if action and len(action.key) >= 1 and action.key[0].lower() in [
@@ -90,7 +125,9 @@ class TimelineSync(UpdateInterface):
                 is_playing = False
             if not is_playing:
                 openshot.Settings.Instance().ENABLE_PLAYBACK_CACHING = False
+                self._resume_timer.start()
 
+        from classes import track_audio
         try:
             proxy_service = getattr(self.window, "proxy_service", None)
             if action.type == "load":
@@ -105,6 +142,9 @@ class TimelineSync(UpdateInterface):
                 payload = action.json(only_value=True)
                 if proxy_service:
                     payload = proxy_service.rewrite_json_for_preview(payload)
+                payload = track_audio.engine_payload(payload, action.values if isinstance(action.values, dict)
+                                                     else self.app.project._data, is_diff=False)
+                self._track_limits = track_audio.limits(action.values if isinstance(action.values, dict) else {})
                 self.timeline.SetJson(payload)
                 self.timeline.Open()  # Re-Open the Timeline reader
 
@@ -125,6 +165,8 @@ class TimelineSync(UpdateInterface):
                 payload = action.json(is_array=True)
                 if proxy_service:
                     payload = proxy_service.rewrite_json_for_preview(payload)
+                if action.key and action.key[0] == "clips":
+                    payload = track_audio.engine_payload(payload, self.app.project._data, is_diff=True)
                 self.timeline.ApplyJsonDiff(payload)
 
         except Exception as e:

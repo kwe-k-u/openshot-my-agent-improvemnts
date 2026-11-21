@@ -65,6 +65,12 @@ def track_kinds():
     return result
 
 
+def is_muted(layer_number):
+    """True when every clip on the track has its sound switched off (works for video tracks too)."""
+    clips = [c for c in get_app().project.get("clips") or [] if c.get("layer") == layer_number]
+    return bool(clips) and all(_is_off(c.get("has_audio")) for c in clips)
+
+
 def _off_keyframe():
     return {"Points": [{"co": {"X": 1.0, "Y": 0.0}, "interpolation": 2}]}
 

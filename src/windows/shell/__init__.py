@@ -81,6 +81,13 @@ class Shell(QObject):
         except Exception:    # pylint: disable=broad-except
             log.error("Smart startup could not start", exc_info=True)
 
+        # Magnetic tracks close their gaps after every change
+        try:
+            from classes.track_audio import MagnetWatcher
+            window.magnet_watcher = MagnetWatcher(get_app())
+        except Exception:    # pylint: disable=broad-except
+            log.error("The track magnet could not start", exc_info=True)
+
     def _fit_levels(self):
         w = self.window
         levels = getattr(w, "dockAudio", None)

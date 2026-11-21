@@ -15,6 +15,28 @@ from classes.task_hub import get_hub
 Qt = QtCore.Qt
 STATE_TEXT = {"queued": "Waiting", "running": "Running", "done": "Finished", "failed": "Failed", "cancelled": "Cancelled"}
 STATE_COLOR = {"done": "#1fa855", "failed": "#e5484d", "cancelled": "#8a8f98", "running": "#2a82da", "queued": "#8a8f98"}
+# Progress bar fill once a task has ended: green when it worked, red when it failed, grey when cancelled
+BAR_COLOR = {"done": "#22A861", "failed": "#E5484D", "cancelled": "#6B7385"}
+
+
+def color_bar(bar, state):
+    """Paint a progress bar's fill for a finished task (green / red / grey); running bars keep the theme's look.
+    A failed or cancelled bar is filled all the way so its colour is easy to see."""
+    color = BAR_COLOR.get(state)
+    key = color or ""
+    if bar.property("resultColor") == key:
+        return
+    bar.setProperty("resultColor", key)
+    if not color:
+        bar.setStyleSheet("")
+        return
+    if state in ("failed", "cancelled"):
+        bar.setRange(0, 100)
+        bar.setValue(100)
+    bar.setStyleSheet(
+        "QProgressBar { border: 1px solid %s; border-radius: 4px; background-color: #18202D; color: #FFFFFF;"
+        " text-align: center; }"
+        "QProgressBar::chunk { background-color: %s; border-radius: 3px; }" % (color, color))
 
 
 class TaskRow(QtWidgets.QFrame):
@@ -75,6 +97,14 @@ class TaskRow(QtWidgets.QFrame):
         else:
             self.bar.setRange(0, 100)
             self.bar.setValue(task.percent())
+        if task.state == "done":
+            self.bar.setRange(0, 100)
+            self.bar.setValue(100)
+        color_bar(self.bar, task.state)
+        if task.state in ("failed", "cancelled"):
+            self.bar.setFormat(STATE_TEXT.get(task.state, task.state))
+        else:
+            self.bar.setFormat("%p%")
         self.detail.setText(task.detail)
         self.open_button.setVisible(task.on_open is not None and task.active)
         self.cancel_button.setVisible(task.on_cancel is not None and task.active)

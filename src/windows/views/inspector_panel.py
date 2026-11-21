@@ -10,7 +10,7 @@
 import math
 
 from qt_api import Qt, QRectF, QRect, QPointF, QTimer, QLocale, pyqtSignal
-from qt_api import QColor, QPen, QBrush, QPainter, QPalette, QPolygonF, QFontMetrics, QCursor
+from qt_api import QColor, QPen, QBrush, QPainter, QPalette, QPolygonF, QFontMetrics, QCursor, QPainterPath
 from qt_api import (
     QWidget, QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QComboBox,
     QToolButton, QLineEdit, QFrame, QSizePolicy, QPushButton,
@@ -55,6 +55,8 @@ SPECS = {
     "position": _spec(1, " s", 0, 99999, 60, 0.01, 2, None),
     "start": _spec(1, " s", 0, 99999, 60, 0.01, 2, None),
     "end": _spec(1, " s", 0, 99999, 60, 0.01, 2, None),
+    # Duration is not stored: it is End - Start, and typing one moves End
+    "clip_duration": _spec(1, " s", 0, 99999, 60, 0.01, 2, None),
     # Crop / margin style effect edges are stored as 0..1 fractions
     "left": _spec(100, "%", 0, 100, 100, 0.5, 1, 0.0),
     "right": _spec(100, "%", 0, 100, 100, 0.5, 1, 0.0),
@@ -92,7 +94,7 @@ CLIP_LAYOUT = [
     ]),
     ("Timing", [
         ("pair", "", [("position", "Position"), ("start", "Start")], False),
-        ("pair", "", [("end", "End")], False),
+        ("pair", "", [("end", "End"), ("clip_duration", "Duration")], False),
     ]),
 ]
 
@@ -101,6 +103,22 @@ SKIP_KEYS = {"id", "layer", "parentObjectId", "parent_effect_id", "class_name", 
 
 # The engine calls the scale dropdown just "Scale", which reads like Scale X / Y
 CAPTION_OVERRIDES = {"scale": "Scale mode", "display": "Frame number", "mixing": "Volume mixing"}
+
+# Clearer names for some engine choices (the value stays the same). The engine's "Crop" fills the frame.
+CHOICE_NAMES = {"scale": {"Crop": "Fill (crop the edges)", "Best Fit": "Fit (whole picture)",
+                          "Stretch": "Stretch", "None": "Original size"}}
+
+
+def _named_choices(key, choices):
+    names = CHOICE_NAMES.get(key)
+    if not names:
+        return choices
+    out = []
+    for choice in choices or []:
+        choice = dict(choice)
+        choice["name"] = names.get(choice.get("name"), choice.get("name"))
+        out.append(choice)
+    return out
 
 _SECTION_OPEN = {"Transform": True, "Layout": True, "Appearance": True,
                  "Audio & Video": True, "Timing": False, "Settings": True, "Effects": True, "Mask": True}
@@ -836,7 +854,7 @@ class ToolChip(QToolButton):
         self.setToolTip(tip)
         self.setCursor(QCursor(Qt.PointingHandCursor))
         self.setFixedHeight(30)
-        self.setMinimumWidth(96)
+        self.setMinimumWidth(76)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     def paintEvent(self, event):
@@ -856,6 +874,18 @@ class ToolChip(QToolButton):
         cx, cy = 20.0, self.height() / 2.0
         if self.kind == "rect":
             p.drawRoundedRect(QRectF(cx - 7, cy - 6, 14, 12), 2, 2)
+        elif self.kind == "curve":
+            # a bent edge with its two handles
+            path = QPainterPath(QPointF(cx - 8, cy + 5))
+            path.cubicTo(QPointF(cx - 6, cy - 8), QPointF(cx + 6, cy + 8), QPointF(cx + 8, cy - 5))
+            p.drawPath(path)
+            thin = QPen(color, 1.0)
+            p.setPen(thin)
+            p.drawLine(QPointF(cx - 4, cy - 6), QPointF(cx + 4, cy + 6))
+            p.setBrush(QBrush(color))
+            p.drawEllipse(QPointF(cx - 4, cy - 6), 1.8, 1.8)
+            p.drawEllipse(QPointF(cx + 4, cy + 6), 1.8, 1.8)
+            p.drawRect(QRectF(cx - 1.6, cy - 1.6, 3.2, 3.2))
         else:
             pts = [QPointF(cx - 7, cy + 5), QPointF(cx - 5, cy - 5), QPointF(cx + 3, cy - 6), QPointF(cx + 7, cy + 3)]
             p.drawPolygon(QPolygonF(pts))
@@ -1161,6 +1191,13 @@ class InspectorPanel(QScrollArea):
             fields = []
             keys = []
             for key, prefix in pairs:
+                if key == "clip_duration":
+                    if "start" in rows and "end" in rows and self._is_numeric(rows["end"][1]):
+                        fields.append(self._make_field(key, _tr(prefix), rows["end"][1]))
+                        keys.append(key)
+                        used.add(key)
+                        used.add("duration")    # the read-only engine row it replaces
+                    continue
                 if key in rows and self._is_numeric(rows[key][1]):
                     fields.append(self._make_field(key, _tr(prefix), rows[key][1]))
                     keys.append(key)
@@ -1209,7 +1246,7 @@ class InspectorPanel(QScrollArea):
     def _make_choice(self, key, meta):
         gravity = key == "gravity"
         caption = _tr(CAPTION_OVERRIDES.get(key) or meta.get("name", key))
-        cell = ChoiceCell(caption, meta.get("choices", []), gravity=gravity)
+        cell = ChoiceCell(caption, _named_choices(key, meta.get("choices", [])), gravity=gravity)
         cell.activatedValue.connect(lambda v, k=key: self._choice(k, v))
         self.cells[key] = cell
         return cell
@@ -1239,9 +1276,15 @@ class InspectorPanel(QScrollArea):
                 field.set_key_state("anim")
             else:
                 field.set_key_state("none")
+        duration = self.fields.get("clip_duration")
+        if duration is not None and "start" in rows and "end" in rows:
+            start = self._text_value(rows["start"][2], rows["start"][1])
+            end = self._text_value(rows["end"][2], rows["end"][1])
+            duration.set_value(max(0.0, end - start))
+            duration.set_key_state("none")
         for key, cell in self.cells.items():
             if key in rows:
-                cell.set_choices(rows[key][1].get("choices", []))
+                cell.set_choices(_named_choices(key, rows[key][1].get("choices", [])))
         for section, keys in self.sections:
             edited = False
             for k in keys:
@@ -1497,10 +1540,11 @@ class InspectorPanel(QScrollArea):
         if editing:
             mask = editor.mask
         else:
-            mask = mask_ops.get_mask(clip_id, editor_effect_id)
+            mask = mask_ops.mask_or_settings(clip_id, editor_effect_id)
         shapes = len(mask["shapes"]) if mask else 0
         sig = (clip_id, effect_id, editing, getattr(editor, "tool", None) if editing else None,
-               (editor.sel >= 0) if editing else False, shapes, bool(mask and mask.get("invert")))
+               (editor.sel >= 0) if editing else False, shapes, bool(mask and mask.get("invert")),
+               float(mask.get("feather", 8)) if mask else 8.0)
         if sig == self._mask_sig:
             return
         self._mask_sig = sig
@@ -1519,15 +1563,20 @@ class InspectorPanel(QScrollArea):
         tools.setSpacing(8)
         square = ToolChip("rect", _tr("Square"), _tr("Draw a square mask"))
         pen = ToolChip("pen", _tr("Pen"), _tr("Draw a mask of any shape: click points or drag freehand"))
+        curve = ToolChip("curve", _tr("Curve"), _tr("Curve pen: click points and drag out handles to bend the "
+                                                    "edges, like the pen tool in a drawing program"))
         square.setChecked(editing and editor.tool == "rect")
         pen.setChecked(editing and editor.tool == "pen")
+        curve.setChecked(editing and editor.tool == "curve")
         square.clicked.connect(lambda: self._mask_tool("rect", clip_id, editor_effect_id))
         pen.clicked.connect(lambda: self._mask_tool("pen", clip_id, editor_effect_id))
+        curve.clicked.connect(lambda: self._mask_tool("curve", clip_id, editor_effect_id))
         tools.addWidget(square, 1)
         tools.addWidget(pen, 1)
+        tools.addWidget(curve, 1)
         section.add_row(tools)
 
-        if mask and shapes:
+        if mask:    # shown before anything is drawn too, so Invert / Soft edge can be set first and are kept
             feather = ScrubField(_tr("Feather"), _spec(1, "%", 0, 100, 100, 1, 0, 8))
             feather.value = float(mask.get("feather", 8))
             feather.valueCommitted.connect(lambda v: self._mask_set(clip_id, editor_effect_id, "feather", v))
@@ -1594,10 +1643,9 @@ class InspectorPanel(QScrollArea):
             else:
                 editor.set_invert(value)
             return
-        mask = mask_ops.get_mask(clip_id, effect_id)
-        if mask:
-            mask[key] = value
-            mask_ops.apply_mask(clip_id, effect_id, mask)
+        mask = mask_ops.mask_or_settings(clip_id, effect_id)
+        mask[key] = value
+        mask_ops.apply_mask(clip_id, effect_id, mask)
         self._mask_sig = None
         QTimer.singleShot(0, self.on_model_refreshed)
 
@@ -1607,7 +1655,9 @@ class InspectorPanel(QScrollArea):
             editor.remove_mask()
             editor.stop()
         else:
-            mask_ops.apply_mask(clip_id, effect_id, mask_ops.empty_mask())
+            mask = mask_ops.mask_or_settings(clip_id, effect_id)
+            mask["shapes"] = []
+            mask_ops.apply_mask(clip_id, effect_id, mask)    # keeps this mask's Invert / Soft edge
         self._mask_sig = None
         self._fx_sig = None
         if effect_id is None:
@@ -1616,10 +1666,15 @@ class InspectorPanel(QScrollArea):
 
     # --- writes ---------------------------------------------------------------
     def _item(self, key):
-        row = self._rows().get(key)
+        row = self._rows().get("end" if key == "clip_duration" else key)
         return row[2] if row else None
 
     def _model_value(self, key, display):
+        if key == "clip_duration":
+            # writes End: Start + the duration typed or dragged
+            rows = self._rows()
+            start = self._text_value(rows["start"][2], rows["start"][1]) if "start" in rows else 0.0
+            return start + max(0.0, display)
         spec = self.fields[key].spec
         v = display / spec["factor"]
         return int(round(v)) if spec["integer"] else v

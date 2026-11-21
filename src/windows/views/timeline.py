@@ -4092,6 +4092,23 @@ class TimelineView(updates.UpdateInterface, ViewClass):
             type_action.setCheckable(True)
             type_action.setChecked(key == current_type)
             type_action.triggered.connect(partial(track_types.set_type, track, key))
+        # Sound, magnet and volume ceiling for the whole track
+        from windows.shell import tracks as shell_tracks
+        from classes import track_audio
+        menu.addSeparator()
+        mute_action = menu.addAction(_("Mute track"))
+        mute_action.setCheckable(True)
+        mute_action.setChecked(shell_tracks.is_muted(layer_number))
+        mute_action.setEnabled(bool(Clip.filter(layer=layer_number)))
+        mute_action.triggered.connect(lambda _c=False, t=track: shell_tracks.toggle(t.id, "audio"))
+        magnet_action = menu.addAction(_("Magnetic: no gaps between clips"))
+        magnet_action.setCheckable(True)
+        magnet_action.setChecked(bool(track.data.get(track_audio.MAGNET_KEY)))
+        magnet_action.triggered.connect(lambda on, t=track: track_audio.set_magnetic(t.id, on))
+        limit = track.data.get(track_audio.LIMIT_KEY)
+        limit_text = _("Volume limit...") if limit is None else _("Volume limit: %s dB...") % limit
+        menu.addAction(limit_text).triggered.connect(lambda _c=False, t=track: track_audio.ask_limit(self, t))
+        menu.addSeparator()
         if found_gap:
             # Add 'Remove Gap' Menu
             log.info(f"Found gap at {first_gap_start}")

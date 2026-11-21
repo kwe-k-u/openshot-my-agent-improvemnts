@@ -213,7 +213,13 @@ class VideoWidgetTransformTests(unittest.TestCase):
                         transforming_effect=(types.SimpleNamespace(data={"class_name": effect_type})
                                              if effect_type else None),
                         setCursor=lambda cursor: None, update=lambda: None,
-                        _is_playing=lambda: playing[0])
+                        _is_playing=lambda: playing[0],
+                        # the preview's mask drawing tool (not drawing) and the single clip used for crop edges
+                        mask_editor=types.SimpleNamespace(
+                            active=False, handle_press=lambda e: False, handle_move=lambda e: False,
+                            handle_release=lambda e: False, handle_double_click=lambda e: False),
+                        transforming_clip=None,
+                        EDGE_MODES=VideoWidget.EDGE_MODES, CORNER_MODES=VideoWidget.CORNER_MODES)
                     widget._restore_transform_playback_cache = types.MethodType(
                         VideoWidget._restore_transform_playback_cache, widget)
                     event = types.SimpleNamespace(

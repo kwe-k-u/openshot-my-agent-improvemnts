@@ -2107,6 +2107,10 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self.width_px, self.height_px = CANVAS_PRESETS[0][1], CANVAS_PRESETS[0][2]
         self.pages = [{"bg": "#ffffff", "items": []}]
         self.current = 0
+        # Page sets: separate collections of pages in one design (say one per city), sharing the canvas size,
+        # pictures and templates. self.pages is always the open set's pages; the others wait in self.sets.
+        self.sets = [{"id": uuid.uuid4().hex[:8], "name": "Main", "pages": None}]
+        self.set_index = 0
         self.frame_keys = []
         self._loading = False
         self._restoring = False
@@ -2155,12 +2159,12 @@ class ThumbnailEditor(QtWidgets.QWidget):
         centre_split.setChildrenCollapsible(False)
         centre_split.addWidget(self.view)
         strip = self._build_pages_strip()
-        strip.setMinimumHeight(60)
+        strip.setMinimumHeight(118)    # the page-set tabs plus the three page buttons
         centre_split.addWidget(strip)
         centre_split.setStretchFactor(0, 1)
         centre_split.setStretchFactor(1, 0)
         centre.addWidget(centre_split, 1)
-        centre_split.setSizes([700, 112])
+        centre_split.setSizes([700, 142])
         self.centre_splitter = centre_split
         # the left panel, the canvas and the right panel can be resized by dragging the dividers
         splitter = QtWidgets.QSplitter(Qt.Horizontal)
@@ -2471,7 +2475,13 @@ class ThumbnailEditor(QtWidgets.QWidget):
         return panel
 
     def _build_pages_strip(self):
+        outer = QtWidgets.QWidget()
+        outer_col = QtWidgets.QVBoxLayout(outer)
+        outer_col.setContentsMargins(0, 0, 0, 0)
+        outer_col.setSpacing(2)
+        outer_col.addWidget(self._build_set_bar())
         strip = QtWidgets.QWidget()
+        outer_col.addWidget(strip, 1)
         row = QtWidgets.QHBoxLayout(strip)
         row.setContentsMargins(0, 0, 0, 0)
         self.pages_list = PageStrip()
@@ -2493,7 +2503,170 @@ class ThumbnailEditor(QtWidgets.QWidget):
             button.clicked.connect(slot)
             col.addWidget(button)
         row.addLayout(col)
-        return strip
+        return outer
+
+    # ------------------------------------------------------------------ page sets
+    def _build_set_bar(self):
+        bar = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        label = QtWidgets.QLabel("Page sets")
+        label.setEnabled(False)
+        row.addWidget(label)
+        self.set_tabs = QtWidgets.QTabBar()
+        self.set_tabs.setObjectName("pageSetTabs")
+        self.set_tabs.setDrawBase(False)
+        self.set_tabs.setExpanding(False)
+        self.set_tabs.setMovable(True)
+        self.set_tabs.setToolTip("Each set is its own group of pages (for example one per city), with the same "
+                                 "canvas size and pictures. Double-click to rename, right-click for more.")
+        self.set_tabs.currentChanged.connect(self._set_tab_picked)
+        self.set_tabs.tabMoved.connect(self._set_tab_moved)
+        self.set_tabs.tabBarDoubleClicked.connect(self.rename_set)
+        self.set_tabs.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.set_tabs.customContextMenuRequested.connect(self._set_tab_menu)
+        row.addWidget(self.set_tabs)
+        add = QtWidgets.QToolButton()
+        add.setText("+")
+        add.setToolTip("New page set")
+        add.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        menu = QtWidgets.QMenu(add)
+        menu.addAction("New empty set", lambda: self.add_set(duplicate=False))
+        menu.addAction("Duplicate this set", lambda: self.add_set(duplicate=True))
+        add.setMenu(menu)
+        row.addWidget(add)
+        row.addStretch(1)
+        self._refresh_set_tabs()
+        return bar
+
+    def set_pages(self, index):
+        """The pages of a set (the open one is always self.pages)."""
+        if index == self.set_index:
+            return self.pages
+        return self.sets[index].get("pages") or [{"bg": "#ffffff", "items": []}]
+
+    def set_names(self):
+        return [entry.get("name") or "Set %d" % (number + 1) for number, entry in enumerate(self.sets)]
+
+    def _store_set(self):
+        self.snapshot_page()
+        self.sets[self.set_index]["pages"] = self.pages
+
+    def _refresh_set_tabs(self):
+        tabs = getattr(self, "set_tabs", None)
+        if tabs is None:
+            return
+        tabs.blockSignals(True)
+        while tabs.count():
+            tabs.removeTab(0)
+        for name in self.set_names():
+            tabs.addTab(name)
+        tabs.setCurrentIndex(self.set_index)
+        tabs.blockSignals(False)
+
+    def _set_tab_picked(self, index):
+        if 0 <= index < len(self.sets) and index != self.set_index:
+            self.switch_set(index)
+
+    def _set_tab_moved(self, source, target):
+        self._store_set()
+        entry = self.sets.pop(source)
+        self.sets.insert(target, entry)
+        self.set_index = self.set_tabs.currentIndex()
+
+    def switch_set(self, index):
+        """Open another page set (its own undo list starts fresh, like switching timelines)."""
+        if not (0 <= index < len(self.sets)) or index == self.set_index:
+            return
+        self.commit()
+        self._store_set()
+        self.set_index = index
+        self.pages = self.sets[index].get("pages") or [{"bg": "#ffffff", "items": []}]
+        self.sets[index]["pages"] = self.pages
+        self._restoring = True
+        try:
+            self.current = 0
+            self._load_page(0)
+            self._refresh_pages_list()
+        finally:
+            self._restoring = False
+        self._refresh_set_tabs()
+        self._reset_history()
+
+    def _unique_set_name(self, base):
+        names = set(self.set_names())
+        if base not in names:
+            return base
+        number = 2
+        while "%s %d" % (base, number) in names:
+            number += 1
+        return "%s %d" % (base, number)
+
+    def add_set(self, duplicate=False, name=None):
+        self._store_set()
+        if duplicate:
+            pages = json.loads(json.dumps(self.pages))
+            for page in pages:
+                page["uid"] = uuid.uuid4().hex[:10]
+            base = name or "%s copy" % self.set_names()[self.set_index]
+        else:
+            pages = [{"bg": self.pages[self.current]["bg"], "items": []}]
+            base = name or "Set %d" % (len(self.sets) + 1)
+        self.sets.append({"id": uuid.uuid4().hex[:8], "name": self._unique_set_name(base), "pages": pages})
+        self._refresh_set_tabs()
+        self.switch_set(len(self.sets) - 1)
+        return self.set_index
+
+    def rename_set(self, index, name=None):
+        if not (0 <= index < len(self.sets)):
+            return
+        if name is None:
+            name, ok = QtWidgets.QInputDialog.getText(self, "Rename page set", "Name:",
+                                                      text=self.set_names()[index])
+            if not ok:
+                return
+        name = (name or "").strip()
+        if name:
+            self.sets[index]["name"] = name
+            self._refresh_set_tabs()
+
+    def delete_set(self, index):
+        if len(self.sets) < 2 or not (0 <= index < len(self.sets)):
+            return
+        if index == self.set_index:
+            self.switch_set(index - 1 if index > 0 else 1)
+        self._store_set()
+        del self.sets[index]
+        if index < self.set_index:
+            self.set_index -= 1
+        self._refresh_set_tabs()
+
+    def _set_tab_menu(self, pos):
+        index = self.set_tabs.tabAt(pos)
+        if index < 0:
+            return
+        menu = QtWidgets.QMenu(self)
+        menu.addAction("Open", lambda: self.switch_set(index))
+        menu.addAction("Rename...", lambda: self.rename_set(index))
+
+        def duplicate():
+            self.switch_set(index)
+            self.add_set(duplicate=True)
+        menu.addAction("Duplicate", duplicate)
+        remove = menu.addAction("Delete", lambda: self.delete_set(index))
+        remove.setEnabled(len(self.sets) > 1)
+        menu.exec_(self.set_tabs.mapToGlobal(pos))
+
+    def render_set_page(self, set_index, index):
+        """One page of any set as an image."""
+        if set_index == self.set_index:
+            return self.render_page_image(index)
+        scene = PageScene(self.width_px, self.height_px, self.store)
+        fill_scene(scene, self.set_pages(set_index)[index])
+        image = render_scene(scene)
+        scene.deleteLater()
+        return image
 
     def _build_side_panel(self):
         from windows import editor_widgets as ew
@@ -3888,6 +4061,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
         try:
             self.pages = [{"bg": "#ffffff", "items": []}]
             self.current = 0
+            self.sets = [{"id": uuid.uuid4().hex[:8], "name": "Main", "pages": None}]
+            self.set_index = 0
+            self._refresh_set_tabs()
             self.set_canvas_size(CANVAS_PRESETS[0][1], CANVAS_PRESETS[0][2])
             self._sync_preset_combo()
             self._load_page(0)
@@ -4213,7 +4389,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
     def design_dict(self):
         self.snapshot_page()
         self.import_used_pictures()
-        used = {i["key"] for page in self.pages for i in page["items"] if i.get("key")}
+        self._store_set()
+        used = {i["key"] for entry in self.sets for page in (entry.get("pages") or []) for i in page["items"]
+                if i.get("key")}
         frames = {}
         for key in used:
             if key.startswith("frame:") and key in self.store.images:
@@ -4221,8 +4399,10 @@ class ThumbnailEditor(QtWidgets.QWidget):
                 buffer.open(QtCore.QIODevice.WriteOnly)
                 self.store.images[key].save(buffer, "PNG")
                 frames[key] = base64.b64encode(bytes(buffer.data())).decode("ascii")
+        sets = [{"id": entry["id"], "name": entry.get("name") or "Set", "pages": entry.get("pages") or []}
+                for entry in self.sets]
         return {"version": 1, "width": self.width_px, "height": self.height_px, "pages": self.pages,
-                "frames": frames}
+                "frames": frames, "sets": sets, "active_set": self.set_index}
 
     def load_design(self, data):
         for key, encoded in data.get("frames", {}).items():
@@ -4232,7 +4412,18 @@ class ThumbnailEditor(QtWidgets.QWidget):
                 self.store.pixmaps.pop(key, None)
         self._restoring = True
         try:
-            self.pages = data.get("pages") or [{"bg": "#ffffff", "items": []}]
+            sets = [dict(entry) for entry in data.get("sets") or [] if isinstance(entry, dict)]
+            if sets:
+                active = max(0, min(int(data.get("active_set", 0) or 0), len(sets) - 1))
+                self.sets = [{"id": entry.get("id") or uuid.uuid4().hex[:8], "name": entry.get("name") or "Set",
+                              "pages": entry.get("pages") or [{"bg": "#ffffff", "items": []}]} for entry in sets]
+                self.set_index = active
+                self.pages = self.sets[active]["pages"]
+            else:
+                self.pages = data.get("pages") or [{"bg": "#ffffff", "items": []}]
+                self.sets = [{"id": uuid.uuid4().hex[:8], "name": "Main", "pages": self.pages}]
+                self.set_index = 0
+            self._refresh_set_tabs()
             self.set_canvas_size(data.get("width", self.width_px), data.get("height", self.height_px))
             self._sync_preset_combo()
             self.current = 0
@@ -4240,11 +4431,12 @@ class ThumbnailEditor(QtWidgets.QWidget):
             self._refresh_pages_list()
         finally:
             self._restoring = False
-        for page in self.pages:
-            for data in page.get("items", []):
-                key = data.get("key")
-                if key and os.path.exists(key):
-                    self._add_library(key)
+        for entry in self.sets:
+            for page in entry.get("pages") or []:
+                for item_data in page.get("items", []):
+                    key = item_data.get("key")
+                    if key and os.path.exists(key):
+                        self._add_library(key)
         self._reset_history()
 
     def mark_saved(self):

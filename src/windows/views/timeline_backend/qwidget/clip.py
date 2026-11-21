@@ -817,6 +817,8 @@ class ClipInteractionMixin:
         # Horizontal offset from cursor to bbox-left
         self.drag_clip_offset = e.position().x() if hasattr(e, "position") else e.pos().x()
         self.drag_clip_offset -= self.drag_bbox.x()
+        # The view may scroll during the drag (pointer at an edge); positions follow the scrolled amount
+        self._drag_scroll_origin = float(getattr(self, "h_scroll_offset", 0.0) or 0.0)
 
         # Starting track index
         start_idx = self._track_index_at_viewport_y(
@@ -853,7 +855,9 @@ class ClipInteractionMixin:
             delta_sec = 0.0
         else:
             new_bbox_x = (e.position().x() if hasattr(e, "position") else e.pos().x()) - self.drag_clip_offset
-            delta_sec = (new_bbox_x - self.drag_bbox.x()) / pps
+            scrolled = float(getattr(self, "h_scroll_offset", 0.0) or 0.0) - float(
+                getattr(self, "_drag_scroll_origin", 0.0) or 0.0)
+            delta_sec = (new_bbox_x - self.drag_bbox.x() + scrolled) / pps
 
             # Snap horizontally ±1.5 s (pure x-axis)
             if self.enable_snapping:
@@ -965,8 +969,15 @@ class ClipInteractionMixin:
         self._keyframes_dirty = True
         self.update()
 
+        # Dragging at the left / right edge scrolls the view (and keeps moving the clips with it)
+        if e is not None and hasattr(self, "_edge_scroll_check"):
+            point = e.position() if hasattr(e, "position") else e.pos()
+            self._edge_scroll_check(point.x(), self._dragMove, y=point.y())
+
     def _finishClipDrag(self):
         """Persist all moved clips/transitions and refresh geometry."""
+        if hasattr(self, "_edge_scroll_stop"):
+            self._edge_scroll_stop()
         items = list(getattr(self, "dragging_items", None) or [])
         moved = bool(getattr(self, "_drag_moved", False))
         collapse_selection = bool(getattr(self, "_collapse_selection_on_release", False))

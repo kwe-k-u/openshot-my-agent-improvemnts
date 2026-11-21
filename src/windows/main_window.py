@@ -1418,6 +1418,17 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             log.info("Couldn't find current file for preview window")
             return
 
+        # A file from Project Files opens in the Source viewer beside the main viewer (mark a range, put it on the
+        # timeline or save it as its own clip). Clips on the timeline keep the preview window.
+        if (clip_id is None and source_clip_id is None and f.data.get("media_type") in ("video", "audio", "image")
+                and get_app().get_settings().get("source-viewer-docked") is not False):
+            try:
+                from windows import source_viewer
+                source_viewer.show_file(self, f)
+                return
+            except Exception:    # pylint: disable=broad-except
+                log.error("Source viewer failed; using the preview window", exc_info=True)
+
         # show dialog
         from windows.cutting import Cutting
         for win in QApplication.topLevelWidgets():

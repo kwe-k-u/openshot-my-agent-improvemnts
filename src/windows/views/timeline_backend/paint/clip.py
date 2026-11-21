@@ -2133,6 +2133,35 @@ class ClipPainter(ItemHeaderMixin, BasePainter):
             includes_start=includes_start,
             includes_end=includes_end,
         )
+        if selected and not getattr(clip, "is_recording_preview", False):
+            self._paint_selected_marks(painter, segment_rect)
+
+    # White, because every colour is already taken by a clip kind (video blue, image teal, title purple,
+    # audio orange) or the playhead (yellow)
+    SELECTED_GLOW = QColor(255, 255, 255, 90)    # soft ring outside a selected clip
+    SELECTED_TINT = QColor(255, 255, 255, 38)    # lightens the selected clip's body
+
+    def _paint_selected_marks(self, painter, rect):
+        """Make a selected clip stand out: a lighter body, a thick white edge and a soft white ring around it."""
+        if rect.width() <= 1.0 or rect.height() <= 1.0:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        radius = min(float(self.border_radius or 0.0), min(rect.width(), rect.height()) / 2.0)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(self.SELECTED_TINT))
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.setBrush(Qt.NoBrush)
+        glow = QPen(self.SELECTED_GLOW, 4.0)
+        painter.setPen(glow)
+        outer = QRectF(rect).adjusted(-2.0, -2.0, 2.0, 2.0)
+        painter.drawRoundedRect(outer, radius + 2.0, radius + 2.0)
+        edge = QPen(QColor(255, 255, 255, 245), 3.0)
+        painter.setPen(edge)
+        inner = QRectF(rect).adjusted(1.5, 1.5, -1.5, -1.5)
+        if inner.width() > 0 and inner.height() > 0:
+            painter.drawRoundedRect(inner, max(0.0, radius - 1.5), max(0.0, radius - 1.5))
+        painter.restore()
 
     def _stroke_visible_border(
         self,
