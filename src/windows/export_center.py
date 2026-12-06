@@ -242,14 +242,23 @@ class ExportCenter(QtWidgets.QDialog):
         group_col = QtWidgets.QVBoxLayout(self.pictures_group)
         self.pictures = PicturesPart(self)
         group_col.addWidget(self.pictures)
-        col.addWidget(self.pictures_group)
-
         self.video_group = QtWidgets.QGroupBox("Video (the timeline)")
         self.video_group.setCheckable(True)
         self.video_group.setChecked(True)
         self.video_layout = QtWidgets.QVBoxLayout(self.video_group)
         self.video_layout.setContentsMargins(0, 6, 0, 0)
-        col.addWidget(self.video_group, 1)
+        # The settings scroll when the screen is shorter than they are; Export and Status stay in view below
+        self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setObjectName("exportScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        body = QtWidgets.QWidget()
+        body_col = QtWidgets.QVBoxLayout(body)
+        body_col.setContentsMargins(0, 0, 0, 0)
+        body_col.addWidget(self.pictures_group)
+        body_col.addWidget(self.video_group, 1)
+        self.scroll.setWidget(body)
+        col.addWidget(self.scroll, 1)
         self.video_group.toggled.connect(self._video_toggled)
         self.pictures_group.toggled.connect(self._pictures_toggled)
 
@@ -268,6 +277,11 @@ class ExportCenter(QtWidgets.QDialog):
         self.go.setObjectName("acceptButton")
         self.go.setMinimumWidth(140)
         self.go.clicked.connect(self.start_all)
+        self.fresh = QtWidgets.QPushButton("New Export")
+        self.fresh.setToolTip("Start a fresh video export: clears the last result and picks up your latest edits "
+                              "and timelines (your settings are kept)")
+        self.fresh.clicked.connect(self.new_export)
+        row.addWidget(self.fresh)
         row.addWidget(self.go)
         col.addLayout(row)
 
@@ -282,18 +296,52 @@ class ExportCenter(QtWidgets.QDialog):
         self._pictures_toggled(False)
 
     # ---- the video export dialog lives in the video group
+    # It takes a copy of the project and borrows the preview's memory while it is open, so it is only kept while this
+    # window shows (or an export runs): closing the window gives the memory back, and opening it again starts fresh
+    # with the latest edits and timelines.
     def new_video_dialog(self):
         from windows.export import Export
-        if self.video is not None and not isdeleted(self.video):
-            self.video.deleteLater()
+        self.release_video()
         dialog = Export(self)
         dialog.setWindowFlags(Qt.Widget)
         dialog.host = self
         dialog.finished.connect(lambda _r, d=dialog: self._video_finished(d))
+        dialog.ExportEnded.connect(lambda _path, d=dialog: QtCore.QTimer.singleShot(0, lambda: self._video_ended(d)))
         self.video_layout.addWidget(dialog)
-        dialog.show()
+        dialog.setVisible(self.video_group.isChecked())
         self._tidy_video(dialog)
         self.video = dialog
+
+    def release_video(self):
+        """Close the video dialog (saving its settings and giving the preview its memory back), unless it is
+        exporting. Returns True when there is no dialog left."""
+        dialog, self.video = self.video, None
+        if dialog is None or isdeleted(dialog):
+            return True
+        if dialog.exporting or getattr(dialog, "_batch_active", False):
+            self.video = dialog
+            return False
+        try:
+            dialog.reject()       # saves the settings and restores the preview cache; _video_finished ignores it
+        except Exception:    # pylint: disable=broad-except
+            from classes.logger import log
+            log.warning("Could not close the video export settings", exc_info=True)
+        self.video_layout.removeWidget(dialog)
+        dialog.deleteLater()
+        return True
+
+    def ensure_video(self):
+        if self.video is None or isdeleted(self.video):
+            self.video = None
+            self.new_video_dialog()
+        return self.video
+
+    def new_export(self):
+        """Start over: a fresh video export with the latest edits and timelines, and no result from the last one."""
+        if self.video_busy():
+            QtWidgets.QMessageBox.information(self, "Export", "Wait for the current video export to finish first.")
+            return
+        self.new_video_dialog()
 
     @staticmethod
     def _tidy_video(dialog):
@@ -306,11 +354,23 @@ class ExportCenter(QtWidgets.QDialog):
             return
         QtCore.QTimer.singleShot(0, self._rebuild_video)
 
+    def _video_ended(self, dialog):
+        """An export ended: "New Export" replaces the dialog's own Done button, and a closed window lets go."""
+        if isdeleted(dialog) or dialog is not self.video:
+            return
+        self._tidy_video(dialog)
+        if not self.isVisible() and not self.video_busy():
+            self.release_video()
+
     def _rebuild_video(self):
-        self.new_video_dialog()
-        self.video.setVisible(self.video_group.isChecked())
+        if self.isVisible():
+            self.new_video_dialog()
+        else:
+            self.release_video()
 
     def _video_toggled(self, on):
+        if on and self.isVisible():
+            self.ensure_video()
         if self.video is not None and not isdeleted(self.video):
             self.video.setVisible(on)
 
@@ -321,7 +381,20 @@ class ExportCenter(QtWidgets.QDialog):
         self.go.setEnabled(True)
 
     def video_busy(self):
-        return self.video is not None and not isdeleted(self.video) and self.video.exporting
+        video = self.video
+        return video is not None and not isdeleted(video) and (
+            video.exporting or bool(getattr(video, "_batch_active", False)))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not event.spontaneous():
+            self.ensure_video()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        # (a minimized editor hides this window too: keep everything then)
+        if not event.spontaneous():
+            QtCore.QTimer.singleShot(0, lambda: (not isdeleted(self)) and (not self.isVisible()) and self.release_video())
 
     def show_tab(self, which):
         """Open the window with Video or Pictures ticked (the other is left as the user had it)."""
@@ -350,7 +423,7 @@ class ExportCenter(QtWidgets.QDialog):
         if want_pictures and not self.pictures.start():
             return
         if want_video and not self.video_busy():
-            self.video.accept()
+            self.ensure_video().accept()
 
     # ---- pictures
     def export_pictures(self, editor, indexes, kind, folder, name, fmt, set_index=None, batch=None):

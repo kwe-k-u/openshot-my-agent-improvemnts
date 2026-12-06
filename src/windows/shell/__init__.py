@@ -249,7 +249,7 @@ class TimelineTools(QObject):
         self._compact = level
         beside, only = Qt.ToolButtonTextBesideIcon, Qt.ToolButtonIconOnly
         for action in (w.actionSnappingTool, w.actionAutoKeyframes, w.actionAddMarker, w.actionAddTrack,
-                       getattr(w, "actionFitToClips", None)):
+                       getattr(w, "actionFitToClips", None), getattr(w, "actionExpandTimeline", None)):
             if action is None:
                 continue
             button = w.timelineToolbar.widgetForAction(action)
@@ -257,6 +257,19 @@ class TimelineTools(QObject):
                 button.setToolButtonStyle(beside if level == 0 else only)
         for button in self.tool_buttons:
             button.setToolButtonStyle(beside if level < 2 else only)
+        # A narrow timeline (the viewer takes the right-hand column): drop what can be done another way, so the
+        # tools, zoom buttons, Fit and Expand all stay in view
+        narrow = level == 2
+        for action in (w.actionPreviousMarker, w.actionNextMarker):
+            button = w.timelineToolbar.widgetForAction(action)
+            if button is not None:
+                # (the toolbar shows a hidden button again when it lays out, so squeeze it to nothing instead)
+                button.setMaximumWidth(0 if narrow else 16777215)
+        w.sliderZoomWidget.setMinimumWidth(0 if narrow else 120)
+        w.sliderZoomWidget.setMaximumWidth(0 if narrow else 200)
+        tabs = getattr(w, "timeline_tabs", None)
+        if tabs is not None:
+            tabs.setMaximumWidth(96 if narrow else 16777215)
 
     def select_tool(self, checked=True):
         w = self.window
@@ -312,11 +325,16 @@ class TimelineTools(QObject):
                      {"action": w.actionTimelineZoomIn, "style": only}]
         if hasattr(w, "actionFitToClips"):
             settings.append({"action": w.actionFitToClips, "style": beside})
+        if hasattr(w, "actionExpandTimeline"):
+            # first, so it stays reachable when the timeline is narrow
+            w.actionExpandTimeline.setIcon(icon("expand_timeline"))
+            w.actionExpandTimeline.setIconText(get_app()._tr("Expand"))
+            settings[:0] = [{"action": w.actionExpandTimeline, "style": beside}, {"divide": True}]
         theme.set_toolbar_buttons(w.timelineToolbar, icon_size=14, settings=settings)
-        self._compact = None
-        self.adapt(w.timelineToolbar.width())
         w.sliderZoomWidget.setMinimumWidth(120)
         w.sliderZoomWidget.setMaximumWidth(200)
+        self._compact = None
+        self.adapt(w.timelineToolbar.width())
         self.sync()
 
 

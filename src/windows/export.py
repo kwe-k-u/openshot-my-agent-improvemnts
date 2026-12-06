@@ -1450,7 +1450,7 @@ class Export(QDialog):
             self.prepare_next_export()
 
             # Raise the window, unless the export was sent to the background
-            if self.backgrounded:
+            if getattr(self, "backgrounded", False):
                 get_app().window.statusBar.showMessage(
                     _("Export finished: %s") % os.path.basename(export_file_path) if export_succeeded else _("Export did not finish"), 10000)
             elif getattr(self, "host", None) is None:
@@ -1780,7 +1780,8 @@ class Export(QDialog):
 
         # Iterate over all children in the dialog in the order they are defined
         for child in self.findChildren(QWidget):
-            if child.objectName().startswith("qt_"):
+            # unnamed widgets (like the timeline picker) cannot be found again by name, so they are not saved
+            if not child.objectName() or child.objectName().startswith("qt_"):
                 continue
             # The result tab shows output, never export settings.
             if self.result_tab is not None and self.result_tab.isAncestorOf(child):
@@ -1822,8 +1823,15 @@ class Export(QDialog):
             return
 
         # Iterate over the list of settings and apply them in order
+        from qt_api import QtWidgets
+        kinds = {"QLineEdit": QLineEdit, "QComboBox": QComboBox, "QSpinBox": QSpinBox,
+                 "QDoubleSpinBox": QtWidgets.QDoubleSpinBox, "QCheckBox": QCheckBox}
         for setting in settings:
-            widget = self.findChild(QWidget, setting['name'])
+            kind = kinds.get(setting.get('type')) if isinstance(setting, dict) else None
+            # Older saves can hold an unnamed entry; an empty name would match an unrelated widget
+            if kind is None or not setting.get('name'):
+                continue
+            widget = self.findChild(kind, setting['name'])
             if widget:
                 if setting['type'] == 'QLineEdit':
                     widget.setText(setting.get('value', ''))

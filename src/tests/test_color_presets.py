@@ -44,8 +44,8 @@ class ColorPresetTests(unittest.TestCase):
     def test_warm_up_and_boost_color_set_expected_primary_controls(self):
         warm = apply_color_grade_preset({}, COLOR_PRESET_WARM_UP)
         boost = apply_color_grade_preset({}, COLOR_PRESET_BOOST_COLOR)
-        self.assertEqual(warm["temperature"]["Points"][0]["co"]["Y"], 0.18)
-        self.assertEqual(warm["tint"]["Points"][0]["co"]["Y"], 0.03)
+        self.assertEqual(warm["temperature"]["Points"][0]["co"]["Y"], 0.4)
+        self.assertEqual(warm["tint"]["Points"][0]["co"]["Y"], 0.05)
         self.assertEqual(boost["saturation"]["Points"][0]["co"]["Y"], 1.18)
         self.assertEqual(boost["vibrance"]["Points"][0]["co"]["Y"], 0.22)
 

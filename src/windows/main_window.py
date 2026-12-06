@@ -619,15 +619,17 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
             self.thumbnailPage.layout().addWidget(self.thumbnail_editor)
         return self.thumbnail_editor
 
-    def store_photo_design(self):
-        """Copy the photo editor design into the project data (straight into the store: it is not a timeline change)."""
+    def store_photo_design(self, mark_saved=True):
+        """Copy the photo editor design into the project data (straight into the store: it is not a timeline change).
+        mark_saved=False for a recovery backup: the real project file still has to be saved."""
         project = get_app().project
         editor = getattr(self, "thumbnail_editor", None)
         if editor is None:
             return    # never opened this session: keep whatever the project already holds
         try:
             project._data["photo_design"] = editor.design_dict()
-            editor.mark_saved()
+            if mark_saved:
+                editor.mark_saved()
         except Exception:
             log.error("Could not store the photo editor pages in the project", exc_info=1)
 
@@ -1008,14 +1010,26 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
 
         # Get current filepath (if any)
         file_path = app.project.current_filepath
-        if not app.project.needs_save():
+        if not self.project_needs_save():
             return
 
-        # Skip if no project mutations happened since the last autosave.
+        # Photo editor pages are part of the project but not of the update history, so watch them separately.
+        editor = getattr(self, "thumbnail_editor", None)
+        try:
+            photo_key = editor._state_key() if editor is not None else None
+        except Exception:
+            photo_key = None
+
+        # Skip if no project mutations (video or photo editor) happened since the last autosave.
         # This avoids rewriting the same backup.osp on every timer tick for
         # untitled/recovered projects that remain "unsaved" by design.
-        if current_data_version == self.last_auto_save_data_version:
+        if (current_data_version == self.last_auto_save_data_version
+                and photo_key == getattr(self, "_last_auto_save_photo_key", None)):
             return
+        self._last_auto_save_photo_key = photo_key
+
+        # Put the photo pages into the project data here on the GUI thread (the save itself runs on a thread)
+        self.store_photo_design(mark_saved=False)
 
         if file_path:
             # A Real project file exists
@@ -1420,7 +1434,9 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
 
         # A file from Project Files opens in the Source viewer beside the main viewer (mark a range, put it on the
         # timeline or save it as its own clip). Clips on the timeline keep the preview window.
-        if (clip_id is None and source_clip_id is None and f.data.get("media_type") in ("video", "audio", "image")
+        file_data = getattr(f, "data", None)
+        if (clip_id is None and source_clip_id is None and isinstance(file_data, dict)
+                and file_data.get("media_type") in ("video", "audio", "image")
                 and get_app().get_settings().get("source-viewer-docked") is not False):
             try:
                 from windows import source_viewer
@@ -3765,6 +3781,19 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         self.actionExpandVideo.setToolTip(_("Expand the video preview to the full window height"))
         self.actionExpandVideo.triggered.connect(self.set_video_expanded)
 
+        # The viewer is a full-height column on the right; this gives the timeline the full width instead
+        try:
+            self.timeline_wide = bool(get_app().get_settings().get("shell-timeline-wide"))
+        except Exception:    # pylint: disable=broad-except
+            self.timeline_wide = False
+        self.actionExpandTimeline = QAction(_("Expand timeline"), self)
+        self.actionExpandTimeline.setObjectName("actionExpandTimeline")
+        self.actionExpandTimeline.setCheckable(True)
+        self.actionExpandTimeline.setChecked(self.timeline_wide)
+        self.actionExpandTimeline.setToolTip(_("Give the timeline the full window width (the preview moves above it). "
+                                               "Click again to bring the preview back to full height."))
+        self.actionExpandTimeline.triggered.connect(self.set_timeline_wide)
+
         # Safe-zone overlays (where TikTok / Instagram cover a post) on the video preview
         from windows import safe_zones
         self.safeZonesButton = QtWidgets.QToolButton(self)
@@ -3983,6 +4012,16 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         self.actionExpandVideo.setChecked(self.video_expanded)
         self.actionExpandVideo.setText(_("Collapse") if self.video_expanded else _("Expand"))
         self._apply_studio_layout(self.video_expanded)
+
+    def set_timeline_wide(self, wide):
+        """Timeline across the full window width (preview above its right end), or the preview full height again."""
+        self.timeline_wide = bool(wide)
+        self.actionExpandTimeline.setChecked(self.timeline_wide)
+        try:
+            get_app().get_settings().set("shell-timeline-wide", self.timeline_wide)
+        except Exception:    # pylint: disable=broad-except
+            pass
+        self._apply_studio_layout(getattr(self, "video_expanded", False))
 
     def _apply_studio_layout(self, expanded=False):
         """Arrange the docks: tabbed panel top-left, preview top-right, timeline underneath.
@@ -4363,9 +4402,9 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
         save_indicator = ""
         if self.project_needs_save():
             save_indicator = "*"
-            self.actionSave.setEnabled(True)
-        else:
-            self.actionSave.setEnabled(False)
+        # Save stays available even when nothing looks changed: changes made outside the undo history (page sets
+        # edited by an agent or in other tabs) must never leave the project impossible to save.
+        self.actionSave.setEnabled(True)
 
         # Is this a saved project?
         if not app.project.current_filepath:

@@ -207,7 +207,7 @@ class TopBar(QObject):
             self.save_state.setProperty("dirty", "true" if dirty else "false")
             self.save_state.style().unpolish(self.save_state)
             self.save_state.style().polish(self.save_state)
-        self.save_button.setEnabled(dirty or not path)
+        self.save_button.setEnabled(True)    # always available (see MainWindow.SetWindowTitle)
 
     def set_checked(self, key):
         action = self.workspace_actions.get(key)

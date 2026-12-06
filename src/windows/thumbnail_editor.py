@@ -2120,6 +2120,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
         self._phist = {}       # per-page undo lists: page uid -> [page state json], newest last
         self._pfuture = {}
         self._clean_key = None      # the design as last saved, opened or started new
+        # _clean_key only describes the OPEN set (each set switch restarts the undo list), so changes made in
+        # other sets, and set add/rename/delete/reorder, are remembered here until the project is saved.
+        self._sets_dirty = False
         self._copied_payload = None
         self._copied_page = None
         self._paste_count = 0
@@ -2570,6 +2573,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
             self.switch_set(index)
 
     def _set_tab_moved(self, source, target):
+        self._sets_dirty = True
         self._store_set()
         entry = self.sets.pop(source)
         self.sets.insert(target, entry)
@@ -2579,6 +2583,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
         """Open another page set (its own undo list starts fresh, like switching timelines)."""
         if not (0 <= index < len(self.sets)) or index == self.set_index:
             return
+        if self.is_dirty():
+            self._sets_dirty = True    # the undo reset below forgets what was unsaved in the set being left
         self.commit()
         self._store_set()
         self.set_index = index
@@ -2604,6 +2610,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
         return "%s %d" % (base, number)
 
     def add_set(self, duplicate=False, name=None):
+        self._sets_dirty = True
         self._store_set()
         if duplicate:
             pages = json.loads(json.dumps(self.pages))
@@ -2629,11 +2636,13 @@ class ThumbnailEditor(QtWidgets.QWidget):
         name = (name or "").strip()
         if name:
             self.sets[index]["name"] = name
+            self._sets_dirty = True
             self._refresh_set_tabs()
 
     def delete_set(self, index):
         if len(self.sets) < 2 or not (0 <= index < len(self.sets)):
             return
+        self._sets_dirty = True
         if index == self.set_index:
             self.switch_set(index - 1 if index > 0 else 1)
         self._store_set()
@@ -4029,7 +4038,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
     # a fresh design (File > New project). Saved templates and text styles live in the user's folder and stay.
     def is_dirty(self):
         self.commit()
-        return bool(self._history) and self._state_key() != self._clean_key
+        return self._sets_dirty or (bool(self._history) and self._state_key() != self._clean_key)
 
     def confirm_new_design(self, parent=None):
         """Offer to save the design before it is cleared. True when it is fine to go ahead."""
@@ -4071,6 +4080,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
         finally:
             self._restoring = False
         self._reset_history()
+        self._sets_dirty = False
 
     def selected_boxes(self):
         return [i for i in self.scene.selectedItems() if isinstance(i, BoxItem)]
@@ -4438,10 +4448,12 @@ class ThumbnailEditor(QtWidgets.QWidget):
                     if key and os.path.exists(key):
                         self._add_library(key)
         self._reset_history()
+        self._sets_dirty = False
 
     def mark_saved(self):
         self.commit()
         self._clean_key = self._state_key()
+        self._sets_dirty = False
 
     def save_design(self):
         path, _filter = QtWidgets.QFileDialog.getSaveFileName(self, "Save design", "design.osthumb",
@@ -4454,6 +4466,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
             json.dump(self.design_dict(), handle)
         self.commit()
         self._clean_key = self._state_key()
+        self._sets_dirty = False
         return True
 
     def open_design(self):

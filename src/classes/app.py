@@ -288,6 +288,13 @@ class OpenShotApp(QApplication):
         # Connect our exit signals
         self.aboutToQuit.connect(self.cleanup)
 
+        # Every window with a title bar stays on screen (the editor's saved place included)
+        try:
+            from classes import window_fit
+            window_fit.install(self)
+        except Exception:
+            log.warning("Could not keep windows on screen", exc_info=True)
+
         # Show the main window using the state restored from saveGeometry().
         self._show_main_window(self.window)
 

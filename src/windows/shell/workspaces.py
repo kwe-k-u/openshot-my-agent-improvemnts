@@ -20,12 +20,17 @@ def _inspector_group(window):
     return [window.dockProperties, window._ensure_color_dock(), window._ensure_audio_dock()]
 
 
+def timeline_wide(window):
+    return bool(getattr(window, "timeline_wide", False))
+
+
 def _set_corners(window):
-    """Side panels stop above the timeline; the timeline spans the full width."""
+    """The viewer (right area) runs the full height; the library stops above the timeline, which spans the rest.
+    With the timeline expanded it takes the bottom right corner too and spans the full width."""
     window.setCorner(Qt.TopLeftCorner, Qt.LeftDockWidgetArea)
     window.setCorner(Qt.TopRightCorner, Qt.RightDockWidgetArea)
     window.setCorner(Qt.BottomLeftCorner, Qt.BottomDockWidgetArea)
-    window.setCorner(Qt.BottomRightCorner, Qt.BottomDockWidgetArea)
+    window.setCorner(Qt.BottomRightCorner, Qt.BottomDockWidgetArea if timeline_wide(window) else Qt.RightDockWidgetArea)
 
 
 def _tab_group(window, area, docks):
@@ -93,9 +98,9 @@ class Workspaces:
             left_docks = rail_obj.docks()
         if left_docks:
             _tab_group(window, Qt.LeftDockWidgetArea, left_docks)
-        window.addDockWidget(Qt.TopDockWidgetArea, window.dockVideo)
+        window.addDockWidget(Qt.RightDockWidgetArea, window.dockVideo)
         if right_docks:
-            _tab_group(window, Qt.RightDockWidgetArea, right_docks)
+            _tab_group(window, Qt.TopDockWidgetArea, right_docks)
         window.addDockWidget(Qt.BottomDockWidgetArea, window.dockTimeline)
         shown = [window.dockVideo, window.dockTimeline] + list(right_docks or [])
         window.showDocks(shown)
@@ -126,7 +131,7 @@ class Workspaces:
         if expanded:
             for dock in group:
                 dock.hide()
-        return keep, {"left": 356, "right": 352, "timeline": 0.38}
+        return keep, {"left": 330, "video": 580, "timeline": 0.40}
 
     def _build_colour(self, expanded=False):
         window = self.window
@@ -140,7 +145,7 @@ class Workspaces:
         window.showDocks(scopes)
         keep = self._common(right, left_docks=[], rail=False)
         if wheels is not None:
-            window.addDockWidget(Qt.RightDockWidgetArea, wheels)
+            window.addDockWidget(Qt.TopDockWidgetArea, wheels)
             window.tabifyDockWidget(right[0], wheels)
             window.showDocks([wheels])
             keep.append(wheels)
@@ -153,42 +158,55 @@ class Workspaces:
         keep.append(strip)
         right[0].raise_()
         window.setCorner(Qt.BottomLeftCorner, Qt.LeftDockWidgetArea)   # scopes run the full height
-        window.setCorner(Qt.BottomRightCorner, Qt.RightDockWidgetArea)  # and so do the colour controls
-        return keep + scopes, {"left": 330, "right": 380, "timeline": 0.22}
+        if timeline_wide(window):
+            window.setCorner(Qt.BottomRightCorner, Qt.BottomDockWidgetArea)
+        return keep + scopes, {"left": 300, "video": 520, "timeline": 0.26}
 
     def _build_audio(self, expanded=False):
         window = self.window
         tools = window._ensure_audio_dock()
         keep = self._common([tools])
-        window.addDockWidget(Qt.RightDockWidgetArea, window.dockAudio)
-        window.splitDockWidget(tools, window.dockAudio, Qt.Vertical)
+        window.addDockWidget(Qt.TopDockWidgetArea, window.dockAudio)
+        window.splitDockWidget(tools, window.dockAudio, Qt.Horizontal)
         window.showDocks([window.dockAudio])
         tools.raise_()
-        return keep + [window.dockAudio], {"left": 356, "right": 360, "timeline": 0.42}
+        return keep + [window.dockAudio], {"left": 330, "video": 540, "timeline": 0.42}
 
     def _build_captions(self, expanded=False):
         window = self.window
         right = [window.dockCaptionEditor, window._ensure_audio_dock()]
         keep = self._common(right)
         window.dockCaptionEditor.raise_()
-        return keep, {"left": 356, "right": 380, "timeline": 0.36}
+        return keep, {"left": 330, "video": 540, "timeline": 0.38}
 
     # ------------------------------------------------------------------ sizes
     def _resize(self, sizes):
         window = self.window
         try:
             width, height = max(window.width(), 1), max(window.height(), 1)
-            horizontal_docks, horizontal_sizes = [], []
-            for side, area in (("left", Qt.LeftDockWidgetArea), ("right", Qt.RightDockWidgetArea)):
-                dock = next((d for d in window.getDocks() if d.isVisible() and not d.isFloating()
+
+            def first(area):
+                return next((d for d in window.getDocks() if d.isVisible() and not d.isFloating()
                              and window.dockWidgetArea(d) == area), None)
-                if dock is not None and sizes.get(side):
-                    horizontal_docks.append(dock)
-                    horizontal_sizes.append(int(sizes[side]))
-            if horizontal_docks:
-                window.resizeDocks(horizontal_docks, horizontal_sizes, Qt.Horizontal)
+            left, top = first(Qt.LeftDockWidgetArea), first(Qt.TopDockWidgetArea)
+            video = window.dockVideo
+            docks, widths = [], []
+            if left is not None and sizes.get("left"):
+                docks.append(left)
+                widths.append(int(sizes["left"]))
+            if video.isVisible() and sizes.get("video"):
+                docks.append(video)
+                widths.append(int(min(sizes["video"], width * 0.45)))
+            if len(docks) > 1 or (docks and top is None):
+                window.resizeDocks(docks, widths, Qt.Horizontal)
+            elif docks and top is not None:
+                window.resizeDocks(docks + [top], widths + [max(200, width - sum(widths))], Qt.Horizontal)
             if sizes.get("timeline"):
-                window.resizeDocks([window.dockTimeline], [int(height * sizes["timeline"])], Qt.Vertical)
+                below = int(height * sizes["timeline"])
+                if top is not None:
+                    window.resizeDocks([top, window.dockTimeline], [max(150, height - below), below], Qt.Vertical)
+                else:
+                    window.resizeDocks([window.dockTimeline], [below], Qt.Vertical)
         except Exception:    # pylint: disable=broad-except
             log.debug("Workspace resize skipped", exc_info=True)
 

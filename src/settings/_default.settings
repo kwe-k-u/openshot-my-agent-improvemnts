@@ -286,6 +286,13 @@
     "setting": "shell-workspace"
   },
   {
+    "value": false,
+    "title": "",
+    "type": "hidden",
+    "category": "Qt",
+    "setting": "shell-timeline-wide"
+  },
+  {
     "value": "media",
     "title": "",
     "type": "hidden",

@@ -92,7 +92,19 @@ class Context:
         return float(fps["num"]) / float(fps["den"])
 
     def audio_panel(self):
-        return self.window._ensure_audio_dock().widget()
+        window = self.window
+        existed = getattr(window, "dockAudioTools", None) is not None
+        dock = window._ensure_audio_dock()
+        if not existed:
+            # Built only so the agent can use its functions: nothing has placed it in a workspace, so left alone
+            # it floats over whatever page is open (e.g. on top of the photo editor's panels).
+            try:
+                from qt_api import Qt
+                if window.dockWidgetArea(dock) == Qt.NoDockWidgetArea and not dock.isFloating():
+                    dock.hide()
+            except Exception:
+                dock.hide()
+        return dock.widget()
 
     def thumbnail_editor(self):
         window = self.window
@@ -382,7 +394,10 @@ def thumbnail_get(ctx, args):
                  index=number)
             for number, item in enumerate(page["items"])]})
     return {"width": editor.width_px, "height": editor.height_px, "current_page": editor.current + 1,
-            "page_count": len(pages), "pages": pages, "note": "page numbers start at 1; pass page to the other thumbnail tools"}
+            "page_count": len(pages), "pages": pages,
+            "open_set": editor.set_index + 1, "open_set_name": editor.set_names()[editor.set_index], "set_count": len(editor.sets),
+            "note": "page numbers start at 1 and belong to the open page set; pass page to the other thumbnail tools "
+                    "(openshot_thumbnail_sets opens another set)"}
 
 
 def thumbnail_set_canvas(ctx, args):
@@ -394,7 +409,14 @@ def thumbnail_set_canvas(ctx, args):
 def thumbnail_apply_template(ctx, args):
     with on_page(ctx, args) as editor:
         editor.apply_canvas_template(args["template_id"])
-    return thumbnail_get(ctx, {})
+        editor.snapshot_page()
+        number = editor.current
+        page = editor.pages[number]
+        items = [dict({k: v for k, v in item.items() if k in ("kind", "name", "x", "y", "w", "h", "rot", "opacity", "text", "key", "color", "size")},
+                      index=index) for index, item in enumerate(page["items"])]
+    # Only the page the template went on: the whole design gets long with many pages (openshot_thumbnail_get has it all).
+    return {"page": number + 1, "page_count": len(editor.pages), "open_set": editor.set_index + 1,
+            "background": page["bg"], "items": items}
 
 
 def thumbnail_add(ctx, args):
@@ -603,6 +625,55 @@ def thumbnail_page(ctx, args):
         return {"pages": len(editor.pages), "current_page": editor.current + 1}
 
 
+def _set_summary(editor):
+    """The page sets of the photo editor (1-based numbers) and which one is open."""
+    editor.snapshot_page()
+    sets = [{"set": number + 1, "name": name, "pages": len(editor.set_pages(number)), "open": number == editor.set_index}
+            for number, name in enumerate(editor.set_names())]
+    return {"sets": sets, "open_set": editor.set_index + 1, "open_set_name": editor.set_names()[editor.set_index]}
+
+
+def _set_number(editor, args, required=True):
+    value = args.get("set")
+    if value is None:
+        if required:
+            raise ToolError("set is required (a set number from action=list)")
+        return editor.set_index
+    number = int(value) - 1
+    if not 0 <= number < len(editor.sets):
+        raise ToolError("set must be between 1 and %d" % len(editor.sets))
+    return number
+
+
+def thumbnail_sets(ctx, args):
+    """List, open, add, duplicate, rename or delete the photo editor's page sets. The page tools always work on
+    the open set, so open (or add) a set first and then edit its pages."""
+    editor = ctx.thumbnail_editor()
+    action = args.get("action") or "list"
+    name = (args.get("name") or "").strip() or None
+    if action == "list":
+        return _set_summary(editor)
+    if action == "switch":
+        editor.switch_set(_set_number(editor, args))
+    elif action == "add":
+        editor.add_set(duplicate=False, name=name)
+    elif action == "duplicate":
+        editor.switch_set(_set_number(editor, args, required=False))
+        editor.add_set(duplicate=True, name=name)
+    elif action == "rename":
+        if not name:
+            raise ToolError("name is required to rename a set")
+        editor.rename_set(_set_number(editor, args, required=False), name)
+    elif action == "delete":
+        if len(editor.sets) < 2:
+            raise ToolError("A design needs at least one page set.")
+        editor.delete_set(_set_number(editor, args))
+    else:
+        raise ToolError("action must be list, switch, add, duplicate, rename or delete")
+    editor._refresh_set_tabs()
+    return _set_summary(editor)
+
+
 def ui_state(ctx, args):
     window = ctx.window
     editor = window.thumbnail_editor
@@ -611,6 +682,7 @@ def ui_state(ctx, args):
         editor.snapshot_page()
         state["thumbnail"] = {"open": True, "current_page": editor.current + 1, "pages": [
             {"page": i + 1, "items": len(p["items"]), "background": p["bg"]} for i, p in enumerate(editor.pages)]}
+        state["thumbnail"].update(_set_summary(editor))
     else:
         state["thumbnail"] = {"open": False}
     return state
@@ -1061,6 +1133,12 @@ def build_tools():
         S({"steps": INT, "to_step": INT, "all": BOOL}), agent_undo)
     add("openshot_thumbnail_page", "thumbnail", "Add, duplicate or delete a page of the photo editor, or set a page background colour.",
         S({"action": STR, "page": INT, "color": STR}, ["action"]), thumbnail_page)
+    add("openshot_thumbnail_sets", "thumbnail", "Page sets of the photo editor (like separate carousels in one project, each exported to its "
+        "own folder): action = list (default), switch (open set N), add (new empty set, opened), duplicate (copy set N or the open "
+        "one, opened), rename (set N or the open one) or delete (set N). Sets are numbered from 1. The page tools always work on the "
+        "open set, so open a set before editing its pages.",
+        S({"action": STR, "set": INT, "name": STR}), thumbnail_sets,
+        needs=lambda a: {"observe"} if (a.get("action") or "list") == "list" else {"thumbnail"})
     add("openshot_list_slots", "observe", "Where every picture sits, without changing anything: thumbnail photo frames (position, size, rotation, "
         "bounds, corner radius, picture, zoom/focus, crop and enlargement) and video/picture clips on the timeline (track, time, length, size, "
         "position, rotation, opacity, crop mode). scope: all, thumbnail or video; page and layer narrow it.",

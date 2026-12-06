@@ -1083,6 +1083,12 @@ class ProjectDataStore(JsonDataStore, UpdateInterface):
         import openshot
 
         log.info("Saving project file: %s", file_path)
+        # Edits made while this save runs (autosave is threaded; an agent can be mid-batch) are not in the
+        # file, so they must keep the project marked unsaved.
+        try:
+            version_at_start = get_app().updates.data_version
+        except Exception:
+            version_at_start = None
         self._restore_clip_file_references()
 
         # Move all temp files (i.e. Blender Animations, Titles, Thumbnails, Protobuf files) to the project folder
@@ -1119,7 +1125,13 @@ class ProjectDataStore(JsonDataStore, UpdateInterface):
             info.PROXY_PATH = os.path.join(get_assets_path(self.current_filepath), "optimized")
 
             self.add_to_recent_files(file_path)
-            self.has_unsaved_changes = False
+            try:
+                changed_during_save = (version_at_start is not None
+                                       and get_app().updates.data_version != version_at_start)
+            except Exception:
+                changed_during_save = False
+            if not changed_during_save:
+                self.has_unsaved_changes = False
 
     def _write_project(self, file_path, data, path_mode, previous_path):
         """Write the project file in the project worker process (JSON, relative paths, safe replace). In this

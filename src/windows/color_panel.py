@@ -735,6 +735,13 @@ class ColorPanel(QtWidgets.QWidget):
         self.rows = {}
         for title, rows in (("Light", LIGHT), ("Color", COLOR), ("Effects", EFFECTS)):
             box, layout = _group(title)
+            if title == "Color":
+                self.pick_white_button = QtWidgets.QPushButton("Pick white with eyedropper")
+                self.pick_white_button.setCheckable(True)
+                self.pick_white_button.setToolTip("Click something in the preview that should be white or grey; "
+                                                  "Temperature and Tint are set to make it neutral")
+                self.pick_white_button.clicked.connect(self.pick_white)
+                layout.addWidget(self.pick_white_button)
             for key, label, low, high, neutral, colors, tip in rows:
                 row = ParamRow(key, label, low, high, neutral, colors, tip)
                 row.moved.connect(self._moved)
@@ -813,6 +820,55 @@ class ColorPanel(QtWidgets.QWidget):
             row.slider.colors = self._hsl_track(what, colour)
             row.slider.update()
             row.show_value(read_ui(data, row.key))
+
+    # ---------------------------------------------------------------- white balance eyedropper
+    def _controls_of(self, data):
+        """The Color Grade controls a clip has now, as the grade maths wants them."""
+        controls = {}
+        for key, (prop, convert) in GRADE.items():
+            if prop != "mix":
+                controls[prop] = convert(read_ui(data, key))
+        return controls
+
+    def pick_white(self, checked=True):
+        picker = getattr(getattr(self.window, "videoPreview", None), "white_picker", None)
+        if picker is None or not self.targets():
+            self.pick_white_button.setChecked(False)
+            return
+        if not checked:
+            picker.cancel()
+            return
+        try:
+            picker.picked.disconnect(self._white_picked)
+            picker.cancelled.disconnect(self._white_cancelled)
+        except TypeError:    # not connected yet
+            pass
+        picker.picked.connect(self._white_picked)
+        picker.cancelled.connect(self._white_cancelled)
+        picker.arm()
+
+    def _white_cancelled(self):
+        self.pick_white_button.setChecked(False)
+
+    def _white_picked(self, rgb):
+        from classes.grade_math import estimate_source, solve_white_balance
+        self.pick_white_button.setChecked(False)
+        clips = self.targets()
+        if not clips:
+            return
+        shown = estimate_source(rgb, self._controls_of(clips[0].data))
+        solved = solve_white_balance(shown)
+        if solved is None:
+            get_app().window.statusBar.showMessage("That spot is too dark to judge the light. Pick something light grey or white.", 5000)
+            return
+        temperature, tint, extreme = solved
+        self._begin_drag()
+        self._pending["temperature"] = int(round(temperature * 100.0))
+        self._pending["tint"] = int(round(tint * 100.0))
+        self._commit()
+        self.refresh()
+        if extreme:
+            get_app().window.statusBar.showMessage("That spot is strongly colored, so the balance is only approximate. Try something grey or white.", 6000)
 
     def reset_hsl(self):
         self._edit(lambda data: remove_effect(data, "HslAdjust"))

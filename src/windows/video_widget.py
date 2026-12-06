@@ -1005,6 +1005,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
     def mousePressEvent(self, event):
         """Capture mouse press event on video preview window"""
         event.accept()
+        if getattr(self, "white_picker", None) is not None and self.white_picker.handle_press(event):
+            return
         if getattr(self, "mask_editor", None) is not None and self.mask_editor.handle_press(event):
             return
         text = getattr(getattr(self, "win", None), "direct_text", None)
@@ -3280,6 +3282,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
         self.rotation_readout = None    # angle shown next to the pointer while rotating a clip
         from windows.mask_editor import MaskEditor
         self.mask_editor = MaskEditor(self)    # draws squares / pen shapes as masks on the clip
+        from windows.white_picker import WhitePicker
+        self.white_picker = WhitePicker(self)  # the Color panel's "pick white" eyedropper
         if self.watch_project:
             safe_zones.add_listener(self.update)    # redraw when a safe-zone overlay is switched
 
