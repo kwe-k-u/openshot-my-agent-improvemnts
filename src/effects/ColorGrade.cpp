@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <sstream>
 
 using namespace openshot;
@@ -198,18 +199,44 @@ void ColorGrade::sync_lut_effect() {
 
 // ------------------------------------------------------------------ the grade
 //
-// Every control is worked out once per lattice point of a 33x33x33 table, in floating point, with no clipping
-// between steps. Each pixel then only looks the table up (tetrahedral interpolation, four reads), so a heavy grade
-// costs about the same per pixel as a light one, and the table is only rebuilt when a control changes.
+// How this works (the same ideas Resolve, Lightroom and OCIO-based pipelines use):
 //
-// Order, close to a film grade:
-//   decode to linear light -> white balance (temperature, tint) -> exposure (stops) -> contrast around middle grey
-//   in log space -> shadows / highlights (soft tonal masks) -> saturation and vibrance -> encode for display with a
-//   soft highlight shoulder -> offset / lift / gain / gamma wheels.
-// The curves and the mix with the original are applied per pixel afterwards, at full precision.
+//  1. The picture is treated as sRGB / Rec.709 display values and decoded to LINEAR light in floating point.
+//  2. White balance is a real chromatic adaptation (Bradford, in LMS cone space): temperature moves the assumed
+//     scene light along the daylight locus in mireds, tint moves it across the locus (green <-> magenta). A plain
+//     "multiply red up, blue down" cast is what made the old grade look yellow; adaptation keeps greys neutral.
+//  3. Exposure is a gain in stops (linear light).
+//  4. Contrast, shadows and highlights move the LUMINANCE only and scale R, G and B together, so they never
+//     change hue or saturation.
+//  5. Values go back to display encoding; saturation and vibrance work there (this is where artists expect them).
+//  6. The wheels follow ASC-CDL / lift-gamma-gain behaviour: global = offset, shadows = lift, midtones = gamma,
+//     highlights = gain. A wheel's colour is made luminance-neutral so tinting never changes brightness.
+//  7. Anything outside 0..1 is brought back by blending toward its own brightness (not by clipping channels one
+//     by one, which turns warm highlights yellow).
+//
+// Every control is evaluated once per lattice point of a 65x65x65 cube in floating point with no clipping between
+// steps. Pixels only look the cube up (tetrahedral interpolation), so a heavy grade costs the same as a light one
+// and preview and export run exactly the same code. The cube is rebuilt only when a control changes.
+// Curves and the mix with the original are applied per pixel afterwards, and the result is dithered by less than
+// one 8-bit step so smooth gradients (skies) do not band after a strong grade.
 namespace {
-constexpr int kCube = 33;
+constexpr int kCube = 65;
 constexpr float kMidGrey = 0.18f;
+
+struct Mat3 { float m[9]; };
+
+static Mat3 mat_mul(const Mat3& a, const Mat3& b) {
+	Mat3 r{};
+	for (int i = 0; i < 3; ++i)
+		for (int j = 0; j < 3; ++j)
+			r.m[i * 3 + j] = a.m[i * 3 + 0] * b.m[0 * 3 + j] + a.m[i * 3 + 1] * b.m[1 * 3 + j] + a.m[i * 3 + 2] * b.m[2 * 3 + j];
+	return r;
+}
+
+static const Mat3 kRgbToXyz = {{0.4124564f, 0.3575761f, 0.1804375f, 0.2126729f, 0.7151522f, 0.0721750f, 0.0193339f, 0.1191920f, 0.9503041f}};
+static const Mat3 kXyzToRgb = {{3.2404542f, -1.5371385f, -0.4985314f, -0.9692660f, 1.8760108f, 0.0415560f, 0.0556434f, -0.2040259f, 1.0572252f}};
+static const Mat3 kBradford = {{0.8951f, 0.2664f, -0.1614f, -0.7502f, 1.7135f, 0.0367f, 0.0389f, -0.0685f, 1.0296f}};
+static const Mat3 kBradfordInv = {{0.9869929f, -0.1470543f, 0.1599627f, 0.4323053f, 0.5183603f, 0.0492912f, -0.0085287f, 0.0400428f, 0.9684867f}};
 
 static inline float srgb_to_linear(float v) {
 	if (v <= 0.04045f)
@@ -217,12 +244,11 @@ static inline float srgb_to_linear(float v) {
 	return std::pow((v + 0.055f) / 1.055f, 2.4f);
 }
 
+// Display encoding that tolerates values outside 0..1 (mirrored around zero) so nothing is lost between steps.
 static inline float linear_to_srgb(float v) {
-	if (v <= 0.0f)
-		return 0.0f;
-	if (v <= 0.0031308f)
-		return v * 12.92f;
-	return 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+	const float a = std::fabs(v);
+	const float e = a <= 0.0031308f ? a * 12.92f : 1.055f * std::pow(a, 1.0f / 2.4f) - 0.055f;
+	return v < 0.0f ? -e : e;
 }
 
 static inline float smoothstep(float edge0, float edge1, float x) {
@@ -234,67 +260,132 @@ static inline float luminance(float r, float g, float b) {
 	return 0.2126f * r + 0.7152f * g + 0.0722f * b;
 }
 
+// Colour of the daylight (Planckian) locus at a correlated colour temperature, in CIE 1960 uv (Kim et al. fit).
+static void locus_uv(float T, float& u, float& v) {
+	T = std::max(1700.0f, std::min(24000.0f, T));
+	const float t1 = 1.0f / T, t2 = t1 * t1, t3 = t2 * t1;
+	float x;
+	if (T <= 4000.0f)
+		x = -0.2661239e9f * t3 - 0.2343589e6f * t2 + 0.8776956e3f * t1 + 0.179910f;
+	else
+		x = -3.0258469e9f * t3 + 2.1070379e6f * t2 + 0.2226347e3f * t1 + 0.240390f;
+	float y;
+	if (T <= 2222.0f)
+		y = -1.1063814f * x * x * x - 1.34811020f * x * x + 2.18555832f * x - 0.20219683f;
+	else if (T <= 4000.0f)
+		y = -0.9549476f * x * x * x - 1.37418593f * x * x + 2.09137015f * x - 0.16748867f;
+	else
+		y = 3.0817580f * x * x * x - 5.87338670f * x * x + 3.75112997f * x - 0.37001483f;
+	const float d = -2.0f * x + 12.0f * y + 3.0f;
+	u = 4.0f * x / d;
+	v = 6.0f * y / d;
+}
+
+// The linear-RGB matrix that white-balances by temperature (-1 cool .. +1 warm) and tint (-1 green .. +1 magenta).
+// The "scene light" is moved away from D65 and then adapted back to D65, so a warm setting makes the picture warmer.
+static Mat3 white_balance_matrix(float temperature, float tint) {
+	const float mired = 1.0e6f / 6504.0f - temperature * 70.0f;
+	const float T = 1.0e6f / mired;
+	float u, v, u2, v2;
+	locus_uv(T, u, v);
+	locus_uv(T * 1.02f, u2, v2);
+	float nu = -(v2 - v), nv = u2 - u;
+	const float len = std::sqrt(nu * nu + nv * nv);
+	nu /= len;
+	nv /= len;
+	if (nv < 0.0f) { nu = -nu; nv = -nv; }    // the normal points toward green
+	// D65 sits a hair above the Planckian locus; start from it so temperature 0 / tint 0 is exactly neutral and
+	// moving temperature does not add a green or magenta drift.
+	{
+		const float dx = 0.3127f, dy = 0.3290f, dd = -2.0f * dx + 12.0f * dy + 3.0f;
+		float bu, bv;
+		locus_uv(6504.0f, bu, bv);
+		u += 4.0f * dx / dd - bu;
+		v += 6.0f * dy / dd - bv;
+	}
+	u += nu * tint * 0.02f;
+	v += nv * tint * 0.02f;
+	const float den = 2.0f * u - 8.0f * v + 4.0f;
+	const float x = 3.0f * u / den, y = 2.0f * v / den;
+	const float src[3] = {x / y, 1.0f, (1.0f - x - y) / y};
+	const float dst[3] = {0.95047f, 1.0f, 1.08883f};
+	float ls[3], ld[3];
+	for (int i = 0; i < 3; ++i) {
+		ls[i] = kBradford.m[i * 3] * src[0] + kBradford.m[i * 3 + 1] * src[1] + kBradford.m[i * 3 + 2] * src[2];
+		ld[i] = kBradford.m[i * 3] * dst[0] + kBradford.m[i * 3 + 1] * dst[1] + kBradford.m[i * 3 + 2] * dst[2];
+	}
+	Mat3 scale{};
+	scale.m[0] = ld[0] / ls[0];
+	scale.m[4] = ld[1] / ls[1];
+	scale.m[8] = ld[2] / ls[2];
+	return mat_mul(kXyzToRgb, mat_mul(kBradfordInv, mat_mul(scale, mat_mul(kBradford, kRgbToXyz))));
+}
+
 struct GradeKey {
 	float temperature, tint, exposure, contrast, highlights, shadows, saturation, vibrance;
 	WheelBiasParams offset, lift, gamma, gain;
+	Mat3 wb;
+	bool has_wb;
 };
+
+// A wheel's three numbers are (colour push + brightness) per channel. Split them: the mean is the brightness, the
+// rest is a luminance-neutral colour push.
+static inline void split_wheel(const WheelBiasParams& w, float& luma, float d[3]) {
+	luma = (w.red_delta + w.green_delta + w.blue_delta) / 3.0f;
+	d[0] = w.red_delta - luma;
+	d[1] = w.green_delta - luma;
+	d[2] = w.blue_delta - luma;
+}
 
 static void grade_point(const GradeKey& k, float& r, float& g, float& b) {
 	r = srgb_to_linear(r);
 	g = srgb_to_linear(g);
 	b = srgb_to_linear(b);
 
-	// White balance: channel gains in linear light. Warm leans to amber/orange, cool to blue; tint is green to
-	// magenta. The gains are normalised so the picture keeps its brightness.
-	{
-		const float gr = std::exp(1.2f * k.temperature + 0.3f * k.tint);
-		const float gg = std::exp(0.15f * k.temperature - 0.8f * k.tint);
-		const float gb = std::exp(-1.6f * k.temperature + 0.3f * k.tint);
-		const float norm = 1.0f / luminance(gr, gg, gb);
-		r *= gr * norm;
-		g *= gg * norm;
-		b *= gb * norm;
+	if (k.has_wb) {
+		const float nr = k.wb.m[0] * r + k.wb.m[1] * g + k.wb.m[2] * b;
+		const float ng = k.wb.m[3] * r + k.wb.m[4] * g + k.wb.m[5] * b;
+		const float nb = k.wb.m[6] * r + k.wb.m[7] * g + k.wb.m[8] * b;
+		r = nr; g = ng; b = nb;
 	}
 
-	// Exposure in real stops.
 	const float gain = std::pow(2.0f, k.exposure);
 	r *= gain;
 	g *= gain;
 	b *= gain;
 
-	// Contrast: a straight line in log space through middle grey, so blacks and whites are pushed apart evenly and
-	// middle grey stays put. Per channel, as film does, so more contrast also adds a little richness.
-	if (k.contrast != 0.0f) {
-		const float slope = std::max(0.15f, 1.0f + k.contrast);
-		const auto contrast = [slope](float v) {
-			if (v <= 0.0f)
-				return v;
-			return kMidGrey * std::pow(v / kMidGrey, slope);
-		};
-		r = contrast(r);
-		g = contrast(g);
-		b = contrast(b);
+	// Contrast, shadows and highlights act on brightness only; the colour is scaled with it.
+	if (k.contrast != 0.0f || k.shadows != 0.0f || k.highlights != 0.0f) {
+		const float y = luminance(r, g, b);
+		if (y > 1e-6f) {
+			float y2 = y;
+			if (k.contrast != 0.0f) {
+				const float slope = std::max(0.15f, 1.0f + k.contrast);
+				y2 = kMidGrey * std::pow(y2 / kMidGrey, slope);
+			}
+			if (k.shadows != 0.0f || k.highlights != 0.0f) {
+				const float stops = std::log2(std::max(1e-6f, y2) / kMidGrey);
+				const float shadow_mask = 1.0f - smoothstep(-5.0f, 0.5f, stops);
+				const float highlight_mask = smoothstep(-0.5f, 2.5f, stops);
+				y2 *= std::pow(2.0f, 2.0f * (k.shadows * shadow_mask + k.highlights * highlight_mask));
+			}
+			const float scale = std::min(64.0f, y2 / y);
+			r *= scale;
+			g *= scale;
+			b *= scale;
+		}
 	}
 
-	// Shadows and highlights: soft masks over the picture's brightness in stops, applied as a gain on all three
-	// channels so colours keep their hue. Up to two stops either way.
-	if (k.shadows != 0.0f || k.highlights != 0.0f) {
-		const float y = std::max(1e-6f, luminance(r, g, b));
-		const float stops = std::log2(y / kMidGrey);
-		const float shadow_mask = 1.0f - smoothstep(-5.0f, 0.5f, stops);
-		const float highlight_mask = smoothstep(-0.5f, 2.5f, stops);
-		const float tone = std::pow(2.0f, 2.0f * (k.shadows * shadow_mask + k.highlights * highlight_mask));
-		r *= tone;
-		g *= tone;
-		b *= tone;
-	}
+	r = linear_to_srgb(r);
+	g = linear_to_srgb(g);
+	b = linear_to_srgb(b);
 
-	// Saturation and vibrance, around the pixel's own brightness. Vibrance boosts dull colours more than strong ones.
-	{
+	// Saturation and vibrance around the pixel's brightness in display encoding. Vibrance lifts dull colours more.
+	if (k.saturation != 1.0f || k.vibrance != 0.0f) {
 		const float y = luminance(r, g, b);
 		const float hi = std::max(r, std::max(g, b));
 		const float lo = std::min(r, std::min(g, b));
-		const float chroma = hi > 1e-6f ? (hi - lo) / hi : 0.0f;
+		const float chroma = hi > 1e-6f ? clamp01((hi - lo) / hi) : 0.0f;
 		const float vib = 1.0f + k.vibrance * (1.0f - chroma) * (1.0f - chroma);
 		const float sat = std::max(0.0f, k.saturation * vib);
 		r = y + (r - y) * sat;
@@ -302,36 +393,53 @@ static void grade_point(const GradeKey& k, float& r, float& g, float& b) {
 		b = y + (b - y) * sat;
 	}
 
-	// Back to display values, rolling bright values off instead of clipping them hard.
-	r = linear_to_srgb(std::max(0.0f, r));
-	g = linear_to_srgb(std::max(0.0f, g));
-	b = linear_to_srgb(std::max(0.0f, b));
+	// Wheels (display encoding): offset, lift, gamma and gain, in the order a colourist's primaries work.
 	{
-		const float knee = 0.86f;
-		const float hi = std::max(r, std::max(g, b));
-		if (hi > knee) {
-			const float room = 1.0f - knee;
-			const float rolled = knee + room * std::tanh((hi - knee) / room);
-			const float scale = rolled / hi;
-			r *= scale;
-			g *= scale;
-			b *= scale;
+		float lo_l, lo_d[3], li_l, li_d[3], ga_l, ga_d[3], gn_l, gn_d[3];
+		split_wheel(k.offset, lo_l, lo_d);
+		split_wheel(k.lift, li_l, li_d);
+		split_wheel(k.gamma, ga_l, ga_d);
+		split_wheel(k.gain, gn_l, gn_d);
+		float* c[3] = {&r, &g, &b};
+		for (int i = 0; i < 3; ++i) {
+			float v = *c[i];
+			v += 0.20f * (lo_d[i] + lo_l);
+			v += 0.30f * (li_d[i] + li_l) * (1.0f - clamp01(v));
+			v *= std::exp(0.8f * gn_d[i]) * std::max(0.0f, 1.0f + 0.8f * gn_l);
+			if (v > 0.0f && (ga_d[i] != 0.0f || ga_l != 0.0f))
+				v = std::pow(v, std::exp(-0.7f * (ga_d[i] + ga_l)));
+			*c[i] = v;
 		}
 	}
 
-	// Wheels: offset (global), lift (shadows), gain (highlights) and gamma (midtones), per channel.
-	const auto wheels = [](float v, float offset, float lift, float gamma, float gain) {
-		v += offset;
-		v = v + lift * (1.0f - v);
-		v *= std::max(0.0f, 1.0f + 1.5f * gain);
-		if (gamma != 0.0f && v > 0.0f)
-			v = std::pow(v, 1.0f / std::max(0.2f, 1.0f + 2.0f * gamma));
-		return v;
-	};
-	r = wheels(r, k.offset.red_delta, k.lift.red_delta, k.gamma.red_delta, k.gain.red_delta);
-	g = wheels(g, k.offset.green_delta, k.lift.green_delta, k.gamma.green_delta, k.gain.green_delta);
-	b = wheels(b, k.offset.blue_delta, k.lift.blue_delta, k.gamma.blue_delta, k.gain.blue_delta);
-
+	// Bring everything back inside 0..1 without turning the colour: below black or above white the pixel is blended
+	// toward grey of the same brightness until it fits.
+	{
+		const float y = luminance(r, g, b);
+		const float lo = std::min(r, std::min(g, b));
+		if (lo < 0.0f) {
+			if (y <= 0.0f) {
+				r = g = b = 0.0f;
+			} else {
+				const float t = y / (y - lo);
+				r = y + (r - y) * t;
+				g = y + (g - y) * t;
+				b = y + (b - y) * t;
+			}
+		}
+		const float hi = std::max(r, std::max(g, b));
+		if (hi > 1.0f) {
+			const float y2 = luminance(r, g, b);
+			if (y2 >= 1.0f) {
+				r = g = b = 1.0f;
+			} else {
+				const float t = (1.0f - y2) / (hi - y2);
+				r = y2 + (r - y2) * t;
+				g = y2 + (g - y2) * t;
+				b = y2 + (b - y2) * t;
+			}
+		}
+	}
 	r = clamp01(r);
 	g = clamp01(g);
 	b = clamp01(b);
@@ -344,6 +452,9 @@ static GradeKey key_from_vector(const std::vector<float>& v) {
 	WheelBiasParams* wheels[4] = {&k.offset, &k.lift, &k.gamma, &k.gain};
 	for (int i = 0; i < 4; ++i)
 		*wheels[i] = {v[8 + i * 3], v[9 + i * 3], v[10 + i * 3]};
+	k.has_wb = std::fabs(k.temperature) > 1e-5f || std::fabs(k.tint) > 1e-5f;
+	if (k.has_wb)
+		k.wb = white_balance_matrix(k.temperature, k.tint);
 	return k;
 }
 
@@ -398,13 +509,21 @@ static inline float sample_curve_smooth(const std::array<float, 256>& lut, float
 	return lut[i] + (lut[i + 1] - lut[i]) * t;
 }
 
+// Position-based noise in [0,1): the same pixel gets the same value in the preview and in the export.
+static inline float dither_noise(uint32_t n) {
+	n ^= n >> 16; n *= 0x7feb352du;
+	n ^= n >> 15; n *= 0x846ca68bu;
+	n ^= n >> 16;
+	return static_cast<float>(n & 0xFFFFu) * (1.0f / 65536.0f);
+}
+
+// What a wheel hands the grade: its colour push (zero-mean, so it never changes brightness) plus its brightness.
 static WheelBiasParams wheel_params(const ColorGradeWheelEntry& wheel, int64_t frame_number) {
-	// The wheel's colour pushes the channels apart; its brightness moves all three together.
 	const QColor color = wheel.GetColor(frame_number);
 	const float cr = color.redF(), cg = color.greenF(), cb = color.blueF();
 	const float avg = (cr + cg + cb) / 3.0f;
-	const float amount = wheel.GetAmount(frame_number) * 1.5f;
-	const float luma = wheel.GetLuma(frame_number) * 0.5f;
+	const float amount = wheel.GetAmount(frame_number);
+	const float luma = wheel.GetLuma(frame_number);
 	return {(cr - avg) * amount + luma, (cg - avg) * amount + luma, (cb - avg) * amount + luma};
 }
 }
@@ -516,10 +635,16 @@ std::shared_ptr<openshot::Frame> ColorGrade::GetFrame(std::shared_ptr<openshot::
 			G = original_g * inverse_mix + G * mix_value;
 			B = original_b * inverse_mix + B * mix_value;
 		}
+		// Round at random (by pixel position) instead of always to nearest: no banding in smooth gradients.
 		const float alpha_scale = static_cast<float>(A);
-		pixels[idx + 0] = static_cast<unsigned char>(clampByte(R * alpha_scale));
-		pixels[idx + 1] = static_cast<unsigned char>(clampByte(G * alpha_scale));
-		pixels[idx + 2] = static_cast<unsigned char>(clampByte(B * alpha_scale));
+		const uint32_t seed = static_cast<uint32_t>(pixel) * 3u;
+		const auto quantise = [A](float value, float noise) {
+			const int q = static_cast<int>(value + noise);
+			return static_cast<unsigned char>(std::max(0, std::min(A, q)));
+		};
+		pixels[idx + 0] = quantise(R * alpha_scale, dither_noise(seed));
+		pixels[idx + 1] = quantise(G * alpha_scale, dither_noise(seed + 1u));
+		pixels[idx + 2] = quantise(B * alpha_scale, dither_noise(seed + 2u));
 	}
 
 	if (!lut_path.empty() && lut_intensity.GetValue(frame_number) > 0.0) {

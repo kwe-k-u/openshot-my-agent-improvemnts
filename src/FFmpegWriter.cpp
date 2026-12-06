@@ -2051,6 +2051,17 @@ void FFmpegWriter::open_video(AVFormatContext *oc, AVStream *st) {
 		}
 #endif
 
+	// Say which colour matrix the pixels use, so players decode them the way they were encoded. YUV outputs only
+	// (an RGB pixel format has no matrix). HD is Rec.709; SD is Rec.601.
+	if (av_pix_fmt_desc_get(video_codec_ctx->pix_fmt) &&
+		!(av_pix_fmt_desc_get(video_codec_ctx->pix_fmt)->flags & AV_PIX_FMT_FLAG_RGB)) {
+		const bool hd = info.height >= 720 || info.width >= 1280;
+		video_codec_ctx->colorspace = hd ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
+		video_codec_ctx->color_primaries = hd ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M;
+		video_codec_ctx->color_trc = hd ? AVCOL_TRC_BT709 : AVCOL_TRC_SMPTE170M;
+		video_codec_ctx->color_range = AVCOL_RANGE_MPEG;
+	}
+
 	/* open the codec */
 	if (avcodec_open2(video_codec_ctx, codec, &opts) < 0)
 		throw InvalidCodec("Could not open video codec", path);
@@ -2684,6 +2695,12 @@ void FFmpegWriter::process_video_packet(std::shared_ptr<Frame> frame) {
 		);
 		if (!img_convert_ctx)
 			throw ErrorEncodingVideo("Could not initialize sws context", -1);
+		// RGB -> YUV with the same matrix the stream is tagged with (swscale would use Rec.601 for everything).
+		if (video_codec_ctx->colorspace == AVCOL_SPC_BT709 || video_codec_ctx->colorspace == AVCOL_SPC_SMPTE170M) {
+			const int cs = video_codec_ctx->colorspace == AVCOL_SPC_BT709 ? SWS_CS_ITU709 : SWS_CS_ITU601;
+			sws_setColorspaceDetails(img_convert_ctx, sws_getCoefficients(SWS_CS_DEFAULT), 1,
+									 sws_getCoefficients(cs), 0, 0, 1 << 16, 1 << 16);
+		}
 	}
 
 	// Scale RGBA → dst_fmt into persistent_dst_buffer

@@ -297,3 +297,142 @@ TEST_CASE("LUT path and intensity reuse ColorMap behavior", "[effect][colorgrade
 	const QColor after = out->GetImage()->pixelColor(0, 0);
 	CHECK(after != before);
 }
+
+// ---------------------------------------------------------------- grading engine behaviour
+
+static std::shared_ptr<Frame> makeFlatFrame(int r, int g, int b)
+{
+	// A frame as the timeline builds them: RGBA bytes, premultiplied.
+	QImage img(32, 32, QImage::Format_RGBA8888_Premultiplied);
+	img.fill(QColor(r, g, b, 255));
+	auto frame = std::make_shared<Frame>();
+	*frame->GetImage() = img;
+	return frame;
+}
+
+static QColor gradedCentre(ColorGrade& effect, int r, int g, int b)
+{
+	auto out = effect.GetFrame(makeFlatFrame(r, g, b), 1);
+	return out->GetImage()->pixelColor(16, 16);
+}
+
+TEST_CASE("Grey stays grey under warm, cool and tint", "[effect][colorgrade][whitebalance]")
+{
+	for (double temperature : {-1.0, -0.5, 0.5, 1.0}) {
+		ColorGrade effect;
+		effect.temperature = Keyframe(temperature);
+		// grey moves along the blue-orange axis only: green stays between red and blue
+		const QColor c = gradedCentre(effect, 128, 128, 128);
+		const int lo = std::min(c.red(), c.blue()), hi = std::max(c.red(), c.blue());
+		CHECK(c.green() >= lo - 2);
+		CHECK(c.green() <= hi + 2);
+		if (temperature > 0)
+			CHECK(c.red() > c.blue());
+		else
+			CHECK(c.blue() > c.red());
+	}
+}
+
+TEST_CASE("Warm slider at the old Warm Up strength stays subtle", "[effect][colorgrade][whitebalance]")
+{
+	// The previous engine turned grey 128 into about (139, 125, 110) at 0.18, a strong yellow-orange cast.
+	ColorGrade effect;
+	effect.temperature = Keyframe(0.18);
+	const QColor c = gradedCentre(effect, 128, 128, 128);
+	CHECK(c.red() - c.blue() < 16);
+}
+
+TEST_CASE("Temperature alone adds no green or magenta drift", "[effect][colorgrade][whitebalance]")
+{
+	// Warm then cool by the same amount should land on the original colour (D65 is the exact centre).
+	ColorGrade warm, cool;
+	warm.temperature = Keyframe(0.3);
+	cool.temperature = Keyframe(-0.3);
+	const QColor w = gradedCentre(warm, 128, 128, 128);
+	const QColor k = gradedCentre(cool, 128, 128, 128);
+	CHECK(std::abs((w.red() + k.red()) / 2 - 128) <= 3);
+	CHECK(std::abs((w.green() + k.green()) / 2 - 128) <= 3);
+	CHECK(std::abs((w.blue() + k.blue()) / 2 - 128) <= 3);
+}
+
+TEST_CASE("Tone controls never change a colour's hue order", "[effect][colorgrade][tone]")
+{
+	ColorGrade effect;
+	effect.contrast = Keyframe(0.4);
+	effect.shadows = Keyframe(0.3);
+	effect.highlights = Keyframe(-0.3);
+	effect.exposure = Keyframe(0.3);
+	const QColor c = gradedCentre(effect, 200, 120, 60);     // orange stays orange: R > G > B
+	CHECK(c.red() > c.green());
+	CHECK(c.green() > c.blue());
+}
+
+TEST_CASE("Warm highlights roll toward white, not yellow", "[effect][colorgrade][gamut]")
+{
+	ColorGrade effect;
+	effect.temperature = Keyframe(0.6);
+	effect.exposure = Keyframe(0.5);
+	const QColor c = gradedCentre(effect, 235, 235, 235);
+	// The old clipping left blue far below red and green (255, 255, ~190). Now blue keeps up.
+	CHECK(c.blue() >= 200);
+	CHECK(c.red() - c.blue() < 60);
+}
+
+TEST_CASE("Graded output stays inside 0..255 and keeps alpha", "[effect][colorgrade][gamut]")
+{
+	ColorGrade effect;
+	effect.exposure = Keyframe(2.0);
+	effect.saturation = Keyframe(3.0);
+	effect.contrast = Keyframe(1.0);
+	QImage img(8, 8, QImage::Format_RGBA8888_Premultiplied);
+	img.fill(QColor(30, 200, 90, 128));     // premultiplied: channels must stay <= alpha
+	auto frame = std::make_shared<Frame>();
+	*frame->GetImage() = img;
+	auto out = effect.GetFrame(frame, 1);
+	const QRgb px = out->GetImage()->pixel(4, 4);
+	CHECK(qAlpha(px) == 128);
+	CHECK(qRed(px) <= 128);
+	CHECK(qGreen(px) <= 128);
+	CHECK(qBlue(px) <= 128);
+}
+
+TEST_CASE("Dithering is the same for every render of the same frame", "[effect][colorgrade][dither]")
+{
+	// Preview and export must agree pixel for pixel, so the noise depends on position only.
+	ColorGrade a, b;
+	a.exposure = Keyframe(0.37);
+	b.exposure = Keyframe(0.37);
+	auto fa = a.GetFrame(makeFlatFrame(100, 110, 120), 1);
+	auto fb = b.GetFrame(makeFlatFrame(100, 110, 120), 7);
+	CHECK(*fa->GetImage() == *fb->GetImage());
+}
+
+TEST_CASE("Dithering keeps the average level of a smooth ramp", "[effect][colorgrade][dither]")
+{
+	ColorGrade effect;
+	effect.exposure = Keyframe(0.0001);      // tiny grade: the cube path runs but the picture should not move
+	effect.saturation = Keyframe(1.0001);
+	QImage img(256, 4, QImage::Format_RGBA8888_Premultiplied);
+	for (int x = 0; x < 256; ++x)
+		for (int y = 0; y < 4; ++y)
+			img.setPixelColor(x, y, QColor(x, x, x, 255));
+	auto frame = std::make_shared<Frame>();
+	*frame->GetImage() = img;
+	auto out = effect.GetFrame(frame, 1);
+	double drift = 0.0;
+	for (int x = 0; x < 256; ++x)
+		drift += out->GetImage()->pixelColor(x, 1).red() - x;
+	CHECK(std::abs(drift / 256.0) < 1.0);
+}
+
+TEST_CASE("Wheel colour push does not change brightness", "[effect][colorgrade][wheels]")
+{
+	ColorGrade effect;
+	effect.wheels.midtones.color = Color("#ff3030");
+	effect.wheels.midtones.amount = Keyframe(0.6);
+	const QColor c = gradedCentre(effect, 128, 128, 128);
+	const double before = 0.2126 * 128 + 0.7152 * 128 + 0.0722 * 128;
+	const double after = 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue();
+	CHECK(c.red() > c.green());                  // it does tint the picture
+	CHECK(std::abs(after - before) < 14.0);      // ...without making it brighter or darker
+}

@@ -2036,7 +2036,19 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 	img_convert_ctx = sws_getCachedContext(img_convert_ctx, src_width, src_height, src_pix_fmt, width, height, PIX_FMT_RGBA, scale_mode, NULL, NULL, NULL);
 	if (!img_convert_ctx)
 		throw OutOfMemory("Failed to initialize sws context", path);
-	const int *src_coeff = sws_getCoefficients(SWS_CS_DEFAULT);
+	// Decode with the matrix the file was made with. HD video is Rec.709 (swscale's default, Rec.601, gives it
+	// shifted hues and saturation); untagged HD is treated as 709, untagged SD as 601, UHD HDR as 2020.
+	int src_cs = SWS_CS_DEFAULT;
+	switch (pFrame ? pFrame->colorspace : AVCOL_SPC_UNSPECIFIED) {
+		case AVCOL_SPC_BT709:       src_cs = SWS_CS_ITU709; break;
+		case AVCOL_SPC_BT470BG:
+		case AVCOL_SPC_SMPTE170M:   src_cs = SWS_CS_ITU601; break;
+		case AVCOL_SPC_SMPTE240M:   src_cs = SWS_CS_SMPTE240M; break;
+		case AVCOL_SPC_BT2020_NCL:
+		case AVCOL_SPC_BT2020_CL:   src_cs = SWS_CS_BT2020; break;
+		default:                    src_cs = (src_height >= 720 || src_width >= 1280) ? SWS_CS_ITU709 : SWS_CS_ITU601; break;
+	}
+	const int *src_coeff = sws_getCoefficients(src_cs);
 	const int *dst_coeff = sws_getCoefficients(SWS_CS_DEFAULT);
 	const int dst_full_range = 1; // RGB outputs are full-range
 	sws_setColorspaceDetails(img_convert_ctx, src_coeff, src_full_range ? 1 : 0,
