@@ -1,0 +1,36 @@
+From 0dbc9f7d9f929a80258e55a482021ea55de19c96 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Sun, 1 Nov 2026 00:27:13 +0000
+Subject: [PATCH 11/35] Photo editor: the page thumbnail refresh no longer
+ flips the properties panel, which closed open dropdowns
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/windows/thumbnail_editor.py | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/windows/thumbnail_editor.py b/src/windows/thumbnail_editor.py
+index 68eecb0..f7b2df7 100644
+--- a/src/windows/thumbnail_editor.py
++++ b/src/windows/thumbnail_editor.py
+@@ -1244,6 +1244,9 @@ def render_scene(scene, scale=1.0, thumbnail=False, transparent=False):
+     scene.exporting = not thumbnail     # previews keep the empty-slot blocks
+     scene.thumbnail = thumbnail
+     selected = scene.selectedItems()
++    # The selection is only hidden while painting; without blocking the signal the properties panel flips to
++    # its empty page and back, which also closes any dropdown the user has open in it.
++    was_blocked = scene.blockSignals(True)
+     scene.clearSelection()
+     width, height = int(scene.canvas.width() * scale), int(scene.canvas.height() * scale)
+     image = QtGui.QImage(max(width, 1), max(height, 1),
+@@ -1258,6 +1261,7 @@ def render_scene(scene, scale=1.0, thumbnail=False, transparent=False):
+     scene.thumbnail = False
+     for item in selected:
+         item.setSelected(True)
++    scene.blockSignals(was_blocked)
+     return image
+ 
+ 
+-- 
+2.36.0.windows.1
+

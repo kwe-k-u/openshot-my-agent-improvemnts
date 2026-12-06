@@ -1,0 +1,139 @@
+From 23a8469e011dadb1e41d05fdbdcfacca798891fa Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Sat, 21 Nov 2026 12:27:48 +0000
+Subject: [PATCH 7/7] Preview: scrub smoothly and keep rendered frames
+
+- While paused, a frame that finishes decoding after the playhead has
+  moved on is still shown, so dragging the playhead over heavy footage
+  updates the picture instead of freezing until the drag stops.
+- A paused refresh at the same frame re-renders only that frame; edits
+  already drop the frames they change, so the rest of the cache stays.
+- Paused, the cache renders about four seconds ahead; playing, it uses
+  the full look-ahead again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Qt/PlayerPrivate.cpp    | 27 +++++++++++++++++++++------
+ src/Qt/PlayerPrivate.h      |  4 +++-
+ src/Qt/VideoCacheThread.cpp | 27 ++++++++++++++-------------
+ 3 files changed, 38 insertions(+), 20 deletions(-)
+
+diff --git a/src/Qt/PlayerPrivate.cpp b/src/Qt/PlayerPrivate.cpp
+index 88d9660..392b214 100644
+--- a/src/Qt/PlayerPrivate.cpp
++++ b/src/Qt/PlayerPrivate.cpp
+@@ -100,11 +100,21 @@ namespace openshot
+ 
+             // Get the current video frame
+             const uint64_t frame_seek_generation = seek_generation.load();
+-            auto frame_to_render = getFrame();
+-            // A seek during decoding invalidates the old frame. Do not hand
+-            // that frame to the renderer or overwrite the new playhead.
+-            if (seek_generation.load() != frame_seek_generation)
++            bool stale = false;
++            auto frame_to_render = getFrame(&stale);
++            // A seek during decoding invalidates the old frame: it must not
++            // overwrite the new playhead. While scrubbing (paused) show it
++            // anyway, so the picture keeps up with the playhead even when each
++            // frame takes longer to decode than the pointer takes to move; the
++            // newest position is decoded next.
++            if (stale || seek_generation.load() != frame_seek_generation) {
++                if (speed == 0 && frame_to_render) {
++                    videoPlayback->SetFrame(std::move(frame_to_render));
++                    videoPlayback->rendered.reset();
++                    videoPlayback->render.signal();
++                }
+                 continue;
++            }
+             const int64_t rendered_position = video_position.load();
+ 
+             // Set the video frame on the video thread and render frame
+@@ -152,7 +162,7 @@ namespace openshot
+     }
+ 
+     // Get the next displayed frame (based on speed and direction)
+-    std::shared_ptr<openshot::Frame> PlayerPrivate::getFrame()
++    std::shared_ptr<openshot::Frame> PlayerPrivate::getFrame(bool* stale)
+     {
+ 	int64_t position;
+ 	uint64_t generation;
+@@ -196,8 +206,13 @@ namespace openshot
+ 	}
+ 	{
+ 		std::lock_guard<std::mutex> lock(frame_mutex);
+-		if (seek_generation.load() != generation)
++		if (seek_generation.load() != generation) {
++			if (stale) {
++				*stale = true;
++				return decoded;
++			}
+ 			return {};
++		}
+ 		frame = std::move(decoded);
+ 		return frame;
+ 	}
+diff --git a/src/Qt/PlayerPrivate.h b/src/Qt/PlayerPrivate.h
+index d901e4f..1d6de4d 100644
+--- a/src/Qt/PlayerPrivate.h
++++ b/src/Qt/PlayerPrivate.h
+@@ -66,7 +66,9 @@ namespace openshot
+ 	void stopPlayback();
+ 
+ 	/// Get the next frame (based on speed and direction)
+-	std::shared_ptr<openshot::Frame> getFrame();
++	/// Decode the frame at the playhead. `stale` (optional) is set when a newer seek arrived while decoding:
++	/// the frame is then returned but not kept as the current one.
++	std::shared_ptr<openshot::Frame> getFrame(bool* stale = nullptr);
+ 
+ 	/// The parent class of PlayerPrivate
+ 	friend struct AudioPlaybackThreadTestAccess;
+diff --git a/src/Qt/VideoCacheThread.cpp b/src/Qt/VideoCacheThread.cpp
+index 9c1fc51..614be95 100644
+--- a/src/Qt/VideoCacheThread.cpp
++++ b/src/Qt/VideoCacheThread.cpp
+@@ -249,11 +249,13 @@ namespace openshot
+                         should_clear_cache = false;
+                         new_cached_count = cache->Count();
+                     } else {
+-                        // Paused same-frame edit refresh: force full cache refresh.
+-                        if (Timeline* timeline = dynamic_cast<Timeline*>(reader)) {
+-                            timeline->RequestClearAllCache();
++                        // Paused same-frame refresh: re-render this frame only. Edits already drop the
++                        // frames they change (Timeline::ApplyJsonDiff removes each changed clip's range),
++                        // so every other rendered frame stays in memory and is reused.
++                        if (cache && cache_contains) {
++                            cache->Remove(clamped_new_position);
+                         }
+-                        new_cached_count = 0;
++                        new_cached_count = cache ? cache->Count() : 0;
+                         should_mark_seek = true;
+                         should_preroll = true;
+                         should_clear_cache = false;
+@@ -663,16 +665,15 @@ namespace openshot
+                 ? std::min<int64_t>(max_bytes / bytes_per_frame, settings->VIDEO_CACHE_MAX_FRAMES)
+                 : 0;
+             int64_t ahead_count = std::max<int64_t>(0, std::min<int64_t>(capacity - 1, static_cast<int64_t>(capacity * settings->VIDEO_CACHE_PERCENT_AHEAD)));
+-            // Render on demand: nobody knows where on the timeline the user will play next, so don't decode a long
+-            // stretch in the background. Paused, keep only a short preroll after the playhead (enough to start
+-            // playing at once); playing, stream about three seconds ahead. Memory then stays small at any preview
+-            // resolution, and switching resolution only has a few frames to throw away.
+-            {
++            // Paused, render about four seconds after the playhead in the background, so playback starts smooth
++            // and scrubbing forward finds frames ready; playing, use the whole look-ahead the cache allows.
++            // Rendered frames stay in memory (least recently used go first when the cache is full), so going
++            // back over a stretch that has not changed is instant.
++            if (paused) {
+                 const double fps = reader->info.fps.ToDouble();
+-                const int64_t paused_ahead = std::max<int64_t>(preroll_frames, 4);
+-                const int64_t playing_ahead = std::max<int64_t>(paused_ahead,
+-                    static_cast<int64_t>((fps > 0.0 ? fps : 30.0) * 3.0 * std::max(1, std::abs(speed.load()))));
+-                ahead_count = std::min<int64_t>(ahead_count, paused ? paused_ahead : playing_ahead);
++                const int64_t paused_ahead = std::max<int64_t>(preroll_frames,
++                    static_cast<int64_t>((fps > 0.0 ? fps : 30.0) * 4.0));
++                ahead_count = std::min<int64_t>(ahead_count, paused_ahead);
+             }
+             int64_t window_begin, window_end;
+             computeWindowBounds(playhead, dir, ahead_count, timeline_end, window_begin, window_end);
+-- 
+2.36.0.windows.1
+

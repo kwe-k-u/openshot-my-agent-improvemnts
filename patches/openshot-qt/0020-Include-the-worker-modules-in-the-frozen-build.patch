@@ -1,0 +1,27 @@
+From b0c2194823ebfa94b6a255e6550dec8644669f4c Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Mon, 2 Nov 2026 11:01:10 +0000
+Subject: [PATCH 20/35] Include the worker modules in the frozen build
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ freeze.py | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/freeze.py b/freeze.py
+index a8f4de8..3525978 100644
+--- a/freeze.py
++++ b/freeze.py
+@@ -116,6 +116,9 @@ python_modules = ["{}.QtNetwork".format(QT_BINDING_PACKAGE),"idna.idnadata",
+                   "sentry_sdk.integrations.argv",
+                   "sentry_sdk.integrations.logging",
+                   "sentry_sdk.integrations.threading",
++                  # worker processes are loaded by name at run time (classes/worker_process.py)
++                  "classes.workers.media", "classes.workers.proxy", "classes.workers.project",
++                  "classes.workers.captions", "classes.workers.mcp",
+                   ]
+ 
+ # Look for optional --git-branch arg, and remove it
+-- 
+2.36.0.windows.1
+

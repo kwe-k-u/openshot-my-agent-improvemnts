@@ -1,0 +1,151 @@
+From 2b1d8cb75f5a66d9237880f8c59f558272cf79c5 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Sun, 1 Nov 2026 03:50:27 +0000
+Subject: [PATCH 13/35] Snap editor sliders to sensible values (curve 0,
+ rotation 45s, opacity quarters, zoom, shift centre)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/windows/editor_widgets.py   | 51 +++++++++++++++++++++++++++++++--
+ src/windows/thumbnail_editor.py | 17 +++++------
+ 2 files changed, 57 insertions(+), 11 deletions(-)
+
+diff --git a/src/windows/editor_widgets.py b/src/windows/editor_widgets.py
+index dbc415e..83a5e54 100644
+--- a/src/windows/editor_widgets.py
++++ b/src/windows/editor_widgets.py
+@@ -158,10 +158,51 @@ class Card(QtWidgets.QFrame):
+         self._row += 1
+ 
+ 
++class SnapSlider(QtWidgets.QSlider):
++    """A slider whose handle clings to chosen values (e.g. 0) when dragged near them, with a small tick on the groove."""
++
++    PULL = 0.025  # fraction of the range within which the handle snaps
++
++    def __init__(self, orientation=Qt.Horizontal, parent=None):
++        super().__init__(orientation, parent)
++        self.snaps = []
++        self.valueChanged.connect(self._pull)
++
++    def set_snaps(self, values):
++        self.snaps = sorted(values)
++        self.update()
++
++    def _pull(self, value):
++        if not self.snaps or not (self.isSliderDown() or self.hasFocus()):
++            return
++        reach = max(1, int(round((self.maximum() - self.minimum()) * self.PULL)))
++        near = min(self.snaps, key=lambda s: abs(s - value))
++        if near != value and abs(near - value) <= reach:
++            self.setValue(near)
++
++    def paintEvent(self, event):
++        super().paintEvent(event)
++        if not self.snaps or self.maximum() <= self.minimum():
++            return
++        painter = QtGui.QPainter(self)
++        painter.setPen(QtGui.QColor(255, 255, 255, 90))
++        span = self.maximum() - self.minimum()
++        usable = self.width() - 14
++        for snap in self.snaps:
++            if snap <= self.minimum() or snap >= self.maximum():
++                continue
++            x = 7 + int(round(usable * (snap - self.minimum()) / float(span)))
++            painter.drawLine(x, 1, x, 3)
++            painter.drawLine(x, self.height() - 4, x, self.height() - 2)
++        painter.end()
++
++
+ class SliderField(QtWidgets.QWidget):
+-    """A label with its value on one line and a slider under it, kept in step with a spin box (or a bare slider)."""
++    """A label with its value on one line and a slider under it, kept in step with a spin box (or a bare slider).
++
++    snaps: values (in the control's units) the slider clings to while dragging."""
+ 
+-    def __init__(self, text, control, suffix="", parent=None):
++    def __init__(self, text, control, suffix="", parent=None, snaps=None):
+         super().__init__(parent)
+         box = QtWidgets.QVBoxLayout(self)
+         box.setContentsMargins(0, 0, 0, 0)
+@@ -179,7 +220,7 @@ class SliderField(QtWidgets.QWidget):
+             control.valueChanged.connect(lambda v: self.readout.setText("%d%s" % (v, suffix)))
+             head.addWidget(self.readout)
+         else:
+-            self.slider = QtWidgets.QSlider(Qt.Horizontal)
++            self.slider = SnapSlider(Qt.Horizontal)
+             self._scale = 10 ** control.decimals() if isinstance(control, QtWidgets.QDoubleSpinBox) else 1
+             self.slider.setRange(int(round(control.minimum() * self._scale)), int(round(control.maximum() * self._scale)))
+             self.slider.setValue(int(round(control.value() * self._scale)))
+@@ -191,9 +232,13 @@ class SliderField(QtWidgets.QWidget):
+             head.addWidget(control)
+             self.slider.valueChanged.connect(self._slider_moved)
+             control.valueChanged.connect(self._spin_moved)
++        if snaps and isinstance(self.slider, SnapSlider):
++            scale = getattr(self, "_scale", 1)
++            self.slider.set_snaps([int(round(v * scale)) for v in snaps])
+         box.addWidget(self.slider)
+ 
+     def _slider_moved(self, value):
++        value = self.slider.value()  # may differ from the signal's value when the slider snapped
+         self.control.setValue(value / float(self._scale) if self._scale != 1 else value)
+ 
+     def _spin_moved(self, value):
+diff --git a/src/windows/thumbnail_editor.py b/src/windows/thumbnail_editor.py
+index 98ee4f2..6ecc74e 100644
+--- a/src/windows/thumbnail_editor.py
++++ b/src/windows/thumbnail_editor.py
+@@ -1976,8 +1976,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         common = Card("Position and size")
+         for spin in (self.x_spin, self.y_spin, self.w_spin, self.h_spin):
+             common.add(spin, span=1)
+-        common.add(SliderField("Rotation", self.rot_spin, "°"))
+-        common.add(SliderField("Opacity", self.opacity_spin, "%"))
++        common.add(SliderField("Rotation", self.rot_spin, "°", snaps=(-180, -135, -90, -45, 0, 45, 90, 135, 180)))
++        common.add(SliderField("Opacity", self.opacity_spin, "%", snaps=(0, 25, 50, 75, 100)))
+         outer.addWidget(common)
+         self.kind_stack = QtWidgets.QStackedWidget()
+         outer.addWidget(self.kind_stack)
+@@ -2010,15 +2010,16 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         return widget
+ 
+     def _image_props(self):
+-        from windows.editor_widgets import Card, SliderField
++        from windows.editor_widgets import Card, SliderField, SnapSlider
+         self.zoom_spin = QtWidgets.QDoubleSpinBox()
+         self.zoom_spin.setRange(1.0, 5.0)
+         self.zoom_spin.setSingleStep(0.1)
+         self.zoom_spin.valueChanged.connect(lambda _=0: None if self._loading else self._apply_image())
+-        self.fx_slider = QtWidgets.QSlider(Qt.Horizontal)
+-        self.fy_slider = QtWidgets.QSlider(Qt.Horizontal)
++        self.fx_slider = SnapSlider(Qt.Horizontal)
++        self.fy_slider = SnapSlider(Qt.Horizontal)
+         for slider in (self.fx_slider, self.fy_slider):
+             slider.setRange(0, 100)
++            slider.set_snaps([50])
+             slider.valueChanged.connect(lambda _=0: None if self._loading else self._apply_image())
+         self.img_radius_spin = self._spin(0, 1000, self._apply_image)
+         replace = QtWidgets.QPushButton("Replace photo...")
+@@ -2026,7 +2027,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         clear = QtWidgets.QPushButton("Empty this slot")
+         clear.clicked.connect(self.clear_selected_photo)
+         card = Card("Photo")
+-        card.add(SliderField("Zoom", self.zoom_spin, "×"))
++        card.add(SliderField("Zoom", self.zoom_spin, "×", snaps=(1.0, 2.0, 3.0)))
+         card.add(SliderField("Shift left / right", self.fx_slider, "%"))
+         card.add(SliderField("Shift up / down", self.fy_slider, "%"))
+         card.add(SliderField("Corner radius", self.img_radius_spin, " px"))
+@@ -2107,8 +2108,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         shadow_card.add(SliderField("Softness", self.shadow_blur_spin, " px"))
+ 
+         shape_card = Card("Spacing and curve")
+-        shape_card.add(SliderField("Curve", self.curve_spin))
+-        shape_card.add(SliderField("Letter spacing", self.spacing_spin))
++        shape_card.add(SliderField("Curve", self.curve_spin, snaps=(0,)))
++        shape_card.add(SliderField("Letter spacing", self.spacing_spin, snaps=(0,)))
+ 
+         box_card = Card(check=self.box_check)
+         box_card.add_labeled("Colour", self.box_color_button)
+-- 
+2.36.0.windows.1
+

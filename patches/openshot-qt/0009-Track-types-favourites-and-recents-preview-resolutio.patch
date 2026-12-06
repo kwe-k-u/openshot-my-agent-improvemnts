@@ -1,0 +1,845 @@
+From 0edc73dd0d02fc583abc938a770767df9d062da6 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Sun, 1 Nov 2026 00:10:50 +0000
+Subject: [PATCH 09/35] Track types, favourites and recents, preview resolution
+ in pixels, tidier templates panel
+
+- Tracks can be Any, Video, Audio only or Text; dropped clips move to a suitable track
+- Effects and Transitions get Recent and Favourites toggles plus a star option
+- Preview quality is chosen in pixels (1080p to 144p)
+- Templates panel: compact button row and dismissable tips
+- Photo editor: colour dialog no longer inherits the swatch colour, visible
+  draggable dividers, popup guard on dropdowns
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/windows/audio_panel.py                    |   3 +-
+ src/windows/favorites.py                      | 172 ++++++++++++++++++
+ src/windows/main_window.py                    |  10 +
+ src/windows/models/effects_model.py           |   7 +
+ src/windows/models/transition_model.py        |   7 +
+ src/windows/preview_quality.py                |  54 +++---
+ src/windows/thumbnail_editor.py               |  63 ++++++-
+ src/windows/track_types.py                    |  69 +++++++
+ src/windows/video_templates.py                |  91 +++++++--
+ src/windows/views/effects_listview.py         |   2 +
+ src/windows/views/effects_treeview.py         |   2 +
+ src/windows/views/timeline.py                 |  16 ++
+ .../views/timeline_backend/qwidget/track.py   |   9 +
+ src/windows/views/transitions_listview.py     |   2 +
+ src/windows/views/transitions_treeview.py     |   2 +
+ 15 files changed, 465 insertions(+), 44 deletions(-)
+ create mode 100644 src/windows/favorites.py
+ create mode 100644 src/windows/track_types.py
+
+diff --git a/src/windows/audio_panel.py b/src/windows/audio_panel.py
+index 8c03f4a..a4318d8 100644
+--- a/src/windows/audio_panel.py
++++ b/src/windows/audio_panel.py
+@@ -323,7 +323,8 @@ class AudioPanel(QtWidgets.QWidget):
+                 return track.data["number"]
+         number = max([t.data["number"] for t in Track.filter()] + [0]) + 1000000
+         track = Track()
+-        track.data = {"number": number, "y": 0, "label": label, "lock": False}
++        track.data = {"number": number, "y": 0, "label": label, "lock": False,
++                      "track_type": {CAPTIONS_LABEL: "text", CLEANED_LABEL: "audio"}.get(label, "any")}
+         track.save()
+         return number
+ 
+diff --git a/src/windows/favorites.py b/src/windows/favorites.py
+new file mode 100644
+index 0000000..846cb3d
+--- /dev/null
++++ b/src/windows/favorites.py
+@@ -0,0 +1,172 @@
++"""
++ @file
++ @brief Favourites and recently used effects and transitions
++
++ The Effects and Transitions panels get two toggle buttons, Recent and Favourites, that limit the list to what
++ was used lately or starred. Right-click an item to star it. The lists are remembered between sessions.
++"""
++
++import json
++import os
++
++from classes import info
++from classes.logger import log
++
++KINDS = ("effects", "transitions")
++RECENT_LIMIT = 16
++SCOPES = ("all", "recent", "favorites")
++
++# effects are keyed by their class name (column 4), transitions by their file path (column 3)
++KEY_COLUMN = {"effects": 4, "transitions": 3}
++
++data = {kind: {"favorites": [], "recent": []} for kind in KINDS}
++scope = {kind: "all" for kind in KINDS}
++
++
++def _path():
++    return os.environ.get("OPENSHOT_FAVORITES") or os.path.join(info.USER_PATH, "favorites.json")
++
++
++def load():
++    try:
++        with open(_path(), encoding="utf-8") as handle:
++            saved = json.load(handle)
++        for kind in KINDS:
++            for which in ("favorites", "recent"):
++                values = saved.get(kind, {}).get(which, [])
++                data[kind][which] = [str(v) for v in values if isinstance(v, str)]
++    except (OSError, ValueError, AttributeError):
++        pass
++
++
++def save():
++    try:
++        os.makedirs(os.path.dirname(_path()), exist_ok=True)
++        with open(_path(), "w", encoding="utf-8") as handle:
++            json.dump(data, handle)
++    except OSError:
++        log.warning("Could not save favourites", exc_info=True)
++
++
++def normalize(kind, key):
++    key = str(key)
++    return os.path.normcase(os.path.normpath(key)) if kind == "transitions" else key
++
++
++def is_favorite(kind, key):
++    return normalize(kind, key) in data[kind]["favorites"]
++
++
++def toggle_favorite(kind, key):
++    key = normalize(kind, key)
++    favorites = data[kind]["favorites"]
++    if key in favorites:
++        favorites.remove(key)
++    else:
++        favorites.append(key)
++    save()
++
++
++def touch(kind, key):
++    """Remember that an effect or transition was just used."""
++    key = normalize(kind, key)
++    recent = data[kind]["recent"]
++    if key in recent:
++        recent.remove(key)
++    recent.insert(0, key)
++    del recent[RECENT_LIMIT:]
++    save()
++    if scope[kind] == "recent":
++        _refresh(kind)
++
++
++def accepts(kind, model, row, parent):
++    """Does this row of the effects or transitions model pass the Recent / Favourites toggle?"""
++    mode = scope[kind]
++    if mode == "all":
++        return True
++    value = model.data(model.index(row, KEY_COLUMN[kind], parent))
++    if value is None:
++        return False
++    return normalize(kind, value) in data[kind]["favorites" if mode == "favorites" else "recent"]
++
++
++def key_for_index(kind, index):
++    """The effect class name or transition path for an index of any view or proxy of the model."""
++    if index is None or not index.isValid():
++        return None
++    model = index.model()
++    while hasattr(model, "mapToSource"):
++        index = model.mapToSource(index)
++        if not index.isValid():
++            return None
++        model = index.model()
++    value = index.sibling(index.row(), KEY_COLUMN[kind]).data()
++    return str(value) if value else None
++
++
++def _refresh(kind):
++    from classes.app import get_app
++    window = get_app().window
++    signal = window.refreshEffectsSignal if kind == "effects" else window.refreshTransitionsSignal
++    signal.emit()
++
++
++def set_scope(kind, mode):
++    scope[kind] = mode if mode in SCOPES else "all"
++    _refresh(kind)
++
++
++def add_toolbar_buttons(window, toolbar, kind):
++    """Add the Recent and Favourites toggles to a panel's toolbar."""
++    from qt_api import QAction, QActionGroup
++    from classes.app import get_app
++    _ = get_app()._tr
++    actions = {}
++    group = QActionGroup(window)
++    group.setExclusive(False)
++    for mode, text, tip in (("recent", "Recent", "Only what you used lately"),
++                            ("favorites", "★ Favourites", "Only your starred items. Right-click an item to star it")):
++        action = QAction(_(text), window)
++        action.setCheckable(True)
++        action.setToolTip(_(tip))
++        group.addAction(action)
++        toolbar.addAction(action)
++        actions[mode] = action
++
++    def changed(mode, checked):
++        if checked:
++            for other, act in actions.items():
++                if other != mode and act.isChecked():
++                    act.blockSignals(True)
++                    act.setChecked(False)
++                    act.blockSignals(False)
++            set_scope(kind, mode)
++        elif not any(a.isChecked() for a in actions.values()):
++            set_scope(kind, "all")
++
++    for mode, action in actions.items():
++        action.toggled.connect(lambda checked, m=mode: changed(m, checked))
++    return actions
++
++
++def add_menu_action(menu, view, kind, event):
++    """Put 'Add to favourites' / 'Remove from favourites' on a right-click menu for the item under the pointer."""
++    pos = event.pos() if hasattr(event, "pos") else None
++    index = view.indexAt(pos) if pos is not None else view.currentIndex()
++    if not index.isValid():
++        index = view.currentIndex()
++    key = key_for_index(kind, index)
++    if key is None:
++        return
++    starred = is_favorite(kind, key)
++    action = menu.addAction("Remove from favourites" if starred else "★ Add to favourites")
++
++    def flip():
++        toggle_favorite(kind, key)
++        if scope[kind] == "favorites":
++            _refresh(kind)
++    action.triggered.connect(flip)
++
++
++load()
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index b85e734..fda35cc 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -3602,6 +3602,12 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         else:
+             self.menuFile.addAction(self.actionAIAgents)
+ 
++    def _init_localsend(self):
++        """The LocalSend window (File menu): receive files from, and send exports to, other devices."""
++        from windows.localsend_dialog import LocalSendManager
++        self.localsend = LocalSendManager(self)
++        self.localsend.add_menu_action(self.menuFile, getattr(self, "actionSaveFrame", None))
++
+     def _init_studio_ui(self):
+         """Create the Video/Thumbnail mode switch, the expand-preview button and the thumbnail page."""
+         from qt_api import QtWidgets
+@@ -4626,6 +4632,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         self.actionTransitionsShowAll.setChecked(True)
+         self.transitionsToolbar.addAction(self.actionTransitionsShowAll)
+         self.transitionsToolbar.addAction(self.actionTransitionsShowCommon)
++        from windows import favorites
++        favorites.add_toolbar_buttons(self, self.transitionsToolbar, "transitions")
+         self.transitionsFilter = QLineEdit(self.transitionsToolbar)
+         self.transitionsFilter.setObjectName("transitionsFilter")
+         self.transitionsFilter.setPlaceholderText(_("Filter"))
+@@ -4646,6 +4654,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         self.effectsToolbar.addAction(self.actionEffectsShowAll)
+         self.effectsToolbar.addAction(self.actionEffectsShowVideo)
+         self.effectsToolbar.addAction(self.actionEffectsShowAudio)
++        favorites.add_toolbar_buttons(self, self.effectsToolbar, "effects")
+         self.effectsFilter.setObjectName("effectsFilter")
+         self.effectsFilter.setPlaceholderText(_("Filter"))
+         self.effectsFilter.setClearButtonEnabled(True)
+@@ -5945,6 +5954,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         self.setup_toolbars()
+         self._init_studio_ui()
+         self._init_mcp()
++        self._init_localsend()
+         self.generation_service = GenerationService(self)
+         self.proxy_service = ProxyService(self)
+         self.generation_queue = GenerationQueueManager(self)
+diff --git a/src/windows/models/effects_model.py b/src/windows/models/effects_model.py
+index 5bd523d..68df459 100644
+--- a/src/windows/models/effects_model.py
++++ b/src/windows/models/effects_model.py
+@@ -71,6 +71,13 @@ class EffectsProxyModel(QSortFilterProxyModel):
+         return super().data(index, role)
+ 
+     def filterAcceptsRow(self, sourceRow, sourceParent):
++        """Recent / Favourites toggle first, then the usual filters"""
++        from windows import favorites
++        if not favorites.accepts("effects", self.sourceModel(), sourceRow, sourceParent):
++            return False
++        return self._accepts_row(sourceRow, sourceParent)
++
++    def _accepts_row(self, sourceRow, sourceParent):
+         """Filter for common transitions and text filter"""
+ 
+         if not get_app().window.actionEffectsShowAll.isChecked():
+diff --git a/src/windows/models/transition_model.py b/src/windows/models/transition_model.py
+index 4c76a9e..e406935 100644
+--- a/src/windows/models/transition_model.py
++++ b/src/windows/models/transition_model.py
+@@ -86,6 +86,13 @@ class TransitionFilterProxyModel(QSortFilterProxyModel):
+         return super().data(index, role)
+ 
+     def filterAcceptsRow(self, sourceRow, sourceParent):
++        """Recent / Favourites toggle first, then the usual filters"""
++        from windows import favorites
++        if not favorites.accepts("transitions", self.sourceModel(), sourceRow, sourceParent):
++            return False
++        return self._accepts_row(sourceRow, sourceParent)
++
++    def _accepts_row(self, sourceRow, sourceParent):
+         """Filter for common transitions and text filter"""
+ 
+         if get_app().window.actionTransitionsShowCommon.isChecked():
+diff --git a/src/windows/preview_quality.py b/src/windows/preview_quality.py
+index 26820d9..22c2f2c 100644
+--- a/src/windows/preview_quality.py
++++ b/src/windows/preview_quality.py
+@@ -16,12 +16,18 @@ from qt_api import QtCore, QtWidgets
+ from classes import info
+ from classes.logger import log
+ 
+-LEVELS = (("Full quality", 1.0, "Sharpest picture, slowest on heavy clips"),
+-          ("Half resolution", 0.5, "Four times fewer pixels to draw"),
+-          ("Quarter resolution", 0.25, "Sixteen times fewer pixels: fastest, softer picture"))
++# (menu text, short side of the preview in pixels or 0 for "as large as the preview window", tooltip)
++LEVELS = (("Full (window size)", 0, "Sharpest picture, slowest on heavy clips"),
++          ("1080p", 1080, "1920 x 1080 for a landscape project"),
++          ("720p", 720, "1280 x 720 for a landscape project"),
++          ("540p", 540, "960 x 540 for a landscape project"),
++          ("480p", 480, "854 x 480 for a landscape project"),
++          ("360p", 360, "640 x 360 for a landscape project"),
++          ("240p", 240, "426 x 240: fastest for heavy clips, soft picture"),
++          ("144p", 144, "256 x 144: draft quality"))
+ MIN_SIDE = 96    # never render the preview smaller than this
+ 
+-state = {"factor": 1.0, "auto_optimize": False}
++state = {"height": 0, "auto_optimize": False}
+ _listeners = []
+ 
+ 
+@@ -33,8 +39,11 @@ def load():
+     try:
+         with open(_path(), encoding="utf-8") as handle:
+             saved = json.load(handle)
+-        if saved.get("factor") in [level[1] for level in LEVELS]:
+-            state["factor"] = float(saved["factor"])
++        if saved.get("height") in [level[1] for level in LEVELS]:
++            state["height"] = int(saved["height"])
++        elif saved.get("factor") in (0.5, 0.25):    # older settings: Half / Quarter
++            state["height"] = 540 if saved["factor"] == 0.5 else 270
++            state["height"] = min((level[1] for level in LEVELS if level[1]), key=lambda v: abs(v - state["height"]))
+         state["auto_optimize"] = bool(saved.get("auto_optimize", False))
+     except (OSError, ValueError, AttributeError):
+         pass
+@@ -49,24 +58,27 @@ def save():
+         log.warning("Could not save the preview quality", exc_info=True)
+ 
+ 
+-def factor():
+-    return state["factor"]
++def target_height():
++    return state["height"]
+ 
+ 
+ def scaled(width, height):
+-    """The size to render the preview at, given the size of the preview widget."""
+-    k = state["factor"]
+-    if k >= 1.0:
+-        return width, height
++    """The size to render the preview at, given the size of the preview widget.
++
++    A level such as 720p fixes the short side of the picture (the height of a landscape project, the width of a
++    portrait one). It never renders more pixels than the preview widget has."""
++    target = state["height"]
+     smallest = min(width, height) or 1
+-    k = max(k, min(1.0, MIN_SIDE / float(smallest)))
++    if target <= 0 or target >= smallest:
++        return width, height
++    k = max(target, MIN_SIDE) / float(smallest)
+     return max(1, round(width * k)), max(1, round(height * k))
+ 
+ 
+-def set_factor(value):
+-    if state["factor"] == value:
++def set_height(value):
++    if state["height"] == value:
+         return
+-    state["factor"] = float(value)
++    state["height"] = int(value)
+     save()
+     for listener in list(_listeners):
+         listener()
+@@ -82,8 +94,8 @@ def add_listener(listener):
+ 
+ 
+ def label():
+-    for name, k, _tip in LEVELS:
+-        if k == state["factor"]:
++    for name, value, _tip in LEVELS:
++        if value == state["height"]:
+             return name
+     return LEVELS[0][0]
+ 
+@@ -141,12 +153,12 @@ class AutoOptimize:
+ def build_menu(button, window):
+     menu = QtWidgets.QMenu(button)
+     group = QtGui_ActionGroup(menu)
+-    for name, k, tip in LEVELS:
++    for name, height, tip in LEVELS:
+         action = menu.addAction(name)
+         action.setCheckable(True)
+         action.setToolTip(tip)
+-        action.setChecked(state["factor"] == k)
+-        action.triggered.connect(lambda _checked=False, value=k: set_factor(value))
++        action.setChecked(state["height"] == height)
++        action.triggered.connect(lambda _checked=False, value=height: set_height(value))
+         group.addAction(action)
+     menu.addSeparator()
+     optimize = menu.addAction("Optimize large videos now (proxies)")
+diff --git a/src/windows/thumbnail_editor.py b/src/windows/thumbnail_editor.py
+index 443a6f9..99ca33b 100644
+--- a/src/windows/thumbnail_editor.py
++++ b/src/windows/thumbnail_editor.py
+@@ -1261,6 +1261,36 @@ def render_scene(scene, scale=1.0, thumbnail=False, transparent=False):
+     return image
+ 
+ 
++class _PopupGuard(QtCore.QObject):
++    """Keeps a combo box's list open when the mouse release that follows the opening click lands on it."""
++    GRACE_MS = 350
++
++    def __init__(self, combo):
++        super().__init__(combo)
++        self._opened = QtCore.QElapsedTimer()
++        view = combo.view()
++        self._targets = (view, view.viewport(), view.window())
++        for target in self._targets:
++            target.installEventFilter(self)
++
++    def eventFilter(self, watched, event):
++        kind = event.type()
++        if kind == QtCore.QEvent.Show and watched is self._targets[2]:
++            self._opened.start()
++        elif (kind == QtCore.QEvent.MouseButtonRelease and self._opened.isValid()
++                and self._opened.elapsed() < self.GRACE_MS):
++            return True
++        return False
++
++
++def stabilize_combos(widget):
++    """Put a popup guard on every combo box under `widget`."""
++    for combo in widget.findChildren(QtWidgets.QComboBox):
++        if not combo.property("popupGuarded"):
++            combo.setProperty("popupGuarded", True)
++            _PopupGuard(combo)
++
++
+ class ColorButton(QtWidgets.QPushButton):
+     changed = pyqtSignal(QtGui.QColor)
+ 
+@@ -1279,11 +1309,13 @@ class ColorButton(QtWidgets.QPushButton):
+         self._paint()
+ 
+     def _paint(self):
+-        self.setStyleSheet("QPushButton { background-color: %s; border: 1px solid #888; min-height: 20px; }"
++        # Scoped by object name so the colour never leaks into dialogs opened from this button
++        self.setObjectName("colorSwatchButton")
++        self.setStyleSheet("QPushButton#colorSwatchButton { background-color: %s; border: 1px solid #888; min-height: 20px; }"
+                            % self._color.name())
+ 
+     def _pick(self):
+-        color = QtWidgets.QColorDialog.getColor(self._color, self, "Choose colour")
++        color = QtWidgets.QColorDialog.getColor(self._color, self.window(), "Choose colour")
+         if color.isValid():
+             self.set_color(color)
+             self.changed.emit(color)
+@@ -1451,8 +1483,18 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         centre_widget = QtWidgets.QWidget()
+         centre = QtWidgets.QVBoxLayout(centre_widget)
+         centre.setContentsMargins(0, 0, 0, 0)
+-        centre.addWidget(self.view, 1)
+-        centre.addWidget(self._build_pages_strip())
++        # the pages strip can be made taller or shorter by dragging the divider above it
++        centre_split = QtWidgets.QSplitter(Qt.Vertical)
++        centre_split.setChildrenCollapsible(False)
++        centre_split.addWidget(self.view)
++        strip = self._build_pages_strip()
++        strip.setMinimumHeight(60)
++        centre_split.addWidget(strip)
++        centre_split.setStretchFactor(0, 1)
++        centre_split.setStretchFactor(1, 0)
++        centre.addWidget(centre_split, 1)
++        centre_split.setSizes([700, 112])
++        self.centre_splitter = centre_split
+         # the left panel, the canvas and the right panel can be resized by dragging the dividers
+         splitter = QtWidgets.QSplitter(Qt.Horizontal)
+         splitter.setChildrenCollapsible(False)
+@@ -1464,11 +1506,20 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         splitter.setStretchFactor(2, 0)
+         splitter.setSizes([250, 800, 260])
+         self.splitter = splitter
++        # visible, easy-to-grab dividers (the default ones are a hairline in the dark theme)
++        handle_style = ("QSplitter::handle { background: #2b3445; border-radius: 2px; }"
++                        "QSplitter::handle:hover { background: #2f8cff; }"
++                        "QSplitter::handle:horizontal { margin: 0 1px; }"
++                        "QSplitter::handle:vertical { margin: 1px 0; }")
++        for split in (splitter, centre_split):
++            split.setHandleWidth(7)
++            split.setStyleSheet(handle_style)
+         body.addWidget(splitter, 1)
+         layout.addLayout(body, 1)
+ 
+         for label in self.findChildren(QtWidgets.QLabel):
+             label.setWordWrap(True)
++        stabilize_combos(self)
+         for keys, slot in ((("Ctrl+Z",), self.undo), (("Ctrl+Y", "Ctrl+Shift+Z"), self.redo)):
+             for key in keys:
+                 shortcut = QShortcut(QKeySequence(key), self)
+@@ -1730,7 +1781,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self.pages_list.setWrapping(False)
+         self.pages_list.setIconSize(QtCore.QSize(72, 72))
+         self.pages_list.setMovement(QtWidgets.QListView.Static)
+-        self.pages_list.setFixedHeight(108)
++        self.pages_list.setMinimumHeight(60)
++        self.pages_list.setMaximumHeight(16777215)
++        self.pages_list.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+         self.pages_list.currentRowChanged.connect(self.goto_page)
+         row.addWidget(self.pages_list, 1)
+         col = QtWidgets.QVBoxLayout()
+diff --git a/src/windows/track_types.py b/src/windows/track_types.py
+new file mode 100644
+index 0000000..3512934
+--- /dev/null
++++ b/src/windows/track_types.py
+@@ -0,0 +1,69 @@
++"""
++ @file
++ @brief Track types: a track can be limited to one kind of clip
++
++ A track is "any" (the default, everything goes), "video" (video with or without sound, and photos), "audio"
++ (sound only) or "text" (titles and captions). A clip dropped on a track of another type is moved to the nearest
++ track that suits it. Templates and captions lay themselves out on specific tracks and are not rerouted.
++"""
++
++from classes.logger import log
++
++TYPES = (("any", "Any clip", ""),
++         ("video", "Video (with or without sound)", "Video"),
++         ("audio", "Audio only", "Audio"),
++         ("text", "Text and captions", "Text"))
++
++
++def tag(track_type):
++    """The short label shown next to the track name (nothing for 'any')."""
++    for key, _name, short in TYPES:
++        if key == track_type:
++            return short
++    return ""
++
++
++def clip_kind(clip):
++    """'text', 'audio' or 'video' for a clip dictionary (photos count as video)."""
++    reader = clip.get("reader") if isinstance(clip.get("reader"), dict) else {}
++    if clip.get("direct_text") or reader.get("type") == "QtTextReader" or reader.get("direct_text"):
++        return "text"
++    has_video = reader.get("has_video")
++    has_audio = reader.get("has_audio")
++    has_video = True if has_video is None else bool(has_video)
++    if has_audio and not has_video:
++        return "audio"
++    return "video"
++
++
++def fits(track_type, kind):
++    return track_type in (None, "", "any") or track_type == kind
++
++
++def layer_types():
++    """{layer number: track type} for the project's tracks."""
++    from classes.app import get_app
++    return {int(layer.get("number", 0)): layer.get("track_type") or "any"
++            for layer in (get_app().project.get("layers") or [])}
++
++
++def route(clip, layer):
++    """The layer a clip should go on: its own when the track suits it, else the nearest track that does."""
++    types = layer_types()
++    kind = clip_kind(clip)
++    try:
++        layer = int(layer)
++    except (TypeError, ValueError):
++        return layer
++    if fits(types.get(layer), kind):
++        return layer
++    candidates = sorted((n for n, t in types.items() if fits(t, kind)), key=lambda n: (abs(n - layer), -n))
++    if candidates:
++        log.info("Track %s only takes %s clips; placing the %s clip on track %s", layer, types.get(layer), kind, candidates[0])
++        return candidates[0]
++    return layer
++
++
++def set_type(track, track_type):
++    track.data["track_type"] = track_type if track_type in [t[0] for t in TYPES] else "any"
++    track.save()
+diff --git a/src/windows/video_templates.py b/src/windows/video_templates.py
+index fb1d932..31ac665 100644
+--- a/src/windows/video_templates.py
++++ b/src/windows/video_templates.py
+@@ -458,6 +458,61 @@ def apply_user_template(window, entry, files, position=None):
+     return len(created)
+ 
+ 
++def _hints_path():
++    return os.path.join(info.USER_PATH, "dismissed_hints.json")
++
++
++def hint_dismissed(key):
++    import json
++    try:
++        with open(_hints_path(), "r", encoding="utf-8") as handle:
++            return key in json.load(handle)
++    except (OSError, ValueError):
++        return False
++
++
++def dismiss_hint(key):
++    import json
++    try:
++        try:
++            with open(_hints_path(), "r", encoding="utf-8") as handle:
++                keys = json.load(handle)
++        except (OSError, ValueError):
++            keys = []
++        if key not in keys:
++            keys.append(key)
++        with open(_hints_path(), "w", encoding="utf-8") as handle:
++            json.dump(keys, handle)
++    except OSError:
++        log.warning("Could not save the dismissed hint", exc_info=True)
++
++
++class HintBar(QtWidgets.QFrame):
++    """A line of help text with a close button; once closed it stays closed."""
++
++    def __init__(self, key, text, parent=None):
++        super().__init__(parent)
++        self.key = key
++        row = QtWidgets.QHBoxLayout(self)
++        row.setContentsMargins(6, 4, 2, 4)
++        label = QtWidgets.QLabel(text)
++        label.setWordWrap(True)
++        row.addWidget(label, 1)
++        close = QtWidgets.QToolButton()
++        close.setText("×")
++        close.setAutoRaise(True)
++        close.setToolTip("Hide this tip")
++        close.clicked.connect(self.dismiss)
++        row.addWidget(close, 0, Qt.AlignTop)
++        self.setObjectName("hintBar")
++        self.setStyleSheet("QFrame#hintBar { background: rgba(255, 255, 255, 18); border-radius: 4px; }")
++        self.setVisible(not hint_dismissed(key))
++
++    def dismiss(self):
++        dismiss_hint(self.key)
++        self.hide()
++
++
+ class VideoTemplatesPanel(QtWidgets.QWidget):
+     def __init__(self, window, parent=None):
+         super().__init__(parent)
+@@ -469,10 +524,9 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
+         self._built = False
+         col = QtWidgets.QVBoxLayout(self)
+         col.setContentsMargins(6, 6, 6, 6)
+-        hint = QtWidgets.QLabel("Click a title style to put it on the timeline at the playhead. "
+-                                "Move and resize it in the preview. Styles you save in Thumbnail mode show here too.")
+-        hint.setWordWrap(True)
+-        col.addWidget(hint)
++        col.addWidget(HintBar("templates-title-styles",
++                              "Click a title style to put it on the timeline at the playhead. "
++                              "Move and resize it in the preview. Styles you save in Thumbnail mode show here too."))
+         self.text_input = QtWidgets.QLineEdit()
+         self.text_input.setPlaceholderText("Title text (optional)")
+         self.text_input.setToolTip("The words used on the title you add. Left empty, a template uses its own title; "
+@@ -493,20 +547,26 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
+         video_page = QtWidgets.QWidget()
+         video_col = QtWidgets.QVBoxLayout(video_page)
+         video_col.setContentsMargins(0, 6, 0, 0)
+-        video_hint = QtWidgets.QLabel("Click a template to lay it out at the playhead. Select clips or photos in Project "
+-                                      "Files first to fill the slots in order; any slot left empty becomes a numbered "
+-                                      "placeholder you drop a clip onto later. Everything stays editable.")
+-        video_hint.setWordWrap(True)
+-        video_col.addWidget(video_hint)
++        video_col.addWidget(HintBar("templates-video",
++                                    "Click a template to lay it out at the playhead. Select clips or photos in Project "
++                                    "Files first to fill the slots in order; any slot left empty becomes a numbered "
++                                    "placeholder you drop a clip onto later. Everything stays editable."))
+         video_col.addWidget(self.video_list, 1)
+-        fill_button = QtWidgets.QPushButton("Fill empty slots with selected media")
+-        fill_button.setToolTip("Pours the clips selected in Project Files into the template placeholders, first to last")
++        buttons = QtWidgets.QHBoxLayout()
++        buttons.setSpacing(6)
++        fill_button = QtWidgets.QPushButton("Fill slots")
++        fill_button.setToolTip("Pours the clips selected in Project Files into the empty template placeholders, first to last")
+         fill_button.clicked.connect(self.fill_empty_slots)
+-        video_col.addWidget(fill_button)
+-        save_button = QtWidgets.QPushButton("Save my timeline as a template...")
++        save_button = QtWidgets.QPushButton("Save as template...")
+         save_button.setToolTip("Saves the selected timeline clips (or all of them) with their timing, motion and text")
+         save_button.clicked.connect(self.save_template)
+-        video_col.addWidget(save_button)
++        picture = QtWidgets.QPushButton("Picture templates...")
++        picture.setToolTip("Open the picture templates in Thumbnail mode")
++        picture.clicked.connect(self.open_picture_templates)
++        for button in (fill_button, save_button, picture):
++            button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
++            buttons.addWidget(button)
++        video_col.addLayout(buttons)
+         self.tabs.addTab(video_page, "Video templates")
+         title_page = QtWidgets.QWidget()
+         title_col = QtWidgets.QVBoxLayout(title_page)
+@@ -530,9 +590,6 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
+         self.gallery.setWordWrap(True)
+         self.gallery.itemClicked.connect(lambda item: self.add_title(item.data(Qt.UserRole)))
+         title_col.addWidget(self.gallery, 1)
+-        picture = QtWidgets.QPushButton("Picture templates (Thumbnail mode)...")
+-        picture.clicked.connect(self.open_picture_templates)
+-        col.addWidget(picture)
+ 
+     def refresh_video_templates(self):
+         self.video_list.clear()
+diff --git a/src/windows/views/effects_listview.py b/src/windows/views/effects_listview.py
+index 32c7b95..3981671 100644
+--- a/src/windows/views/effects_listview.py
++++ b/src/windows/views/effects_listview.py
+@@ -48,6 +48,8 @@ class EffectsListView(QListView):
+         app.context_menu_object = "effects"
+ 
+         menu = StyledContextMenu(parent=self)
++        from windows import favorites
++        favorites.add_menu_action(menu, self, "effects", event)
+         add_bound_action(menu, self.win, "actionDetailsView", app._tr("Details View"), "actionDetailsView_trigger")
+         menu.show_at(event)
+ 
+diff --git a/src/windows/views/effects_treeview.py b/src/windows/views/effects_treeview.py
+index 4230e9a..ae54ea8 100644
+--- a/src/windows/views/effects_treeview.py
++++ b/src/windows/views/effects_treeview.py
+@@ -50,6 +50,8 @@ class EffectsTreeView(NameColumnKeyboardSearchMixin, QTreeView):
+         app.context_menu_object = "effects"
+ 
+         menu = StyledContextMenu(parent=self)
++        from windows import favorites
++        favorites.add_menu_action(menu, self, "effects", event)
+         add_bound_action(menu, self.win, "actionThumbnailView", app._tr("Thumbnail View"), "actionThumbnailView_trigger")
+         menu.show_at(event)
+ 
+diff --git a/src/windows/views/timeline.py b/src/windows/views/timeline.py
+index b97a53e..7cd4d58 100644
+--- a/src/windows/views/timeline.py
++++ b/src/windows/views/timeline.py
+@@ -4084,6 +4084,14 @@ class TimelineView(updates.UpdateInterface, ViewClass):
+         menu.addAction(self.window.actionAddTrackAbove)
+         menu.addAction(self.window.actionAddTrackBelow)
+         menu.addAction(self.window.actionRenameTrack)
++        from windows import track_types
++        type_menu = menu.addMenu(_("Track type"))
++        current_type = track.data.get("track_type") or "any"
++        for key, name, _short in track_types.TYPES:
++            type_action = type_menu.addAction(_(name))
++            type_action.setCheckable(True)
++            type_action.setChecked(key == current_type)
++            type_action.triggered.connect(partial(track_types.set_type, track, key))
+         if found_gap:
+             # Add 'Remove Gap' Menu
+             log.info(f"Found gap at {first_gap_start}")
+@@ -4785,6 +4793,8 @@ class TimelineView(updates.UpdateInterface, ViewClass):
+ 
+         # Use the passed position and track directly
+         new_clip["position"] = position.x()
++        from windows import track_types
++        track = track_types.route(new_clip, track)
+         new_clip["layer"] = track
+         if auto_transition:
+             new_clip["_auto_transition"] = True
+@@ -4865,6 +4875,9 @@ class TimelineView(updates.UpdateInterface, ViewClass):
+         snap_to_grid = lambda t: round(t * fps_float) / fps_float
+         duration = snap_to_grid(get_app().get_settings().get("default-transition-length"))
+         file_path = os.path.normpath(str(file_path))
++        if not defer_reader:
++            from windows import favorites
++            favorites.touch("transitions", file_path)
+ 
+         # Defer expensive SVG raster reader creation during drag-preview.
+         reader_json = self._get_transition_reader_json(file_path, create=not defer_reader)
+@@ -4938,6 +4951,9 @@ class TimelineView(updates.UpdateInterface, ViewClass):
+ 
+     # Add Effect
+     def addEffect(self, effect_names, event_position):
++        from windows import favorites
++        for effect_name in effect_names or []:
++            favorites.touch("effects", effect_name)
+         if ViewClass == TimelineWidget:
+             self._add_effect_qwidget(effect_names, event_position)
+             return
+diff --git a/src/windows/views/timeline_backend/qwidget/track.py b/src/windows/views/timeline_backend/qwidget/track.py
+index 3079093..6d4491f 100644
+--- a/src/windows/views/timeline_backend/qwidget/track.py
++++ b/src/windows/views/timeline_backend/qwidget/track.py
+@@ -327,6 +327,15 @@ class TrackInteractionMixin:
+             self.update()
+ 
+     def _track_display_label(self, track):
++        label = self._track_base_label(track)
++        if label and track is not None and isinstance(track.data, dict):
++            from windows import track_types
++            tag = track_types.tag(track.data.get("track_type"))
++            if tag:
++                label = "%s · %s" % (label, tag)
++        return label
++
++    def _track_base_label(self, track):
+         if not track or not isinstance(track.data, dict):
+             return ""
+         label = track.data.get("label")
+diff --git a/src/windows/views/transitions_listview.py b/src/windows/views/transitions_listview.py
+index 35fe716..e7d8748 100644
+--- a/src/windows/views/transitions_listview.py
++++ b/src/windows/views/transitions_listview.py
+@@ -50,6 +50,8 @@ class TransitionsListView(QListView):
+         app.context_menu_object = "transitions"
+ 
+         menu = StyledContextMenu(parent=self)
++        from windows import favorites
++        favorites.add_menu_action(menu, self, "transitions", event)
+         add_bound_action(menu, self.win, "actionDetailsView", app._tr("Details View"), "actionDetailsView_trigger")
+         menu.show_at(event)
+ 
+diff --git a/src/windows/views/transitions_treeview.py b/src/windows/views/transitions_treeview.py
+index ad67c96..b71d293 100644
+--- a/src/windows/views/transitions_treeview.py
++++ b/src/windows/views/transitions_treeview.py
+@@ -48,6 +48,8 @@ class TransitionsTreeView(QTreeView):
+         app.context_menu_object = "transitions"
+ 
+         menu = StyledContextMenu(parent=self)
++        from windows import favorites
++        favorites.add_menu_action(menu, self, "transitions", event)
+         add_bound_action(menu, self.win, "actionThumbnailView", app._tr("Thumbnail View"), "actionThumbnailView_trigger")
+         menu.show_at(event)
+ 
+-- 
+2.36.0.windows.1
+

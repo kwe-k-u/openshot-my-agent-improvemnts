@@ -1,0 +1,336 @@
+From 6fe053efc7a98e489a3853d432b745ff2b7f33e5 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Thu, 19 Nov 2026 19:41:33 +0000
+Subject: [PATCH 29/35] Colour panel: previews use the Color Grade math;
+ clearer sliders
+
+- classes/grade_math.py mirrors the engine's ColorGrade grade step for step,
+  so the look cards show what the video will look like (checked against
+  the effect: identical to the byte on test patches).
+- Sliders: stronger colour tracks (temperature, tint, saturation, vibrance
+  run from grey to full colour), a knob filled with the colour under it,
+  and the value shown in that colour once it moves off neutral.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/classes/color_looks.py | 55 +++++++---------------
+ src/classes/grade_math.py  | 96 ++++++++++++++++++++++++++++++++++++++
+ src/windows/color_panel.py | 81 +++++++++++++++++++++++---------
+ 3 files changed, 172 insertions(+), 60 deletions(-)
+ create mode 100644 src/classes/grade_math.py
+
+diff --git a/src/classes/color_looks.py b/src/classes/color_looks.py
+index 5a8b104..c9f106f 100644
+--- a/src/classes/color_looks.py
++++ b/src/classes/color_looks.py
+@@ -71,48 +71,29 @@ def _curve(points, value):
+ 
+ 
+ def preview(image, look_id, strength=1.0):
+-    """`image` (a QImage, small) graded roughly the way the look does it. Only for the cards, never for the video."""
++    """`image` (a QImage, small) graded with the same math as the Color Grade effect. Only for the cards."""
+     from qt_api import QtGui
++    from classes.grade_math import grade, wheel_bias
+     _name, controls, wheels, curve = LOOKS[look_id]
+-    out = QtGui.QImage(image.size(), QtGui.QImage.Format_RGB32)
+-    exposure = 2.0 ** controls.get("exposure", 0.0)
+-    contrast = 1.0 + controls.get("contrast", 0.0) * 0.8
+-    saturation = controls.get("saturation", 1.0)
+-    vibrance = controls.get("vibrance", 0.0)
+-    temp, tint = controls.get("temperature", 0.0), controls.get("tint", 0.0)
+-    shadows, highlights = controls.get("shadows", 0.0), controls.get("highlights", 0.0)
+-    tints = {}
++    biases = {}
+     for region, (colour, amount) in wheels.items():
+         c = QtGui.QColor(colour)
+-        tints[region] = ((c.red() / 255.0 - 0.5) * amount * 0.9, (c.green() / 255.0 - 0.5) * amount * 0.9,
+-                         (c.blue() / 255.0 - 0.5) * amount * 0.9)
++        biases[region] = wheel_bias((c.redF(), c.greenF(), c.blueF()), amount)
+     points = [dict(p) for p in curve] if curve else None
++    out = QtGui.QImage(image.size(), QtGui.QImage.Format_RGB32)
++    cache = {}
+     for y in range(image.height()):
+         for x in range(image.width()):
+-            colour = QtGui.QColor(image.pixel(x, y))
+-            r, g, b = colour.red() / 255.0, colour.green() / 255.0, colour.blue() / 255.0
+-            r, g, b = r * exposure, g * exposure, b * exposure
+-            r, g, b = r + temp * 0.12, g - tint * 0.08, b - temp * 0.12
+-            luma = 0.299 * r + 0.587 * g + 0.114 * b
+-            lift = shadows * (1 - luma) ** 2 * 0.3 + highlights * luma ** 2 * 0.3
+-            r, g, b = r + lift, g + lift, b + lift
+-            r, g, b = (r - 0.5) * contrast + 0.5, (g - 0.5) * contrast + 0.5, (b - 0.5) * contrast + 0.5
+-            luma = _clamp(0.299 * r + 0.587 * g + 0.114 * b)
+-            chroma = max(r, g, b) - min(r, g, b)
+-            boost = saturation + vibrance * (1 - chroma)
+-            r, g, b = luma + (r - luma) * boost, luma + (g - luma) * boost, luma + (b - luma) * boost
+-            if "shadows" in tints:
+-                weight = (1 - luma) ** 2
+-                r, g, b = r + tints["shadows"][0] * weight, g + tints["shadows"][1] * weight, b + tints["shadows"][2] * weight
+-            if "highlights" in tints:
+-                weight = luma ** 2
+-                r, g, b = r + tints["highlights"][0] * weight, g + tints["highlights"][1] * weight, b + tints["highlights"][2] * weight
+-            if points:
+-                r, g, b = _curve(points, _clamp(r)), _curve(points, _clamp(g)), _curve(points, _clamp(b))
+-            if strength < 1.0:
+-                src = QtGui.QColor(image.pixel(x, y))
+-                r = src.red() / 255.0 * (1 - strength) + r * strength
+-                g = src.green() / 255.0 * (1 - strength) + g * strength
+-                b = src.blue() / 255.0 * (1 - strength) + b * strength
+-            out.setPixel(x, y, QtGui.QColor.fromRgbF(_clamp(r), _clamp(g), _clamp(b)).rgb())
++            pixel = image.pixel(x, y) & 0xFFFFFF
++            done = cache.get(pixel)
++            if done is None:
++                src = ((pixel >> 16) & 255) / 255.0, ((pixel >> 8) & 255) / 255.0, (pixel & 255) / 255.0
++                r, g, b = grade(src, controls, biases)
++                if points:
++                    r, g, b = _curve(points, r), _curve(points, g), _curve(points, b)
++                if strength < 1.0:
++                    r, g, b = (s * (1 - strength) + c * strength for s, c in zip(src, (r, g, b)))
++                done = QtGui.QColor.fromRgbF(_clamp(r), _clamp(g), _clamp(b)).rgb()
++                cache[pixel] = done
++            out.setPixel(x, y, done)
+     return out
+diff --git a/src/classes/grade_math.py b/src/classes/grade_math.py
+new file mode 100644
+index 0000000..d736a64
+--- /dev/null
++++ b/src/classes/grade_math.py
+@@ -0,0 +1,96 @@
++"""
++ @file
++ @brief The Color Grade effect's colour math in Python, for small previews (the filter cards)
++
++ This mirrors libopenshot's ColorGrade::grade_point step for step (linear light, white balance, exposure in stops,
++ log contrast around middle grey, soft shadow/highlight masks, saturation and vibrance, a soft highlight shoulder,
++ then offset/lift/gain/gamma wheels) so a card looks like what the video will look like. Keep the two in step.
++"""
++
++import math
++
++MID_GREY = 0.18
++
++
++def _srgb_to_linear(v):
++    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
++
++
++def _linear_to_srgb(v):
++    if v <= 0.0:
++        return 0.0
++    return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1.0 / 2.4) - 0.055
++
++
++def _smoothstep(edge0, edge1, x):
++    t = min(1.0, max(0.0, (x - edge0) / (edge1 - edge0)))
++    return t * t * (3.0 - 2.0 * t)
++
++
++def _luminance(r, g, b):
++    return 0.2126 * r + 0.7152 * g + 0.0722 * b
++
++
++def wheel_bias(colour_rgb, amount, luma=0.0):
++    """A wheel's per-channel push: colour_rgb is (r, g, b) in 0..1."""
++    avg = sum(colour_rgb) / 3.0
++    amount *= 1.5
++    luma *= 0.5
++    return tuple((c - avg) * amount + luma for c in colour_rgb)
++
++
++def grade(rgb, controls, wheels=None):
++    """Grade one display RGB triple (0..1). controls: temperature, tint, exposure, contrast, highlights, shadows,
++    saturation, vibrance. wheels: {"global"|"shadows"|"midtones"|"highlights": (dr, dg, db)} from wheel_bias()."""
++    temperature = controls.get("temperature", 0.0)
++    tint = controls.get("tint", 0.0)
++    exposure = controls.get("exposure", 0.0)
++    contrast = controls.get("contrast", 0.0)
++    shadows = controls.get("shadows", 0.0)
++    highlights = controls.get("highlights", 0.0)
++    saturation = controls.get("saturation", 1.0)
++    vibrance = controls.get("vibrance", 0.0)
++    r, g, b = (_srgb_to_linear(c) for c in rgb)
++
++    gr = math.exp(1.2 * temperature + 0.3 * tint)
++    gg = math.exp(0.15 * temperature - 0.8 * tint)
++    gb = math.exp(-1.6 * temperature + 0.3 * tint)
++    norm = 1.0 / _luminance(gr, gg, gb)
++    gain = 2.0 ** exposure
++    r, g, b = r * gr * norm * gain, g * gg * norm * gain, b * gb * norm * gain
++
++    if contrast:
++        slope = max(0.15, 1.0 + contrast)
++        r, g, b = (MID_GREY * (c / MID_GREY) ** slope if c > 0 else c for c in (r, g, b))
++
++    if shadows or highlights:
++        stops = math.log2(max(1e-6, _luminance(r, g, b)) / MID_GREY)
++        tone = 2.0 ** (2.0 * (shadows * (1.0 - _smoothstep(-5.0, 0.5, stops)) + highlights * _smoothstep(-0.5, 2.5, stops)))
++        r, g, b = r * tone, g * tone, b * tone
++
++    y = _luminance(r, g, b)
++    hi, lo = max(r, g, b), min(r, g, b)
++    chroma = (hi - lo) / hi if hi > 1e-6 else 0.0
++    sat = max(0.0, saturation * (1.0 + vibrance * (1.0 - chroma) ** 2))
++    r, g, b = (y + (c - y) * sat for c in (r, g, b))
++
++    r, g, b = (_linear_to_srgb(max(0.0, c)) for c in (r, g, b))
++    hi = max(r, g, b)
++    if hi > 0.86:
++        rolled = 0.86 + 0.14 * math.tanh((hi - 0.86) / 0.14)
++        r, g, b = r * rolled / hi, g * rolled / hi, b * rolled / hi
++
++    if wheels:
++        zero = (0.0, 0.0, 0.0)
++        offset, lift = wheels.get("global", zero), wheels.get("shadows", zero)
++        gamma, gain_w = wheels.get("midtones", zero), wheels.get("highlights", zero)
++        out = []
++        for i, v in enumerate((r, g, b)):
++            v += offset[i]
++            v = v + lift[i] * (1.0 - v)
++            v *= max(0.0, 1.0 + 1.5 * gain_w[i])
++            if gamma[i] and v > 0:
++                v = v ** (1.0 / max(0.2, 1.0 + 2.0 * gamma[i]))
++            out.append(v)
++        r, g, b = out
++    return tuple(min(1.0, max(0.0, c)) for c in (r, g, b))
+diff --git a/src/windows/color_panel.py b/src/windows/color_panel.py
+index 490ac9c..dba5b43 100644
+--- a/src/windows/color_panel.py
++++ b/src/windows/color_panel.py
+@@ -37,26 +37,28 @@ HSL_WHAT = (("hue", "Hue"), ("saturation", "Saturation"), ("luminance", "Luminan
+ WHEELS = (("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights"), ("global", "Global"))
+ WHEEL_STRENGTH = 0.3    # how much color the edge of a wheel adds
+ 
+-RAINBOW = ["#ff4d4d", "#ffb84d", "#ffff4d", "#4dff6a", "#4dffff", "#4d6aff", "#d24dff", "#ff4d4d"]
++RAINBOW = ["#ff2d2d", "#ff9a1a", "#ffe11a", "#2fdc4a", "#1ad8ff", "#2f5bff", "#c22fff", "#ff2d2d"]
++VIVID = ["#808080"] + RAINBOW[:-1]    # grey on the left, every colour at full strength on the right
+ # key: (label, low, high, neutral, track colours, tip)
+ LIGHT = [
+-    ("exposure", "Exposure", -100, 100, 0, ["#000000", "#808080", "#ffffff"], "Overall brightness"),
+-    ("contrast", "Contrast", -100, 100, 0, ["#7a7a7a", "#7a7a7a", "#ffffff"], "Separation between darks and lights"),
+-    ("highlights", "Highlights", -100, 100, 0, ["#555555", "#cccccc", "#ffffff"], "Pull the brightest parts down or push them up"),
+-    ("shadows", "Shadows", -100, 100, 0, ["#000000", "#444444", "#999999"], "Deepen or lift the darkest parts"),
+-    ("fade", "Fade", 0, 100, 0, ["#202020", "#5a5a5a"], "Lift the blacks for a washed-out, filmic look"),
++    ("exposure", "Exposure", -100, 100, 0, ["#000000", "#5a5a5a", "#ffffff"], "Overall brightness, in stops of light"),
++    ("contrast", "Contrast", -100, 100, 0, ["#000000", "#ffffff"], "Separation between darks and lights"),
++    ("highlights", "Highlights", -100, 100, 0, ["#6b6b6b", "#d6d6d6", "#ffffff"], "Pull the brightest parts down or push them up"),
++    ("shadows", "Shadows", -100, 100, 0, ["#000000", "#3a3a3a", "#9a9a9a"], "Deepen or lift the darkest parts"),
++    ("fade", "Fade", 0, 100, 0, ["#000000", "#5e5e5e"], "Lift the blacks for a washed-out, filmic look"),
+ ]
+ COLOR = [
+-    ("temperature", "Temperature", -100, 100, 0, ["#3d7bff", "#e8e8e8", "#ff9a2e"], "Cooler (blue) to warmer (orange)"),
+-    ("tint", "Tint", -100, 100, 0, ["#3ddc6a", "#e8e8e8", "#ff4fd2"], "Green to magenta"),
++    ("temperature", "Temperature", -100, 100, 0, ["#0047ff", "#3d8bff", "#bfe0ff", "#ffd9a8", "#ff8c1a", "#ff5a00"],
++     "Cooler (blue) to warmer (orange)"),
++    ("tint", "Tint", -100, 100, 0, ["#00c43a", "#5fe88a", "#e8ffe8", "#ffd6f5", "#ff4fd8", "#d600b8"], "Green to magenta"),
+     ("hue", "Hue", -180, 180, 0, RAINBOW, "Turn all the colors around the color wheel"),
+-    ("saturation", "Saturation", -100, 100, 0, ["#8a8a8a", "#a08a6a", "#ff8a1e"], "How strong the colors are"),
+-    ("vibrance", "Vibrance", -100, 100, 0, ["#8a8a8a", "#a08a6a", "#ff7a3a"], "Boost dull colors more than strong ones"),
++    ("saturation", "Saturation", -100, 100, 0, VIVID, "How strong the colors are"),
++    ("vibrance", "Vibrance", -100, 100, 0, VIVID, "Boost dull colors more than strong ones"),
+ ]
+ EFFECTS = [
+-    ("sharpen", "Sharpen", 0, 100, 0, ["#555555", "#ffffff"], "Crisper edges"),
+-    ("grain", "Grain", 0, 100, 0, ["#555555", "#d0d0d0"], "Film grain"),
+-    ("vignette", "Vignette", -100, 100, 0, ["#f2f2f2", "#808080", "#000000"], "Darken (right) or lighten (left) the edges"),
++    ("sharpen", "Sharpen", 0, 100, 0, ["#4a4a4a", "#ffffff"], "Crisper edges"),
++    ("grain", "Grain", 0, 100, 0, ["#4a4a4a", "#d0d0d0"], "Film grain"),
++    ("vignette", "Vignette", -100, 100, 0, ["#ffffff", "#808080", "#000000"], "Darken (right) or lighten (left) the edges"),
+ ]
+ PARAMS = {row[0]: row for row in LIGHT + COLOR + EFFECTS}
+ 
+@@ -271,31 +273,49 @@ class GradientSlider(QtWidgets.QSlider):
+     def __init__(self, colors, neutral, parent=None):
+         super().__init__(Qt.Horizontal, parent)
+         self.colors, self.neutral = colors, neutral
+-        self.setFixedHeight(22)
++        self.setFixedHeight(24)
+         self.setFocusPolicy(Qt.StrongFocus)
+ 
+     def _x_range(self):
+         return 9, self.width() - 9
+ 
++    def _colour_at(self, ratio):
++        """The track's colour at 0..1 along it."""
++        stops = self.colors
++        if len(stops) == 1:
++            return QtGui.QColor(stops[0])
++        pos = min(1.0, max(0.0, ratio)) * (len(stops) - 1)
++        index = min(len(stops) - 2, int(pos))
++        a, b = QtGui.QColor(stops[index]), QtGui.QColor(stops[index + 1])
++        t = pos - index
++        return QtGui.QColor.fromRgbF(a.redF() + (b.redF() - a.redF()) * t, a.greenF() + (b.greenF() - a.greenF()) * t,
++                                     a.blueF() + (b.blueF() - a.blueF()) * t)
++
+     def paintEvent(self, _event):
+         painter = QtGui.QPainter(self)
+         painter.setRenderHint(QtGui.QPainter.Antialiasing)
+         left, right = self._x_range()
+-        groove = QtCore.QRectF(left, self.height() / 2.0 - 3, right - left, 6)
++        centre_y = self.height() / 2.0
++        groove = QtCore.QRectF(left, centre_y - 4, right - left, 8)
+         gradient = QtGui.QLinearGradient(left, 0, right, 0)
+         for index, colour in enumerate(self.colors):
+             gradient.setColorAt(index / float(max(1, len(self.colors) - 1)), QtGui.QColor(colour))
+-        painter.setPen(Qt.NoPen)
++        painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 110), 1))
+         painter.setBrush(gradient)
+-        painter.drawRoundedRect(groove, 3, 3)
++        painter.drawRoundedRect(groove, 4, 4)
+         span = float(self.maximum() - self.minimum()) or 1.0
+         mid = left + (self.neutral - self.minimum()) / span * (right - left)
+-        painter.setBrush(QtGui.QColor(255, 255, 255, 120))
+-        painter.drawRect(QtCore.QRectF(mid - 0.5, self.height() / 2.0 - 6, 1, 12))
+-        x = left + (self.value() - self.minimum()) / span * (right - left)
+-        painter.setPen(QtGui.QPen(QtGui.QColor(20, 20, 20), 1.5))
+-        painter.setBrush(QtGui.QColor("#ffffff"))
+-        painter.drawEllipse(QtCore.QPointF(x, self.height() / 2.0), 7.5, 7.5)
++        painter.setPen(Qt.NoPen)
++        painter.setBrush(QtGui.QColor(255, 255, 255, 170))
++        painter.drawRect(QtCore.QRectF(mid - 1, centre_y - 7, 2, 14))
++        ratio = (self.value() - self.minimum()) / span
++        x = left + ratio * (right - left)
++        painter.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 2.5 if self.isSliderDown() else 2.0))
++        painter.setBrush(self._colour_at(ratio))
++        painter.drawEllipse(QtCore.QPointF(x, centre_y), 8.0, 8.0)
++        painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 140), 1))
++        painter.setBrush(Qt.NoBrush)
++        painter.drawEllipse(QtCore.QPointF(x, centre_y), 9.2, 9.2)
+ 
+     def _value_at(self, x):
+         left, right = self._x_range()
+@@ -366,10 +386,24 @@ class ParamRow(QtWidgets.QWidget):
+         self.spin.valueChanged.connect(self._spin_changed)
+         self.title.mouseDoubleClickEvent = lambda _event: self.reset()
+ 
++    def _tint_value(self, value):
++        """Show the number in the colour it gives (orange when warm, blue when cool...) once it moves off neutral."""
++        if abs(value - self.neutral) < 0.5:
++            self.spin.setStyleSheet("")
++            self.title.setStyleSheet("")
++            return
++        span = float(self.slider.maximum() - self.slider.minimum()) or 1.0
++        colour = self.slider._colour_at((value - self.slider.minimum()) / span)
++        if colour.lightnessF() < 0.45:    # keep dark ends readable on a dark panel
++            colour = colour.lighter(170)
++        self.spin.setStyleSheet("color: %s; font-weight: bold;" % colour.name())
++        self.title.setStyleSheet("font-weight: bold;")
++
+     def _slider_moved(self, value):
+         self.spin.blockSignals(True)
+         self.spin.setValue(value)
+         self.spin.blockSignals(False)
++        self._tint_value(value)
+         if not self._filling:
+             self.moved.emit(self.key, float(value))
+ 
+@@ -387,6 +421,7 @@ class ParamRow(QtWidgets.QWidget):
+             self.spin.blockSignals(True)
+             self.spin.setValue(int(round(value)))
+             self.spin.blockSignals(False)
++            self._tint_value(int(round(value)))
+         finally:
+             self._filling = False
+ 
+-- 
+2.36.0.windows.1
+

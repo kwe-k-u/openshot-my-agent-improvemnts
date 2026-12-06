@@ -1,0 +1,578 @@
+From df82b83ea51887dd1aaadfa7a7a51a8091e17365 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Thu, 19 Nov 2026 19:41:54 +0000
+Subject: [PATCH 32/35] Several timelines per project
+
+A project can hold any number of timelines. They share files, profile and
+settings; each has its own clips, transitions, tracks, markers and
+playhead. Tabs above the timeline open, rename, reorder, duplicate and
+delete them; Export has a Timeline choice and names the file after it.
+
+The open timeline stays at the top level of the project, so the rest of
+the editor is unchanged; the others are stored in "timelines". A stored
+timeline catches up when it is opened or exported: timing and keyframes
+are converted if the project's frame rate changed meanwhile, clips follow
+their files' current paths, and clips of removed files are dropped.
+
+Also: the picker sits in the export dialog's grid, and the timeline tabs
+and filter chips are styled with the theme tokens.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/classes/timelines.py     | 250 +++++++++++++++++++++++++++++++++++
+ src/themes/cosmic/tokens.py  |  11 ++
+ src/windows/export.py        |  73 +++++++++-
+ src/windows/main_window.py   |   5 +
+ src/windows/timeline_tabs.py | 127 ++++++++++++++++++
+ 5 files changed, 465 insertions(+), 1 deletion(-)
+ create mode 100644 src/classes/timelines.py
+ create mode 100644 src/windows/timeline_tabs.py
+
+diff --git a/src/classes/timelines.py b/src/classes/timelines.py
+new file mode 100644
+index 0000000..df3ca5c
+--- /dev/null
++++ b/src/classes/timelines.py
+@@ -0,0 +1,250 @@
++"""
++ @file
++ @brief Several timelines in one project
++
++ A project can hold any number of timelines (sequences). They share the project's files, profile and settings; each
++ has its own clips, transitions, tracks, markers, length, zoom and playhead.
++
++ The timeline being edited lives where it always has, at the top level of the project ("clips", "effects",
++ "layers"...), so every part of the editor keeps working unchanged. The project's "timelines" list names every
++ timeline and holds the content of the ones not being edited; "active_timeline" says which one is open.
++ Switching moves the open timeline's content into its entry and the chosen one's content to the top level, then
++ reloads the editor from the project (this starts a fresh undo history).
++"""
++
++import copy
++
++from classes.app import get_app
++from classes.logger import log
++
++# What belongs to one timeline (everything else in the project is shared)
++TIMELINE_KEYS = ("clips", "effects", "layers", "markers", "duration", "playhead_position", "scale", "tick_pixels")
++DEFAULT_NAME = "Timeline %d"
++
++
++def _data():
++    return get_app().project._data
++
++
++def ensure():
++    """Give an older project (one timeline, no list) its list. Returns the list."""
++    data = _data()
++    entries = data.get("timelines")
++    if not isinstance(entries, list) or not entries:
++        entries = [{"id": "T1", "name": DEFAULT_NAME % 1}]
++        data["timelines"] = entries
++    ids = [e.get("id") for e in entries]
++    if data.get("active_timeline") not in ids:
++        data["active_timeline"] = ids[0]
++    return entries
++
++
++def entries():
++    return ensure()
++
++
++def active_id():
++    ensure()
++    return _data()["active_timeline"]
++
++
++def entry(timeline_id):
++    return next((e for e in ensure() if e.get("id") == timeline_id), None)
++
++
++def name_of(timeline_id):
++    found = entry(timeline_id)
++    return (found or {}).get("name") or "Timeline"
++
++
++def content(timeline_id):
++    """A copy of one timeline's clips, transitions, tracks... (the open one is read from the project itself)."""
++    data = _data()
++    if timeline_id == active_id():
++        return {key: copy.deepcopy(data.get(key)) for key in TIMELINE_KEYS if key in data}
++    stored = entry(timeline_id) or {}
++    return {key: copy.deepcopy(stored.get(key)) for key in TIMELINE_KEYS if key in stored}
++
++
++def project_for(timeline_id, project_data):
++    """`project_data` (a copy of the project, as export makes) turned into the given timeline."""
++    stored_fps = None if timeline_id == active_id() else (entry(timeline_id) or {}).get("fps")
++    for key, value in content(timeline_id).items():
++        project_data[key] = value
++    catch_up(project_data, stored_fps)
++    return project_data
++
++
++def _fps_float(fps):
++    try:
++        return float(fps["num"]) / float(fps["den"])
++    except (KeyError, TypeError, ValueError, ZeroDivisionError):
++        return 0.0
++
++
++def catch_up(project_data, stored_fps):
++    """Bring a timeline that was stored away up to date with the project it now sits in (top-level keys of
++    `project_data`):
++      - the project's frame rate changed since: snap timing to the new frame grid and move keyframes so they stay
++        at the same time (what the editor does to the open timeline when the frame rate changes);
++      - clips follow their file's current path, and clips whose file was removed from the project are dropped
++        (what opening a project does for the open timeline)."""
++    import types
++    fps = project_data.get("fps")
++    old, new = _fps_float(stored_fps), _fps_float(fps)
++    if old > 0 and new > 0 and abs(old - new) > 1e-9:
++        from classes.convert_framerate import change_profile
++        from classes.keyframe_scaler import KeyframeScaler
++        from classes.direct_text import sync_text_fps
++        profile = types.SimpleNamespace(info=types.SimpleNamespace(
++            fps=types.SimpleNamespace(num=int(fps["num"]), den=int(fps["den"]))))
++        change_profile((project_data.get("clips") or []) + (project_data.get("effects") or []), profile)
++        KeyframeScaler(factor=new / old)(project_data)
++        sync_text_fps(project_data)
++        log.info("Timeline converted from %.3f to %.3f fps", old, new)
++    paths = {f.get("id"): f.get("path") for f in project_data.get("files") or []}
++    kept = []
++    for clip in project_data.get("clips") or []:
++        file_id = clip.get("file_id")
++        if file_id and file_id not in paths:
++            log.info("Dropped a clip whose file is no longer in the project: %s", clip.get("title") or file_id)
++            continue
++        reader = clip.get("reader")
++        if file_id and isinstance(reader, dict) and paths.get(file_id) is not None and not clip.get("direct_text"):
++            reader["path"] = paths[file_id]
++        kept.append(clip)
++    if "clips" in project_data:
++        project_data["clips"] = kept
++    return project_data
++
++
++def _empty_layers():
++    """The open timeline's tracks, emptied (same names, types and order; new ids)."""
++    project = get_app().project
++    layers = []
++    for layer in copy.deepcopy(_data().get("layers") or []):
++        layer["id"] = "L%s" % project.generate_id(6)
++        layer["lock"] = False
++        layers.append(layer)
++    return layers or [{"id": "L1", "label": "", "number": 1000000, "y": 0, "lock": False}]
++
++
++def _unique_name(base):
++    names = {e.get("name") for e in ensure()}
++    if base not in names:
++        return base
++    number = 2
++    while "%s %d" % (base, number) in names:
++        number += 1
++    return "%s %d" % (base, number)
++
++
++def _new_id():
++    used = {e.get("id") for e in ensure()}
++    number = len(used) + 1
++    while "T%d" % number in used:
++        number += 1
++    return "T%d" % number
++
++
++def _store_open():
++    """Move the open timeline's content into its entry (top level keeps a copy until replaced)."""
++    data = _data()
++    current = entry(active_id())
++    for key in TIMELINE_KEYS:
++        if key in data:
++            current[key] = copy.deepcopy(data[key])
++    # the frame rate its timing and keyframes are in (the project's may change before it is opened again)
++    current["fps"] = copy.deepcopy(data.get("fps"))
++
++
++def _reload(window):
++    project = get_app().project
++    project.has_unsaved_changes = True
++    if window is not None:
++        try:
++            window.clearSelections()
++        except Exception:    # pylint: disable=broad-except
++            pass
++    get_app().updates.load(project._data, reset_history=True)
++    if window is not None:
++        for name in ("timeline_tabs",):
++            tabs = getattr(window, name, None)
++            if tabs is not None:
++                tabs.refresh()
++
++
++def switch(timeline_id, window=None):
++    """Open another timeline for editing."""
++    if timeline_id == active_id() or entry(timeline_id) is None:
++        return False
++    _store_open()
++    data = _data()
++    target = entry(timeline_id)
++    for key in TIMELINE_KEYS:
++        if key in target:
++            data[key] = target.pop(key)
++        elif key in ("clips", "effects", "markers"):
++            data[key] = []
++    catch_up(data, target.pop("fps", None))
++    data["active_timeline"] = timeline_id
++    log.info("Switched to timeline %s (%s)", timeline_id, target.get("name"))
++    _reload(window)
++    return True
++
++
++def add(window=None, name=None, duplicate=False):
++    """A new timeline (empty, or a copy of the open one), opened at once. Returns its id."""
++    ensure()
++    timeline_id = _new_id()
++    if duplicate:
++        base = _unique_name("%s copy" % name_of(active_id()))
++        new = {"id": timeline_id, "name": name or base}
++        new.update(content(active_id()))
++        project = get_app().project
++        for item in (new.get("clips") or []) + (new.get("effects") or []):
++            item["id"] = project.generate_id()
++    else:
++        new = {"id": timeline_id, "name": name or _unique_name(DEFAULT_NAME % (len(ensure()) + 1)),
++               "clips": [], "effects": [], "markers": [], "layers": _empty_layers(), "duration": 300,
++               "playhead_position": 0}
++    new["fps"] = copy.deepcopy(_data().get("fps"))
++    _data()["timelines"].append(new)
++    switch(timeline_id, window)
++    return timeline_id
++
++
++def rename(timeline_id, name):
++    found = entry(timeline_id)
++    name = (name or "").strip()
++    if found is None or not name:
++        return False
++    found["name"] = name
++    get_app().project.has_unsaved_changes = True
++    return True
++
++
++def delete(timeline_id, window=None):
++    """Remove a timeline (never the last one). Deleting the open one opens a neighbour first."""
++    items = ensure()
++    if len(items) < 2 or entry(timeline_id) is None:
++        return False
++    if timeline_id == active_id():
++        index = next(i for i, e in enumerate(items) if e.get("id") == timeline_id)
++        neighbour = items[index - 1 if index > 0 else 1]["id"]
++        switch(neighbour, window)
++    _data()["timelines"] = [e for e in ensure() if e.get("id") != timeline_id]
++    get_app().project.has_unsaved_changes = True
++    if window is not None and getattr(window, "timeline_tabs", None) is not None:
++        window.timeline_tabs.refresh()
++    return True
++
++
++def move(timeline_id, new_index):
++    items = ensure()
++    found = entry(timeline_id)
++    if found is None:
++        return
++    items.remove(found)
++    items.insert(max(0, min(len(items), new_index)), found)
++    get_app().project.has_unsaved_changes = True
+diff --git a/src/themes/cosmic/tokens.py b/src/themes/cosmic/tokens.py
+index fa00323..83668f7 100644
+--- a/src/themes/cosmic/tokens.py
++++ b/src/themes/cosmic/tokens.py
+@@ -287,6 +287,17 @@ QToolBar#filesToolbar QToolButton, QToolBar#effectsToolbar QToolButton, QToolBar
+     color: %(text.muted)s; background: transparent; border: 1px solid %(line)s; border-radius: 11px; padding: 1px 7px; margin: 1px 1px; }
+ QToolBar#filesToolbar QToolButton:checked, QToolBar#effectsToolbar QToolButton:checked, QToolBar#transitionsToolbar QToolButton:checked {
+     color: %(text)s; background-color: %(bg.selected)s; border: 1px solid %(bg.selected)s; font-weight: 600; }
++QWidget#shellChipRow { background: transparent; }
++QTabBar#timelineTabs { background: transparent; }
++QTabBar#timelineTabs::tab { color: %(text.muted)s; background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 3px 10px; margin: 0px 1px; }
++QTabBar#timelineTabs::tab:hover:!selected { background-color: %(bg.field)s; }
++QTabBar#timelineTabs::tab:selected { color: %(text)s; background-color: %(bg.selected)s; border: 1px solid %(accent.edge)s; }
++QToolBar#timelineToolbar QToolButton#timelineTabAdd { color: %(text.muted)s; background: transparent; border: 1px solid %(line)s; border-radius: 6px; padding: 2px 8px; }
++QToolBar#timelineToolbar QToolButton#timelineTabAdd:hover { color: %(text)s; background-color: %(bg.field)s; }
++QToolBar#timelineToolbar QToolButton#timelineTabAdd::menu-indicator { image: none; width: 0px; }
++QToolButton#shellChip { color: %(text.muted)s; background: transparent; border: 1px solid %(line)s; border-radius: 11px; padding: 2px 9px; }
++QToolButton#shellChip:hover { background-color: %(bg.field)s; }
++QToolButton#shellChip:checked { color: %(text)s; background-color: %(bg.selected)s; border: 1px solid %(bg.selected)s; font-weight: 600; }
+ 
+ /* ---------- timeline toolbar ---------- */
+ QToolBar#timelineToolbar { background-color: %(bg.panel)s; border: none; border-bottom: 1px solid #1A2232; padding: 4px 8px; spacing: 6px; }
+diff --git a/src/windows/export.py b/src/windows/export.py
+index 27e79ff..78d0d4c 100644
+--- a/src/windows/export.py
++++ b/src/windows/export.py
+@@ -44,7 +44,7 @@ from xml.parsers.expat import ExpatError
+ 
+ from qt_api import Qt, QCoreApplication, QTimer, QSize, QPoint, pyqtSignal, pyqtSlot
+ from qt_api import (
+-    QMessageBox, QDialog, QDialogButtonBox, QPushButton, QWidget, QLineEdit, QComboBox, QSpinBox, QCheckBox,
++    QMessageBox, QDialog, QDialogButtonBox, QPushButton, QWidget, QLineEdit, QComboBox, QSpinBox, QCheckBox, QHBoxLayout, QLabel,
+     get_existing_directory,
+ )
+ from qt_api import QColor, QIcon, QPalette
+@@ -132,6 +132,11 @@ class Export(QDialog):
+         self.lblChannels.setVisible(False)
+         self.txtChannels.setVisible(False)
+ 
++        # Which of the project's timelines to export (the open one unless another is picked)
++        from classes import timelines as project_timelines
++        self.export_timeline_id = project_timelines.active_id()
++        self._add_timeline_picker()
++
+         # Limit the preview cache while this dialog can export, and load the export timeline
+         self.old_cache_object = None
+         self.claim_export_resources()
+@@ -152,6 +157,8 @@ class Export(QDialog):
+             filename = os.path.basename(get_app().project.current_filepath)
+             filename = os.path.splitext(filename)[0]
+             self.txtFileName.setText(filename)
++        self._project_file_name = self.txtFileName.text()
++        self._name_for_timeline()
+ 
+         # Default image type
+         self.txtImageFormat.setText("-%05d.png")
+@@ -1541,12 +1548,72 @@ class Export(QDialog):
+         # Create cache thread
+         self.cache_thread = openshot.VideoCacheThread()
+ 
++    def _add_timeline_picker(self):
++        """A "Timeline" choice at the top of the dialog, shown when the project has more than one timeline."""
++        from classes import timelines as project_timelines
++        items = project_timelines.entries()
++        self.cboTimeline = QComboBox(self)
++        for item in items:
++            self.cboTimeline.addItem(item.get("name") or "Timeline", item.get("id"))
++        self.cboTimeline.setCurrentIndex(max(0, self.cboTimeline.findData(self.export_timeline_id)))
++        self.cboTimeline.currentIndexChanged.connect(self._timeline_picked)
++        row = QWidget(self)
++        line = QHBoxLayout(row)
++        line.setContentsMargins(0, 0, 0, 4)
++        line.addWidget(QLabel(get_app()._tr("Timeline:")))
++        line.addWidget(self.cboTimeline, 1)
++        row.setVisible(len(items) > 1)
++        self.timeline_picker_row = row
++        layout = self.layout()
++        if hasattr(layout, "getItemPosition"):
++            # The dialog is a grid: move every row down one and put the picker across the top
++            items = []
++            for index in reversed(range(layout.count())):
++                position = layout.getItemPosition(index)    # read before the item is taken out
++                items.append((layout.takeAt(index), position))
++            columns = max([col + col_span for _item, (_r, col, _rs, col_span) in items] or [1])
++            rows = max([r + row_span for _item, (r, _c, row_span, _cs) in items] or [1])
++            stretches = [layout.rowStretch(r) for r in range(rows)]
++            for item, (r, col, row_span, col_span) in reversed(items):
++                layout.addItem(item, r + 1, col, row_span, col_span)
++            for r, stretch in enumerate(stretches):     # the stretchy rows move down with their content
++                layout.setRowStretch(r + 1, stretch)
++            layout.setRowStretch(0, 0)
++            layout.addWidget(row, 0, 0, 1, columns)
++        elif hasattr(layout, "insertWidget"):
++            layout.insertWidget(0, row)
++
++    def _name_for_timeline(self):
++        """Suggest "Project - Timeline 2" when the project has several timelines."""
++        from classes import timelines as project_timelines
++        base = getattr(self, "_project_file_name", "") or self.txtFileName.text()
++        if len(project_timelines.entries()) > 1:
++            self.txtFileName.setText("%s - %s" % (base, project_timelines.name_of(self.export_timeline_id)))
++
++    def _timeline_picked(self, _index):
++        timeline_id = self.cboTimeline.currentData()
++        if not timeline_id or timeline_id == self.export_timeline_id or self.exporting:
++            return
++        self.export_timeline_id = timeline_id
++        try:
++            self.timeline.Close()
++        except Exception:    # pylint: disable=broad-except
++            pass
++        if self.load_export_timeline():
++            self.updateFrameRate(set_limits=True)
++        self._name_for_timeline()
++
+     def load_export_timeline(self):
+         """Create the "export" timeline from a copy of the project. Returns False on bad project data."""
+         _ = get_app()._tr
+ 
+         # Copy project (so we don't change data in our current project)
+         self.project = copy.deepcopy(get_app().project)
++        from classes import timelines as project_timelines
++        chosen = getattr(self, "export_timeline_id", None) or project_timelines.active_id()
++        other_timeline = chosen != project_timelines.active_id()
++        if other_timeline:
++            project_timelines.project_for(chosen, self.project._data)
+ 
+         # Get the original timeline settings
+         project_timeline = get_app().window.timeline_sync.timeline
+@@ -1569,6 +1636,10 @@ class Export(QDialog):
+         self.timeline.info.has_video = project_timeline.info.has_video
+         self.timeline.info.video_length = project_timeline.info.video_length
+         self.timeline.info.duration = project_timeline.info.duration
++        if other_timeline:
++            duration = float(self.project._data.get("duration") or 0.0)
++            self.timeline.info.duration = duration
++            self.timeline.info.video_length = max(1, int(round(duration * fps.ToFloat())))
+ 
+         # Load the "export" Timeline reader with the JSON from the real timeline
+         try:
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index 13307ca..4e22efe 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -4877,6 +4877,11 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         self.sliderZoomWidget.setMinimumHeight(20)
+         self.sliderZoomWidget.setZoomFactor(initial_scale, emit=False)
+ 
++        # Tabs for the project's timelines (several timelines per project, each exportable)
++        from windows.timeline_tabs import TimelineTabs
++        self.timeline_tabs = TimelineTabs(self, self.timelineToolbar)
++        self.timelineToolbar.addWidget(self.timeline_tabs)
++
+         # Fit-to-clips button: zoom the timeline to the selected clips (or all clips)
+         self.actionFitToClips = QAction(self._make_fit_icon(), _("Fit"), self)
+         self.actionFitToClips.setObjectName("actionFitToClips")
+diff --git a/src/windows/timeline_tabs.py b/src/windows/timeline_tabs.py
+new file mode 100644
+index 0000000..34c5b6b
+--- /dev/null
++++ b/src/windows/timeline_tabs.py
+@@ -0,0 +1,127 @@
++"""
++ @file
++ @brief Tabs above the timeline: one per timeline in the project
++
++ Click a tab to open that timeline, double-click to rename it, drag to reorder, right-click for Duplicate, Rename and
++ Delete. The + button adds an empty timeline (or a copy of the open one). See classes/timelines.py.
++"""
++
++from qt_api import QtCore, QtWidgets
++
++from classes import timelines
++from classes.app import get_app
++
++Qt = QtCore.Qt
++
++
++class TimelineTabs(QtWidgets.QWidget):
++    def __init__(self, window, parent=None):
++        super().__init__(parent)
++        self.window = window
++        self._filling = False
++        row = QtWidgets.QHBoxLayout(self)
++        row.setContentsMargins(0, 0, 6, 0)
++        row.setSpacing(2)
++        self.bar = QtWidgets.QTabBar(self)
++        self.bar.setObjectName("timelineTabs")
++        self.bar.setDocumentMode(True)
++        self.bar.setMovable(True)
++        self.bar.setExpanding(False)
++        self.bar.setDrawBase(False)
++        self.bar.setElideMode(Qt.ElideRight)
++        self.bar.setContextMenuPolicy(Qt.CustomContextMenu)
++        self.bar.setToolTip("Timelines in this project. Double-click to rename, right-click for more.")
++        self.bar.currentChanged.connect(self._picked)
++        self.bar.tabMoved.connect(self._moved)
++        self.bar.tabBarDoubleClicked.connect(self._rename_at)
++        self.bar.customContextMenuRequested.connect(self._menu)
++        row.addWidget(self.bar, 0, Qt.AlignVCenter)
++        self.add_button = QtWidgets.QToolButton(self)
++        self.add_button.setObjectName("timelineTabAdd")
++        self.add_button.setText("+")
++        self.add_button.setToolTip("New timeline: empty, or a copy of the open one")
++        self.add_button.setPopupMode(QtWidgets.QToolButton.InstantPopup)
++        menu = QtWidgets.QMenu(self.add_button)
++        menu.addAction("New empty timeline", lambda: timelines.add(self.window))
++        menu.addAction("Duplicate this timeline", lambda: timelines.add(self.window, duplicate=True))
++        self.add_button.setMenu(menu)
++        row.addWidget(self.add_button, 0, Qt.AlignVCenter)
++
++        from classes.updates import UpdateInterface
++
++        tabs = self
++
++        class Listener(UpdateInterface):
++            def changed(self, action):
++                if action.type == "load":
++                    QtCore.QTimer.singleShot(0, tabs.refresh)
++
++        self.listener = Listener()
++        get_app().updates.add_listener(self.listener)
++        self.refresh()
++
++    def refresh(self):
++        """Show the project's timelines, the open one selected."""
++        self._filling = True
++        try:
++            while self.bar.count():
++                self.bar.removeTab(0)
++            current = timelines.active_id()
++            for item in timelines.entries():
++                index = self.bar.addTab(item.get("name") or "Timeline")
++                self.bar.setTabData(index, item.get("id"))
++                if item.get("id") == current:
++                    self.bar.setCurrentIndex(index)
++        finally:
++            self._filling = False
++
++    def _picked(self, index):
++        if self._filling or index < 0:
++            return
++        timeline_id = self.bar.tabData(index)
++        if timeline_id and timeline_id != timelines.active_id():
++            # Pause first, so playback isn't left running on a timeline that is going away
++            try:
++                self.window.PauseSignal.emit()
++            except Exception:    # pylint: disable=broad-except
++                pass
++            timelines.switch(timeline_id, self.window)
++            self.window.statusBar.showMessage("Opened %s" % timelines.name_of(timeline_id), 3000)
++
++    def _moved(self, _from, to):
++        if not self._filling:
++            timelines.move(self.bar.tabData(to), to)
++
++    def _rename_at(self, index):
++        if index < 0:
++            return
++        timeline_id = self.bar.tabData(index)
++        name, ok = QtWidgets.QInputDialog.getText(self, "Rename timeline", "Name:", text=timelines.name_of(timeline_id))
++        if ok and timelines.rename(timeline_id, name):
++            self.bar.setTabText(index, name.strip())
++
++    def _menu(self, pos):
++        index = self.bar.tabAt(pos)
++        if index < 0:
++            return
++        timeline_id = self.bar.tabData(index)
++        menu = QtWidgets.QMenu(self)
++        menu.addAction("Open", lambda: self.bar.setCurrentIndex(index))
++        menu.addAction("Rename...", lambda: self._rename_at(index))
++
++        def duplicate():
++            if timeline_id != timelines.active_id():
++                timelines.switch(timeline_id, self.window)
++            timelines.add(self.window, duplicate=True)
++        menu.addAction("Duplicate", duplicate)
++        menu.addSeparator()
++        remove = menu.addAction("Delete", lambda: self._delete(timeline_id))
++        remove.setEnabled(self.bar.count() > 1)
++        menu.exec_(self.bar.mapToGlobal(pos))
++
++    def _delete(self, timeline_id):
++        answer = QtWidgets.QMessageBox.question(
++            self, "Delete timeline",
++            "Delete \"%s\"? Its clips are removed from the project (your media files stay)." % timelines.name_of(timeline_id))
++        if answer == QtWidgets.QMessageBox.Yes:
++            timelines.delete(timeline_id, self.window)
+-- 
+2.36.0.windows.1
+

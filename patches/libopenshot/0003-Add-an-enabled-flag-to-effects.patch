@@ -1,0 +1,70 @@
+From 28ad8ba47339e439d109127cdf25627d55b28356 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Thu, 19 Nov 2026 02:41:02 +0000
+Subject: [PATCH 3/7] Add an enabled flag to effects
+
+EffectBase gains `enabled` (JSON key "enabled", default true). ProcessFrame returns
+the frame untouched when an effect is switched off, so the editor can bypass an
+effect without removing it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/EffectBase.cpp | 8 ++++++++
+ src/EffectBase.h   | 1 +
+ 2 files changed, 9 insertions(+)
+
+diff --git a/src/EffectBase.cpp b/src/EffectBase.cpp
+index 415e1c9..e5230d1 100644
+--- a/src/EffectBase.cpp
++++ b/src/EffectBase.cpp
+@@ -54,6 +54,7 @@ void EffectBase::InitEffectInfo()
+ 	ParentClip(NULL);
+ 	parentEffect = NULL;
+ 	mask_invert = false;
++	enabled = true;
+ 	mask_reader = NULL;
+ 	mask_source_id = "";
+ 	mask_time_mode = MASK_TIME_SOURCE_FPS;
+@@ -117,6 +118,7 @@ Json::Value EffectBase::JsonValue() const {
+ 	root["apply_before_clip"] = info.apply_before_clip;
+ 	root["order"] = Order();
+ 	root["mask_invert"] = mask_invert;
++	root["enabled"] = enabled;
+ 	root["mask_source_id"] = mask_source_id;
+ 	root["mask_time_mode"] = mask_time_mode;
+ 	root["mask_loop_mode"] = mask_loop_mode;
+@@ -190,6 +192,8 @@ void EffectBase::SetJsonValue(Json::Value root) {
+ 
+ 	if (!my_root["mask_invert"].isNull())
+ 		mask_invert = my_root["mask_invert"].asBool();
++	if (!my_root["enabled"].isNull())
++		enabled = my_root["enabled"].asBool();
+ 	if (!my_root["mask_source_id"].isNull())
+ 		MaskSourceId(my_root["mask_source_id"].asString());
+ 	if (!my_root["mask_time_mode"].isNull()) {
+@@ -649,6 +653,10 @@ void EffectBase::BlendWithMask(std::shared_ptr<QImage> original_image, std::shar
+ }
+ 
+ std::shared_ptr<openshot::Frame> EffectBase::ProcessFrame(std::shared_ptr<openshot::Frame> frame, int64_t frame_number) {
++	// A disabled effect is bypassed entirely (no processing, no mask)
++	if (!enabled)
++		return frame;
++
+ 	// Audio-only effects skip common mask handling.
+ 	if (!info.has_video || (!mask_reader && mask_source_id.empty()))
+ 		return GetFrame(frame, frame_number);
+diff --git a/src/EffectBase.h b/src/EffectBase.h
+index 9da9c71..f6ec7ff 100644
+--- a/src/EffectBase.h
++++ b/src/EffectBase.h
+@@ -113,6 +113,7 @@ namespace openshot
+ 		/// Information about the current effect
+ 		EffectInfoStruct info;
+ 		bool mask_invert = false; ///< Invert grayscale mask values before blending.
++		bool enabled = true; ///< When false the effect is bypassed (the frame passes through untouched).
+ 
+ 		enum MaskTimeMode {
+ 			MASK_TIME_TIMELINE = 0,
+-- 
+2.36.0.windows.1
+

@@ -1,0 +1,555 @@
+From a6318827ba049a58eec48ed17493ed9313135040 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Thu, 19 Nov 2026 19:41:23 +0000
+Subject: [PATCH 5/7] Color Grade: film-style grade baked into a 3D table
+
+The grade now works in linear light: white balance as channel gains,
+exposure in real stops, contrast as a straight line in log space through
+middle grey, shadows/highlights as soft tonal masks in stops, saturation
+and vibrance, a soft highlight shoulder, then offset/lift/gamma/gain
+wheels. All of it is evaluated once per point of a 33x33x33 table (rebuilt
+only when a control changes) and each pixel is a tetrahedral lookup, so a
+heavy grade costs the same as a light one. Curves are sampled with
+interpolation; alpha is unpremultiplied exactly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/effects/ColorGrade.cpp | 454 ++++++++++++++++++++++++-------------
+ src/effects/ColorGrade.h   |   8 +
+ 2 files changed, 304 insertions(+), 158 deletions(-)
+
+diff --git a/src/effects/ColorGrade.cpp b/src/effects/ColorGrade.cpp
+index 51e1f5e..0351f9f 100644
+--- a/src/effects/ColorGrade.cpp
++++ b/src/effects/ColorGrade.cpp
+@@ -41,11 +41,6 @@ static inline int clampByte(float value) {
+ 	return static_cast<int>(value + 0.5f);
+ }
+ 
+-static inline float smooth_midtones(float luma) {
+-	const float centered = std::abs(luma - 0.5f) * 2.0f;
+-	return clamp01(1.0f - centered * centered);
+-}
+-
+ static std::string color_to_hex(const QColor& color) {
+ 	return color.name(QColor::HexRgb).toStdString();
+ }
+@@ -65,24 +60,6 @@ static std::array<float, 256> build_curve_lut(const AnimatedCurve& curve, int64_
+ 	return lut;
+ }
+ 
+-static float sample_curve_lut(const std::array<float, 256>& lut, float value) {
+-	return lut[static_cast<int>(value * 255.0f + 0.5f)];
+-}
+-
+-static WheelBiasParams build_wheel_bias(const ColorGradeWheelEntry& wheel, int64_t frame_number) {
+-	const QColor color = wheel.GetColor(frame_number);
+-	const float cr = color.redF();
+-	const float cg = color.greenF();
+-	const float cb = color.blueF();
+-	const float avg = (cr + cg + cb) / 3.0f;
+-	const float amount = wheel.GetAmount(frame_number);
+-	const float luma = wheel.GetLuma(frame_number);
+-	return {
+-		((cr - avg) * amount) + luma,
+-		((cg - avg) * amount) + luma,
+-		((cb - avg) * amount) + luma,
+-	};
+-}
+ }
+ 
+ ColorGradeWheelEntry::ColorGradeWheelEntry()
+@@ -219,63 +196,295 @@ void ColorGrade::sync_lut_effect() {
+ 	lut_dirty = false;
+ }
+ 
++// ------------------------------------------------------------------ the grade
++//
++// Every control is worked out once per lattice point of a 33x33x33 table, in floating point, with no clipping
++// between steps. Each pixel then only looks the table up (tetrahedral interpolation, four reads), so a heavy grade
++// costs about the same per pixel as a light one, and the table is only rebuilt when a control changes.
++//
++// Order, close to a film grade:
++//   decode to linear light -> white balance (temperature, tint) -> exposure (stops) -> contrast around middle grey
++//   in log space -> shadows / highlights (soft tonal masks) -> saturation and vibrance -> encode for display with a
++//   soft highlight shoulder -> offset / lift / gain / gamma wheels.
++// The curves and the mix with the original are applied per pixel afterwards, at full precision.
++namespace {
++constexpr int kCube = 33;
++constexpr float kMidGrey = 0.18f;
++
++static inline float srgb_to_linear(float v) {
++	if (v <= 0.04045f)
++		return v / 12.92f;
++	return std::pow((v + 0.055f) / 1.055f, 2.4f);
++}
++
++static inline float linear_to_srgb(float v) {
++	if (v <= 0.0f)
++		return 0.0f;
++	if (v <= 0.0031308f)
++		return v * 12.92f;
++	return 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
++}
++
++static inline float smoothstep(float edge0, float edge1, float x) {
++	const float t = clamp01((x - edge0) / (edge1 - edge0));
++	return t * t * (3.0f - 2.0f * t);
++}
++
++static inline float luminance(float r, float g, float b) {
++	return 0.2126f * r + 0.7152f * g + 0.0722f * b;
++}
++
++struct GradeKey {
++	float temperature, tint, exposure, contrast, highlights, shadows, saturation, vibrance;
++	WheelBiasParams offset, lift, gamma, gain;
++};
++
++static void grade_point(const GradeKey& k, float& r, float& g, float& b) {
++	r = srgb_to_linear(r);
++	g = srgb_to_linear(g);
++	b = srgb_to_linear(b);
++
++	// White balance: channel gains in linear light. Warm leans to amber/orange, cool to blue; tint is green to
++	// magenta. The gains are normalised so the picture keeps its brightness.
++	{
++		const float gr = std::exp(1.2f * k.temperature + 0.3f * k.tint);
++		const float gg = std::exp(0.15f * k.temperature - 0.8f * k.tint);
++		const float gb = std::exp(-1.6f * k.temperature + 0.3f * k.tint);
++		const float norm = 1.0f / luminance(gr, gg, gb);
++		r *= gr * norm;
++		g *= gg * norm;
++		b *= gb * norm;
++	}
++
++	// Exposure in real stops.
++	const float gain = std::pow(2.0f, k.exposure);
++	r *= gain;
++	g *= gain;
++	b *= gain;
++
++	// Contrast: a straight line in log space through middle grey, so blacks and whites are pushed apart evenly and
++	// middle grey stays put. Per channel, as film does, so more contrast also adds a little richness.
++	if (k.contrast != 0.0f) {
++		const float slope = std::max(0.15f, 1.0f + k.contrast);
++		const auto contrast = [slope](float v) {
++			if (v <= 0.0f)
++				return v;
++			return kMidGrey * std::pow(v / kMidGrey, slope);
++		};
++		r = contrast(r);
++		g = contrast(g);
++		b = contrast(b);
++	}
++
++	// Shadows and highlights: soft masks over the picture's brightness in stops, applied as a gain on all three
++	// channels so colours keep their hue. Up to two stops either way.
++	if (k.shadows != 0.0f || k.highlights != 0.0f) {
++		const float y = std::max(1e-6f, luminance(r, g, b));
++		const float stops = std::log2(y / kMidGrey);
++		const float shadow_mask = 1.0f - smoothstep(-5.0f, 0.5f, stops);
++		const float highlight_mask = smoothstep(-0.5f, 2.5f, stops);
++		const float tone = std::pow(2.0f, 2.0f * (k.shadows * shadow_mask + k.highlights * highlight_mask));
++		r *= tone;
++		g *= tone;
++		b *= tone;
++	}
++
++	// Saturation and vibrance, around the pixel's own brightness. Vibrance boosts dull colours more than strong ones.
++	{
++		const float y = luminance(r, g, b);
++		const float hi = std::max(r, std::max(g, b));
++		const float lo = std::min(r, std::min(g, b));
++		const float chroma = hi > 1e-6f ? (hi - lo) / hi : 0.0f;
++		const float vib = 1.0f + k.vibrance * (1.0f - chroma) * (1.0f - chroma);
++		const float sat = std::max(0.0f, k.saturation * vib);
++		r = y + (r - y) * sat;
++		g = y + (g - y) * sat;
++		b = y + (b - y) * sat;
++	}
++
++	// Back to display values, rolling bright values off instead of clipping them hard.
++	r = linear_to_srgb(std::max(0.0f, r));
++	g = linear_to_srgb(std::max(0.0f, g));
++	b = linear_to_srgb(std::max(0.0f, b));
++	{
++		const float knee = 0.86f;
++		const float hi = std::max(r, std::max(g, b));
++		if (hi > knee) {
++			const float room = 1.0f - knee;
++			const float rolled = knee + room * std::tanh((hi - knee) / room);
++			const float scale = rolled / hi;
++			r *= scale;
++			g *= scale;
++			b *= scale;
++		}
++	}
++
++	// Wheels: offset (global), lift (shadows), gain (highlights) and gamma (midtones), per channel.
++	const auto wheels = [](float v, float offset, float lift, float gamma, float gain) {
++		v += offset;
++		v = v + lift * (1.0f - v);
++		v *= std::max(0.0f, 1.0f + 1.5f * gain);
++		if (gamma != 0.0f && v > 0.0f)
++			v = std::pow(v, 1.0f / std::max(0.2f, 1.0f + 2.0f * gamma));
++		return v;
++	};
++	r = wheels(r, k.offset.red_delta, k.lift.red_delta, k.gamma.red_delta, k.gain.red_delta);
++	g = wheels(g, k.offset.green_delta, k.lift.green_delta, k.gamma.green_delta, k.gain.green_delta);
++	b = wheels(b, k.offset.blue_delta, k.lift.blue_delta, k.gamma.blue_delta, k.gain.blue_delta);
++
++	r = clamp01(r);
++	g = clamp01(g);
++	b = clamp01(b);
++}
++
++static GradeKey key_from_vector(const std::vector<float>& v) {
++	GradeKey k{};
++	k.temperature = v[0]; k.tint = v[1]; k.exposure = v[2]; k.contrast = v[3];
++	k.highlights = v[4]; k.shadows = v[5]; k.saturation = v[6]; k.vibrance = v[7];
++	WheelBiasParams* wheels[4] = {&k.offset, &k.lift, &k.gamma, &k.gain};
++	for (int i = 0; i < 4; ++i)
++		*wheels[i] = {v[8 + i * 3], v[9 + i * 3], v[10 + i * 3]};
++	return k;
++}
++
++// Tetrahedral interpolation in the cube (the method grading apps use for 3D LUTs).
++static inline void sample_cube(const float* cube, float r, float g, float b, float& out_r, float& out_g, float& out_b) {
++	const float scale = static_cast<float>(kCube - 1);
++	const float fr = r * scale, fg = g * scale, fb = b * scale;
++	const int r0 = std::min(kCube - 2, static_cast<int>(fr));
++	const int g0 = std::min(kCube - 2, static_cast<int>(fg));
++	const int b0 = std::min(kCube - 2, static_cast<int>(fb));
++	const float dr = fr - r0, dg = fg - g0, db = fb - b0;
++	const auto at = [cube](int ri, int gi, int bi) {
++		return cube + 3 * ((bi * kCube + gi) * kCube + ri);
++	};
++	const float* c000 = at(r0, g0, b0);
++	const float* c111 = at(r0 + 1, g0 + 1, b0 + 1);
++	const float* a;
++	const float* bb;
++	float w0, w1, w2, w3;
++	if (dr >= dg) {
++		if (dg >= db) {        // r > g > b
++			a = at(r0 + 1, g0, b0); bb = at(r0 + 1, g0 + 1, b0);
++			w0 = 1.0f - dr; w1 = dr - dg; w2 = dg - db; w3 = db;
++		} else if (dr >= db) { // r > b > g
++			a = at(r0 + 1, g0, b0); bb = at(r0 + 1, g0, b0 + 1);
++			w0 = 1.0f - dr; w1 = dr - db; w2 = db - dg; w3 = dg;
++		} else {               // b > r > g
++			a = at(r0, g0, b0 + 1); bb = at(r0 + 1, g0, b0 + 1);
++			w0 = 1.0f - db; w1 = db - dr; w2 = dr - dg; w3 = dg;
++		}
++	} else {
++		if (db >= dg) {        // b > g > r
++			a = at(r0, g0, b0 + 1); bb = at(r0, g0 + 1, b0 + 1);
++			w0 = 1.0f - db; w1 = db - dg; w2 = dg - dr; w3 = dr;
++		} else if (db >= dr) { // g > b > r
++			a = at(r0, g0 + 1, b0); bb = at(r0, g0 + 1, b0 + 1);
++			w0 = 1.0f - dg; w1 = dg - db; w2 = db - dr; w3 = dr;
++		} else {               // g > r > b
++			a = at(r0, g0 + 1, b0); bb = at(r0 + 1, g0 + 1, b0);
++			w0 = 1.0f - dg; w1 = dg - dr; w2 = dr - db; w3 = db;
++		}
++	}
++	out_r = w0 * c000[0] + w1 * a[0] + w2 * bb[0] + w3 * c111[0];
++	out_g = w0 * c000[1] + w1 * a[1] + w2 * bb[1] + w3 * c111[1];
++	out_b = w0 * c000[2] + w1 * a[2] + w2 * bb[2] + w3 * c111[2];
++}
++
++static inline float sample_curve_smooth(const std::array<float, 256>& lut, float value) {
++	const float pos = clamp01(value) * 255.0f;
++	const int i = std::min(254, static_cast<int>(pos));
++	const float t = pos - static_cast<float>(i);
++	return lut[i] + (lut[i + 1] - lut[i]) * t;
++}
++
++static WheelBiasParams wheel_params(const ColorGradeWheelEntry& wheel, int64_t frame_number) {
++	// The wheel's colour pushes the channels apart; its brightness moves all three together.
++	const QColor color = wheel.GetColor(frame_number);
++	const float cr = color.redF(), cg = color.greenF(), cb = color.blueF();
++	const float avg = (cr + cg + cb) / 3.0f;
++	const float amount = wheel.GetAmount(frame_number) * 1.5f;
++	const float luma = wheel.GetLuma(frame_number) * 0.5f;
++	return {(cr - avg) * amount + luma, (cg - avg) * amount + luma, (cb - avg) * amount + luma};
++}
++}
++
++std::shared_ptr<const std::vector<float>> ColorGrade::grade_cube(const std::vector<float>& key) {
++	{
++		std::lock_guard<std::mutex> lock(cube_mutex);
++		if (cube && key == cube_key)
++			return cube;
++	}
++	const GradeKey k = key_from_vector(key);
++	auto table = std::make_shared<std::vector<float>>(kCube * kCube * kCube * 3);
++	float* out = table->data();
++	#pragma omp parallel for schedule(static)
++	for (int bi = 0; bi < kCube; ++bi) {
++		for (int gi = 0; gi < kCube; ++gi) {
++			for (int ri = 0; ri < kCube; ++ri) {
++				float r = ri / static_cast<float>(kCube - 1);
++				float g = gi / static_cast<float>(kCube - 1);
++				float b = bi / static_cast<float>(kCube - 1);
++				grade_point(k, r, g, b);
++				float* cell = out + 3 * ((bi * kCube + gi) * kCube + ri);
++				cell[0] = r; cell[1] = g; cell[2] = b;
++			}
++		}
++	}
++	std::lock_guard<std::mutex> lock(cube_mutex);
++	cube_key = key;
++	cube = table;
++	return cube;
++}
++
+ std::shared_ptr<openshot::Frame> ColorGrade::GetFrame(std::shared_ptr<openshot::Frame> frame, int64_t frame_number) {
+ 	std::shared_ptr<QImage> frame_image = frame->GetImage();
+ 	if (!frame_image)
+ 		return frame;
+ 
+-	const float temperature_value = std::max(-1.0f, std::min(1.0f, static_cast<float>(temperature.GetValue(frame_number))));
+-	const float tint_value = std::max(-1.0f, std::min(1.0f, static_cast<float>(tint.GetValue(frame_number))));
+-	const float exposure_value = std::max(-4.0f, std::min(4.0f, static_cast<float>(exposure.GetValue(frame_number))));
+-	const float contrast_value = std::max(-1.0f, std::min(2.0f, static_cast<float>(contrast.GetValue(frame_number))));
+-	const float highlights_value = std::max(-1.0f, std::min(1.0f, static_cast<float>(highlights.GetValue(frame_number))));
+-	const float shadows_value = std::max(-1.0f, std::min(1.0f, static_cast<float>(shadows.GetValue(frame_number))));
+-	const float saturation_value = std::max(0.0f, std::min(4.0f, static_cast<float>(saturation.GetValue(frame_number))));
+-	const float vibrance_value = std::max(-1.0f, std::min(1.0f, static_cast<float>(vibrance.GetValue(frame_number))));
+-	const float mix_value = std::max(0.0f, std::min(1.0f, static_cast<float>(mix.GetValue(frame_number))));
+-	const float inverse_mix = 1.0f - mix_value;
++	const auto value = [frame_number](const Keyframe& keyframe, float low, float high) {
++		return std::max(low, std::min(high, static_cast<float>(keyframe.GetValue(frame_number))));
++	};
++	std::vector<float> key = {
++		value(temperature, -1.0f, 1.0f), value(tint, -1.0f, 1.0f), value(exposure, -4.0f, 4.0f),
++		value(contrast, -1.0f, 2.0f), value(highlights, -1.0f, 1.0f), value(shadows, -1.0f, 1.0f),
++		value(saturation, 0.0f, 4.0f), value(vibrance, -1.0f, 1.0f),
++	};
+ 	const bool wheels_enabled = wheels.IsEnabled(frame_number);
+-	if (temperature_value == 0.0f && tint_value == 0.0f &&
+-		exposure_value == 0.0f && contrast_value == 0.0f &&
+-		highlights_value == 0.0f && shadows_value == 0.0f &&
+-		saturation_value == 1.0f && vibrance_value == 0.0f &&
+-		mix_value == 1.0f && !wheels_enabled &&
+-		curve_all.enabled.GetValue(frame_number) < 0.5 &&
+-		curve_red.enabled.GetValue(frame_number) < 0.5 &&
+-		curve_green.enabled.GetValue(frame_number) < 0.5 &&
+-		curve_blue.enabled.GetValue(frame_number) < 0.5) {
++	const ColorGradeWheelEntry* entries[4] = {&wheels.global, &wheels.shadows, &wheels.midtones, &wheels.highlights};
++	for (const ColorGradeWheelEntry* entry : entries) {
++		const WheelBiasParams w = wheels_enabled ? wheel_params(*entry, frame_number) : WheelBiasParams{0.0f, 0.0f, 0.0f};
++		key.push_back(w.red_delta);
++		key.push_back(w.green_delta);
++		key.push_back(w.blue_delta);
++	}
++	const float mix_value = value(mix, 0.0f, 1.0f);
++	const bool curves_on = curve_all.enabled.GetValue(frame_number) >= 0.5 || curve_red.enabled.GetValue(frame_number) >= 0.5 ||
++		curve_green.enabled.GetValue(frame_number) >= 0.5 || curve_blue.enabled.GetValue(frame_number) >= 0.5;
++	bool neutral = true;
++	for (size_t i = 0; i < key.size(); ++i) {
++		const float rest = (i == 6) ? 1.0f : 0.0f;
++		if (std::abs(key[i] - rest) > 1e-5f) {
++			neutral = false;
++			break;
++		}
++	}
++
++	if ((neutral && !curves_on) || mix_value <= 0.0f) {
+ 		if (!lut_path.empty() && lut_intensity.GetValue(frame_number) > 0.0) {
+ 			sync_lut_effect();
+ 			return lut_effect.GetFrame(frame, frame_number);
+ 		}
+ 		return frame;
+ 	}
+-	const float exposure_gain = std::pow(2.0f, exposure_value);
+-	const float contrast_factor = std::max(0.0f, 1.0f + contrast_value);
++
++	const std::shared_ptr<const std::vector<float>> table = neutral ? nullptr : grade_cube(key);
++	const float* cube_data = table ? table->data() : nullptr;
+ 	const std::array<float, 256> curve_all_lut = build_curve_lut(curve_all, frame_number);
+ 	const std::array<float, 256> curve_red_lut = build_curve_lut(curve_red, frame_number);
+ 	const std::array<float, 256> curve_green_lut = build_curve_lut(curve_green, frame_number);
+ 	const std::array<float, 256> curve_blue_lut = build_curve_lut(curve_blue, frame_number);
+-	const WheelBiasParams global_wheel = wheels_enabled ? build_wheel_bias(wheels.global, frame_number) : WheelBiasParams{0.0f, 0.0f, 0.0f};
+-	const WheelBiasParams shadows_wheel = wheels_enabled ? build_wheel_bias(wheels.shadows, frame_number) : WheelBiasParams{0.0f, 0.0f, 0.0f};
+-	const WheelBiasParams midtones_wheel = wheels_enabled ? build_wheel_bias(wheels.midtones, frame_number) : WheelBiasParams{0.0f, 0.0f, 0.0f};
+-	const WheelBiasParams highlights_wheel = wheels_enabled ? build_wheel_bias(wheels.highlights, frame_number) : WheelBiasParams{0.0f, 0.0f, 0.0f};
+-
+-	static const std::array<float, 256> inv_alpha = [] {
+-		std::array<float, 256> lut{};
+-		lut[0] = 0.0f;
+-		for (int i = 1; i < 256; ++i)
+-			lut[i] = 255.0f / static_cast<float>(i);
+-		return lut;
+-	}();
+-
+-	const auto apply_wheel_bias = [](const WheelBiasParams& wheel, float weight, float& r, float& g, float& b) {
+-		if (std::abs(weight) <= 0.00001f)
+-			return;
+-		r += wheel.red_delta * weight;
+-		g += wheel.green_delta * weight;
+-		b += wheel.blue_delta * weight;
+-	};
++	const float inverse_mix = 1.0f - mix_value;
+ 
+ 	unsigned char* pixels = reinterpret_cast<unsigned char*>(frame_image->bits());
+ 	const int pixel_count = frame_image->width() * frame_image->height();
+@@ -286,102 +495,31 @@ std::shared_ptr<openshot::Frame> ColorGrade::GetFrame(std::shared_ptr<openshot::
+ 		const int A = pixels[idx + 3];
+ 		if (A <= 0)
+ 			continue;
+-
+-		const float alpha_percent = static_cast<float>(A) * kInv255;
+-		float R = 0.0f;
+-		float G = 0.0f;
+-		float B = 0.0f;
+-
+-		if (A == 255) {
+-			R = pixels[idx + 0] * kInv255;
+-			G = pixels[idx + 1] * kInv255;
+-			B = pixels[idx + 2] * kInv255;
+-		} else {
+-			const float inv_alpha_percent = inv_alpha[A];
+-			R = (pixels[idx + 0] * inv_alpha_percent) * kInv255;
+-			G = (pixels[idx + 1] * inv_alpha_percent) * kInv255;
+-			B = (pixels[idx + 2] * inv_alpha_percent) * kInv255;
+-		}
+-
+-		const float original_r = R;
+-		const float original_g = G;
+-		const float original_b = B;
+-
+-		// White-balance style controls.
+-		R = Clamp01(R + (temperature_value * 0.125f));
+-		B = Clamp01(B - (temperature_value * 0.125f));
+-		G = Clamp01(G - (tint_value * 0.1f));
+-		R = Clamp01(R + (tint_value * 0.05f));
+-		B = Clamp01(B + (tint_value * 0.05f));
+-
+-		// Exposure and contrast.
+-		R = Clamp01(R * exposure_gain);
+-		G = Clamp01(G * exposure_gain);
+-		B = Clamp01(B * exposure_gain);
+-
+-		R = Clamp01(((R - 0.5f) * contrast_factor) + 0.5f);
+-		G = Clamp01(((G - 0.5f) * contrast_factor) + 0.5f);
+-		B = Clamp01(((B - 0.5f) * contrast_factor) + 0.5f);
+-
+-		float luma = (0.299f * R) + (0.587f * G) + (0.114f * B);
+-		const float shadow_weight = (1.0f - luma) * (1.0f - luma);
+-		const float highlight_weight = luma * luma;
+-
+-		// Shadows/highlights recovery.
+-		const float shadow_adjust = shadows_value * shadow_weight * 0.35f;
+-		const float highlight_adjust = highlights_value * highlight_weight * 0.35f;
+-		R = Clamp01(R + shadow_adjust + highlight_adjust);
+-		G = Clamp01(G + shadow_adjust + highlight_adjust);
+-		B = Clamp01(B + shadow_adjust + highlight_adjust);
+-
+-		// Tonal wheels.
+-		luma = (0.299f * R) + (0.587f * G) + (0.114f * B);
+-		float wheel_r = R;
+-		float wheel_g = G;
+-		float wheel_b = B;
+-		if (wheels_enabled) {
+-			apply_wheel_bias(global_wheel, 1.0f, wheel_r, wheel_g, wheel_b);
+-			apply_wheel_bias(shadows_wheel, (1.0f - luma) * (1.0f - luma), wheel_r, wheel_g, wheel_b);
+-			apply_wheel_bias(midtones_wheel, smooth_midtones(luma), wheel_r, wheel_g, wheel_b);
+-			apply_wheel_bias(highlights_wheel, luma * luma, wheel_r, wheel_g, wheel_b);
++		const float unpremultiply = 1.0f / static_cast<float>(A);
++		const float original_r = clamp01(pixels[idx + 0] * unpremultiply);
++		const float original_g = clamp01(pixels[idx + 1] * unpremultiply);
++		const float original_b = clamp01(pixels[idx + 2] * unpremultiply);
++
++		float R = original_r, G = original_g, B = original_b;
++		if (cube_data)
++			sample_cube(cube_data, original_r, original_g, original_b, R, G, B);
++		if (curves_on) {
++			R = sample_curve_smooth(curve_all_lut, R);
++			G = sample_curve_smooth(curve_all_lut, G);
++			B = sample_curve_smooth(curve_all_lut, B);
++			R = sample_curve_smooth(curve_red_lut, R);
++			G = sample_curve_smooth(curve_green_lut, G);
++			B = sample_curve_smooth(curve_blue_lut, B);
+ 		}
+-		R = Clamp01(wheel_r);
+-		G = Clamp01(wheel_g);
+-		B = Clamp01(wheel_b);
+-
+-		// Saturation and vibrance.
+-		luma = (0.299f * R) + (0.587f * G) + (0.114f * B);
+-		const float max_channel = std::max(R, std::max(G, B));
+-		const float min_channel = std::min(R, std::min(G, B));
+-		const float colorfulness = max_channel - min_channel;
+-		const float vibrance_factor = 1.0f + (vibrance_value * (1.0f - colorfulness));
+-		const float sat_factor = saturation_value * std::max(0.0f, vibrance_factor);
+-		R = Clamp01(luma + ((R - luma) * sat_factor));
+-		G = Clamp01(luma + ((G - luma) * sat_factor));
+-		B = Clamp01(luma + ((B - luma) * sat_factor));
+-
+-		// Curves.
+-		R = sample_curve_lut(curve_all_lut, R);
+-		G = sample_curve_lut(curve_all_lut, G);
+-		B = sample_curve_lut(curve_all_lut, B);
+-		R = sample_curve_lut(curve_red_lut, R);
+-		G = sample_curve_lut(curve_green_lut, G);
+-		B = sample_curve_lut(curve_blue_lut, B);
+-
+-		// Mix original and graded values.
+-		R = Clamp01((original_r * inverse_mix) + (R * mix_value));
+-		G = Clamp01((original_g * inverse_mix) + (G * mix_value));
+-		B = Clamp01((original_b * inverse_mix) + (B * mix_value));
+-
+-		if (A == 255) {
+-			pixels[idx + 0] = static_cast<unsigned char>(clampByte(R * 255.0f));
+-			pixels[idx + 1] = static_cast<unsigned char>(clampByte(G * 255.0f));
+-			pixels[idx + 2] = static_cast<unsigned char>(clampByte(B * 255.0f));
+-		} else {
+-			pixels[idx + 0] = static_cast<unsigned char>(clampByte(R * 255.0f * alpha_percent));
+-			pixels[idx + 1] = static_cast<unsigned char>(clampByte(G * 255.0f * alpha_percent));
+-			pixels[idx + 2] = static_cast<unsigned char>(clampByte(B * 255.0f * alpha_percent));
++		if (inverse_mix > 0.0f) {
++			R = original_r * inverse_mix + R * mix_value;
++			G = original_g * inverse_mix + G * mix_value;
++			B = original_b * inverse_mix + B * mix_value;
+ 		}
++		const float alpha_scale = static_cast<float>(A);
++		pixels[idx + 0] = static_cast<unsigned char>(clampByte(R * alpha_scale));
++		pixels[idx + 1] = static_cast<unsigned char>(clampByte(G * alpha_scale));
++		pixels[idx + 2] = static_cast<unsigned char>(clampByte(B * alpha_scale));
+ 	}
+ 
+ 	if (!lut_path.empty() && lut_intensity.GetValue(frame_number) > 0.0) {
+diff --git a/src/effects/ColorGrade.h b/src/effects/ColorGrade.h
+index 0649ad0..9f510f4 100644
+--- a/src/effects/ColorGrade.h
++++ b/src/effects/ColorGrade.h
+@@ -24,6 +24,8 @@
+ #include <QColor>
+ 
+ #include <array>
++#include <memory>
++#include <mutex>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -77,8 +79,14 @@ namespace openshot
+ 		std::string lut_path;
+ 		bool lut_dirty;
+ 
++		/// The grade baked into a 3D table (RGB in, RGB out), rebuilt only when a control changes.
++		std::mutex cube_mutex;
++		std::vector<float> cube_key;
++		std::shared_ptr<const std::vector<float>> cube;
++
+ 		void init_effect_details();
+ 		void sync_lut_effect();
++		std::shared_ptr<const std::vector<float>> grade_cube(const std::vector<float>& key);
+ 
+ 		static float Clamp01(float value);
+ 
+-- 
+2.36.0.windows.1
+

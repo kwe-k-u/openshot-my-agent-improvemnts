@@ -1,0 +1,2495 @@
+From 1a3478142abc06aec8bccff86f9f9296e7759c47 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Sun, 1 Nov 2026 16:34:15 +0000
+Subject: [PATCH 16/35] Studio round: folders in Project Files, one Export
+ window with task progress, background Task Center, AI change history with
+ undo/revert, per-page undo option, agent page tools and Follow agent,
+ design/brand guides, angle badge fix
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/classes/agent_activity.py       | 219 +++++++++++++++++++++++
+ src/classes/brand_guide.py          |  91 ++++++++++
+ src/classes/mcp/manager.py          |  13 +-
+ src/classes/mcp/tools.py            | 170 ++++++++++++++++--
+ src/classes/task_hub.py             | 109 +++++++++++
+ src/classes/timeline.py             |   2 +-
+ src/settings/_default.project       |   2 +
+ src/settings/_default.settings      |  20 +++
+ src/windows/agent_changes.py        |  94 ++++++++++
+ src/windows/brand_guide_dialog.py   |  83 +++++++++
+ src/windows/export.py               |  68 ++++++-
+ src/windows/export_center.py        | 211 ++++++++++++++++++++++
+ src/windows/file_folders.py         | 268 ++++++++++++++++++++++++++++
+ src/windows/main_window.py          |  34 ++--
+ src/windows/models/files_model.py   |  40 ++++-
+ src/windows/preview_thread.py       |   2 +-
+ src/windows/studio_status.py        | 170 ++++++++++++++++++
+ src/windows/task_center.py          | 159 +++++++++++++++++
+ src/windows/thumbnail_editor.py     | 154 ++++++++++++++--
+ src/windows/video_templates.py      |  17 +-
+ src/windows/views/files_listview.py |   4 +
+ src/windows/views/files_treeview.py |   4 +
+ 22 files changed, 1879 insertions(+), 55 deletions(-)
+ create mode 100644 src/classes/agent_activity.py
+ create mode 100644 src/classes/brand_guide.py
+ create mode 100644 src/classes/task_hub.py
+ create mode 100644 src/windows/agent_changes.py
+ create mode 100644 src/windows/brand_guide_dialog.py
+ create mode 100644 src/windows/export_center.py
+ create mode 100644 src/windows/file_folders.py
+ create mode 100644 src/windows/studio_status.py
+ create mode 100644 src/windows/task_center.py
+
+diff --git a/src/classes/agent_activity.py b/src/classes/agent_activity.py
+new file mode 100644
+index 0000000..81a8341
+--- /dev/null
++++ b/src/classes/agent_activity.py
+@@ -0,0 +1,219 @@
++"""
++ @file
++ @brief What AI agents did, and how to take it back; and what they are doing right now (for "Follow agent")
++
++ Every tool call that changes the project or the photo editor becomes a Step holding the state from just before it:
++ the whole photo-editor design, and how long the video project's own undo list was. Reverting to a step restores
++ those, so it works the same for the user's "Undo all AI changes" and for an agent's own undo tool. Anything done
++ by hand after the step is undone with it, which the Changes window says before it asks.
++"""
++
++import itertools
++import json
++import time
++
++from qt_api import QObject, pyqtSignal
++
++from classes.logger import log
++
++TRACKED = {"edit", "import", "audio", "thumbnail", "project", "raw"}
++NOT_STEPS = {"openshot_undo", "openshot_redo", "openshot_agent_undo"}
++MAX_STEPS = 300
++_ids = itertools.count(1)
++
++
++def where_for(name, args):
++    """('video' | 'thumbnail', page number or None): the part of the editor a tool call works in."""
++    if name.startswith("openshot_thumbnail"):
++        page = args.get("page")
++        return "thumbnail", int(page) if isinstance(page, (int, float)) else None
++    if name == "openshot_ui_switch":
++        mode = args.get("mode") or "video"
++        return mode, args.get("page")
++    return "video", None
++
++
++def describe(name, args):
++    label = name.replace("openshot_", "").replace("_", " ")
++    bits = []
++    for key in ("kind", "text", "template_id", "action", "layer", "index", "page", "path", "output", "file_id"):
++        if args.get(key) not in (None, ""):
++            value = str(args[key])
++            bits.append("%s %s" % (key, value if len(value) < 28 else value[:25] + "..."))
++    return label[:1].upper() + label[1:] + (" (" + ", ".join(bits[:3]) + ")" if bits else "")
++
++
++class Step:
++    def __init__(self, agent, tool, args):
++        self.id = next(_ids)
++        self.time = time.time()
++        self.agent_id, self.agent = agent.get("id", ""), agent.get("name", "Agent")
++        self.tool = tool.name
++        self.summary = describe(tool.name, args)
++        self.mode, self.page = where_for(tool.name, args)
++        self.thumb_before = None       # (design json, page index)
++        self.video_before = None       # length of the project's undo list
++        self.reverted = False
++
++    @property
++    def where(self):
++        if self.mode == "thumbnail":
++            return "Photo editor" + (" - page %d" % self.page if self.page else "")
++        return "Video timeline"
++
++
++class AgentActivity(QObject):
++    changed = pyqtSignal()             # the step list changed
++    working = pyqtSignal(dict)         # an agent is doing something: {agent, summary, where, time}
++
++    def __init__(self, app):
++        super().__init__()
++        self.app = app
++        self.steps = []
++        self.follow = False
++        self.last = None               # the latest {agent, summary, where, time}
++
++    # ---- the editor's current state
++    def _editor(self):
++        return getattr(self.app.window, "thumbnail_editor", None)
++
++    def _video_len(self):
++        return len(self.app.updates.actionHistory)
++
++    def tracked(self, tool):
++        return tool.category in TRACKED and tool.name not in NOT_STEPS
++
++    # ---- recording
++    def begin(self, ctx, agent, tool, args):
++        info = {"agent": agent.get("name", "Agent"), "summary": describe(tool.name, args), "time": time.time(),
++                "mode": where_for(tool.name, args)[0], "page": where_for(tool.name, args)[1]}
++        info["where"] = "Photo editor" if info["mode"] == "thumbnail" else "Video timeline"
++        self.last = info
++        self.working.emit(info)
++        if not self.tracked(tool):
++            return None
++        step = Step(agent, tool, args)
++        if tool.name.startswith("openshot_thumbnail") or tool.category == "thumbnail":
++            ctx.thumbnail_editor()    # make sure there is a design to snapshot
++        editor = self._editor()
++        if editor is not None:
++            step.thumb_before = (editor._state_key(), editor.current)
++        step.video_before = self._video_len()
++        return step
++
++    def focus(self, ctx, tool, args):
++        """With Follow agent on, take the user to the part of the editor the agent is about to work in."""
++        if not self.follow:
++            return
++        mode, page = where_for(tool.name, args)
++        window = self.app.window
++        try:
++            if mode == "thumbnail":
++                editor = ctx.thumbnail_editor()
++                if getattr(window, "ui_mode", "video") != "thumbnail":
++                    window.set_ui_mode("thumbnail")
++                if page and 0 < page <= len(editor.pages):
++                    editor.goto_page(page - 1)
++            elif getattr(window, "ui_mode", "video") != "video":
++                window.set_ui_mode("video")
++        except Exception:    # pylint: disable=broad-except
++            log.warning("Follow agent could not move the view", exc_info=True)
++
++    def end(self, step, deferred=False):
++        if step is None:
++            return
++        editor = self._editor()
++        changed = deferred
++        if editor is not None and step.thumb_before is not None:
++            after = editor._state_key()
++            if after != step.thumb_before[0]:
++                changed = True
++                step.page = step.page or editor.current + 1
++                if step.mode == "video":
++                    step.mode = "thumbnail"
++            else:
++                step.thumb_before = None
++        else:
++            step.thumb_before = None
++        if self._video_len() != step.video_before:
++            changed = True
++        else:
++            step.video_before = None if not deferred else step.video_before
++        if not changed:
++            return
++        self.steps.append(step)
++        del self.steps[:-MAX_STEPS]
++        self.changed.emit()
++
++    def reset(self):
++        self.steps = []
++        self.changed.emit()
++
++    # ---- taking changes back
++    def active_steps(self):
++        return [s for s in self.steps if not s.reverted]
++
++    def revert_from(self, step_id, agent_id=None):
++        """Undo this step and every later one. Returns how many steps were taken back."""
++        index = next((i for i, s in enumerate(self.steps) if s.id == step_id), None)
++        if index is None:
++            raise ValueError("No such step")
++        chosen = [s for s in self.steps[index:] if not s.reverted]
++        if not chosen:
++            return 0
++        if agent_id is not None and any(s.agent_id != agent_id for s in chosen):
++            raise ValueError("Someone else (another agent) changed things after that step, so it cannot be undone from here. "
++                             "Ask the user to use the AI Changes window.")
++        thumb = next((s for s in chosen if s.thumb_before is not None), None)
++        video = next((s for s in chosen if s.video_before is not None), None)
++        if thumb is not None:
++            editor = self._editor()
++            if editor is not None:
++                key, page = thumb.thumb_before
++                editor._restore(key, page)
++                editor.commit()
++        if video is not None:
++            self._undo_video_to(video.video_before)
++        for s in chosen:
++            s.reverted = True
++        self.changed.emit()
++        return len(chosen)
++
++    def _undo_video_to(self, length):
++        updates = self.app.updates
++        guard = 0
++        while len(updates.actionHistory) > length and guard < 500:
++            before = len(updates.actionHistory)
++            updates.undo()
++            guard += 1
++            if len(updates.actionHistory) >= before:
++                log.warning("Agent undo stopped: the project undo list did not shrink")
++                break
++
++    def undo_last(self, agent_id=None, count=1):
++        live = self.active_steps()
++        if not live:
++            return 0
++        count = max(1, min(int(count), len(live)))
++        return self.revert_from(live[-count].id, agent_id)
++
++    def undo_all(self, agent_id=None):
++        live = self.active_steps()
++        if not live:
++            return 0
++        return self.revert_from(live[0].id, agent_id)
++
++    def as_list(self):
++        return [{"id": s.id, "agent": s.agent, "action": s.summary, "where": s.where,
++                 "time": time.strftime("%H:%M:%S", time.localtime(s.time)), "undone": s.reverted} for s in self.steps]
++
++
++_activity = None
++
++
++def get_activity(app=None):
++    global _activity
++    if _activity is None:
++        from classes.app import get_app
++        _activity = AgentActivity(app or get_app())
++    return _activity
+diff --git a/src/classes/brand_guide.py b/src/classes/brand_guide.py
+new file mode 100644
+index 0000000..47ce6cc
+--- /dev/null
++++ b/src/classes/brand_guide.py
+@@ -0,0 +1,91 @@
++"""
++ @file
++ @brief Design / brand guides: the user describes what a project (or a template) should look like, and agents read it
++
++ A project guide is saved inside the project file. Template guides are kept in the user's folder, keyed by template
++ id, so they work for built-in and custom templates, video and photo alike, and are not lost when a project is
++ replaced. A guide is a handful of free-text fields; empty ones are left out when an agent reads it.
++"""
++
++import json
++import os
++
++from classes import info
++
++FIELDS = [
++    ("overview", "What this is for", "Describe the project in detail: the audience, the goal, the feeling it should give, and what the finished video or pictures should look like."),
++    ("colors", "Colours", "Brand colours with hex codes and how to use them, e.g. #FF5A1F for highlights, dark #101820 backgrounds, never pure white text."),
++    ("fonts", "Fonts and text", "Fonts, sizes, where text goes, capital letters, how long a title may be, caption style."),
++    ("style", "Style and mood", "Look and feel: bright or moody, clean or busy, effects and transitions to use, pacing and cut length, music feel."),
++    ("layout", "Layout and framing", "Safe zones, where the logo goes, aspect ratio, how much empty space, how photos are cropped."),
++    ("dos", "Always do", "Rules that must be followed."),
++    ("donts", "Never do", "Things to avoid."),
++    ("notes", "Anything else", "Extra instructions for whoever edits this: people, names, spellings, links, reference examples."),
++]
++FIELD_IDS = [f[0] for f in FIELDS]
++TEMPLATE_FILE = os.path.join(info.USER_PATH, "template_guides.json")
++
++
++def clean(guide):
++    """Keep only the known fields, as stripped text."""
++    return {key: str(guide.get(key, "")).strip() for key in FIELD_IDS if str(guide.get(key, "")).strip()}
++
++
++def is_empty(guide):
++    return not clean(guide or {})
++
++
++# ---- project (inside the .osp)
++def project_guide(app):
++    value = app.project.get("brand_guide")
++    return clean(value) if isinstance(value, dict) else {}
++
++
++def set_project_guide(app, guide):
++    app.updates.update(["brand_guide"], clean(guide))
++
++
++# ---- templates (user folder)
++def _read():
++    try:
++        with open(TEMPLATE_FILE, encoding="utf-8") as handle:
++            data = json.load(handle)
++        return data if isinstance(data, dict) else {}
++    except (OSError, ValueError):
++        return {}
++
++
++def template_guides():
++    return _read()
++
++
++def template_guide(template_id):
++    return clean(_read().get(template_id, {}))
++
++
++def set_template_guide(template_id, guide, name=""):
++    data = _read()
++    guide = clean(guide)
++    if guide:
++        data[template_id] = dict(guide, _name=name or data.get(template_id, {}).get("_name", template_id))
++    else:
++        data.pop(template_id, None)
++    os.makedirs(os.path.dirname(TEMPLATE_FILE), exist_ok=True)
++    temp = TEMPLATE_FILE + ".tmp"
++    with open(temp, "w", encoding="utf-8") as handle:
++        json.dump(data, handle, indent=1)
++    os.replace(temp, TEMPLATE_FILE)
++
++
++def for_agent(app, scope="all"):
++    """What an agent should read before editing."""
++    result = {"how_to_use": "Follow these instructions when you edit. Project rules come first; a template's guide applies "
++                            "whenever you use that template. Say so if a request conflicts with the guide."}
++    if scope in ("all", "project"):
++        guide = project_guide(app)
++        result["project"] = guide or None
++    if scope in ("all", "template"):
++        result["templates"] = [
++            {"template_id": key, "name": value.get("_name", key), "guide": clean(value)}
++            for key, value in template_guides().items() if clean(value)]
++    return result
+diff --git a/src/classes/mcp/manager.py b/src/classes/mcp/manager.py
+index 52ea3d2..bacf63b 100644
+--- a/src/classes/mcp/manager.py
++++ b/src/classes/mcp/manager.py
+@@ -124,10 +124,21 @@ class Gateway:
+                 return self._deny(agent, name, args, "Path not allowed (%s): %s" % (where, path))
+         ask = sorted(c for c, m in modes.items() if m == "ask")
+ 
++        activity = self.ctx.activity
++
+         def run_here():
+             if ask and not self.approve(agent, tool, args, ask):
+                 return ("denied", None)
+-            return ("ok", tool.handler(self.ctx, args))
++            step = activity.begin(self.ctx, agent, tool, args)
++            activity.focus(self.ctx, tool, args)
++            call_args = dict(args, _agent_id=agent.get("id", "")) if name == "openshot_agent_undo" else args
++            try:
++                result = tool.handler(self.ctx, call_args)
++            except BaseException:
++                activity.end(step)
++                raise
++            activity.end(step, isinstance(result, Deferred))
++            return ("ok", result)
+ 
+         try:
+             state, data = self.bridge.call(run_here)
+diff --git a/src/classes/mcp/tools.py b/src/classes/mcp/tools.py
+index 3422a99..889c82c 100644
+--- a/src/classes/mcp/tools.py
++++ b/src/classes/mcp/tools.py
+@@ -7,6 +7,7 @@
+ """
+ 
+ import base64
++import contextlib
+ import copy
+ import json
+ import os
+@@ -101,6 +102,33 @@ class Context:
+             window.set_ui_mode(previous)
+         return window.thumbnail_editor
+ 
++    @property
++    def activity(self):
++        from classes.agent_activity import get_activity
++        return get_activity(self.app)
++
++
++@contextlib.contextmanager
++def on_page(ctx, args):
++    """The photo editor with the page the agent asked for (1-based `page`) showing. When nobody is following the
++    agent, the page the user was on is put back afterwards."""
++    editor = ctx.thumbnail_editor()
++    page = args.get("page")
++    previous, count = editor.current, len(editor.pages)
++    if page is not None:
++        number = int(page) - 1
++        if not 0 <= number < count:
++            raise ToolError("page must be between 1 and %d" % count)
++        if number != editor.current:
++            editor.goto_page(number)
++    try:
++        yield editor
++    finally:
++        if page is not None and not ctx.activity.follow and editor.current != previous \
++                and len(editor.pages) == count and previous < count:
++            editor.snapshot_page()
++            editor.goto_page(previous)
++
+ 
+ # ---------------------------------------------------------------- observe
+ def project_info(ctx, args):
+@@ -108,6 +136,9 @@ def project_info(ctx, args):
+     info = dict(reply.get("data") or reply)
+     info["revision"] = reply.get("revision")
+     info["ui_mode"] = getattr(ctx.window, "ui_mode", "video")
++    from classes import brand_guide
++    if brand_guide.project_guide(ctx.app) or brand_guide.template_guides():
++        info["brand_guide"] = "The user wrote a design / brand guide. Read it with openshot_brand_guide before editing and follow it."
+     try:
+         info["playhead_seconds"] = round(max(0, ctx.window.preview_thread.current_frame - 1) / ctx.fps, 3)
+     except Exception:    # pylint: disable=broad-except
+@@ -349,22 +380,28 @@ def thumbnail_get(ctx, args):
+         pages.append({"background": page["bg"], "items": [
+             {k: v for k, v in item.items() if k in ("kind", "name", "x", "y", "w", "h", "rot", "opacity", "text", "key", "color", "size")}
+             for item in page["items"]]})
+-    return {"width": editor.width_px, "height": editor.height_px, "current_page": editor.current, "pages": pages}
++    return {"width": editor.width_px, "height": editor.height_px, "current_page": editor.current + 1,
++            "page_count": len(pages), "pages": pages, "note": "page numbers start at 1; pass page to the other thumbnail tools"}
+ 
+ 
+ def thumbnail_set_canvas(ctx, args):
+-    ctx.thumbnail_editor().set_canvas_size(int(args["width"]), int(args["height"]))
++    with on_page(ctx, args) as editor:
++        editor.set_canvas_size(int(args["width"]), int(args["height"]))
+     return {"width": int(args["width"]), "height": int(args["height"])}
+ 
+ 
+ def thumbnail_apply_template(ctx, args):
+-    editor = ctx.thumbnail_editor()
+-    editor.apply_canvas_template(args["template_id"])
++    with on_page(ctx, args) as editor:
++        editor.apply_canvas_template(args["template_id"])
+     return thumbnail_get(ctx, {})
+ 
+ 
+ def thumbnail_add(ctx, args):
+-    editor = ctx.thumbnail_editor()
++    with on_page(ctx, args) as editor:
++        return _thumbnail_add(editor, args)
++
++
++def _thumbnail_add(editor, args):
+     kind = args["kind"]
+     if kind == "text":
+         if args.get("style_id"):
+@@ -409,7 +446,11 @@ def _place(item, args):
+ 
+ 
+ def thumbnail_update(ctx, args):
+-    editor = ctx.thumbnail_editor()
++    with on_page(ctx, args) as editor:
++        return _thumbnail_update(editor, args)
++
++
++def _thumbnail_update(editor, args):
+     items = editor.scene.content_items()
+     index = int(args["index"])
+     if not 0 <= index < len(items):
+@@ -430,8 +471,12 @@ def thumbnail_update(ctx, args):
+ 
+ def thumbnail_export(ctx, args):
+     from windows.thumbnail_editor import render_scene
+-    editor = ctx.thumbnail_editor()
+-    editor.snapshot_page()
++    with on_page(ctx, args) as editor:
++        editor.snapshot_page()
++        return _thumbnail_export(editor, args, render_scene)
++
++
++def _thumbnail_export(editor, args, render_scene):
+     path = args["path"]
+     if not path.lower().endswith((".png", ".jpg", ".jpeg")):
+         raise ToolError("path must end in .png or .jpg")
+@@ -442,9 +487,13 @@ def thumbnail_export(ctx, args):
+ 
+ 
+ def thumbnail_preview(ctx, args):
++    with on_page(ctx, args) as editor:
++        return _thumbnail_preview(editor, args)
++
++
++def _thumbnail_preview(editor, args):
+     from qt_api import QtCore
+     from windows.thumbnail_editor import render_scene
+-    editor = ctx.thumbnail_editor()
+     editor.snapshot_page()
+     width = max(200, min(1000, int(args.get("max_width") or 540)))
+     image = render_scene(editor.scene, width / float(editor.width_px))
+@@ -454,6 +503,85 @@ def thumbnail_preview(ctx, args):
+     return Image(bytes(buffer.data()), "Thumbnail page %d" % (editor.current + 1))
+ 
+ 
++def thumbnail_page(ctx, args):
++    action = args["action"]
++    with on_page(ctx, args) as editor:
++        if action == "add":
++            editor.add_page()
++        elif action == "duplicate":
++            editor.duplicate_page()
++        elif action == "delete":
++            if len(editor.pages) == 1:
++                raise ToolError("A design needs at least one page.")
++            editor.delete_page()
++        elif action == "background":
++            if not args.get("color"):
++                raise ToolError("color is required, e.g. #101820")
++            editor.scene.set_background(args["color"])
++            editor._changed(True)
++        else:
++            raise ToolError("action must be add, duplicate, delete or background")
++        editor.snapshot_page()
++        return {"pages": len(editor.pages), "current_page": editor.current + 1}
++
++
++def ui_state(ctx, args):
++    window = ctx.window
++    editor = window.thumbnail_editor
++    state = {"mode": getattr(window, "ui_mode", "video"), "follow_agent": ctx.activity.follow}
++    if editor is not None:
++        editor.snapshot_page()
++        state["thumbnail"] = {"open": True, "current_page": editor.current + 1, "pages": [
++            {"page": i + 1, "items": len(p["items"]), "background": p["bg"]} for i, p in enumerate(editor.pages)]}
++    else:
++        state["thumbnail"] = {"open": False}
++    return state
++
++
++def ui_switch(ctx, args):
++    window = ctx.window
++    mode = args.get("mode")
++    if mode not in (None, "video", "thumbnail"):
++        raise ToolError("mode must be video or thumbnail")
++    if mode == "thumbnail" or (mode is None and args.get("page") is not None):
++        ctx.thumbnail_editor()
++        if getattr(window, "ui_mode", "video") != "thumbnail":
++            window.set_ui_mode("thumbnail")
++        if args.get("page") is not None:
++            editor = window.thumbnail_editor
++            number = int(args["page"]) - 1
++            if not 0 <= number < len(editor.pages):
++                raise ToolError("page must be between 1 and %d" % len(editor.pages))
++            editor.goto_page(number)
++    elif mode == "video" and getattr(window, "ui_mode", "video") != "video":
++        window.set_ui_mode("video")
++    return ui_state(ctx, {})
++
++
++def agent_history(ctx, args):
++    return {"steps": ctx.activity.as_list()}
++
++
++def agent_undo(ctx, args):
++    activity = ctx.activity
++    agent_id = args["_agent_id"]
++    try:
++        if args.get("all"):
++            count = activity.undo_all(agent_id)
++        elif args.get("to_step") is not None:
++            count = activity.revert_from(int(args["to_step"]), agent_id)
++        else:
++            count = activity.undo_last(agent_id, int(args.get("steps") or 1))
++    except ValueError as ex:
++        raise ToolError(str(ex))
++    return {"undone": count, "remaining": len(activity.active_steps())}
++
++
++def brand_guide_get(ctx, args):
++    from classes import brand_guide
++    return brand_guide.for_agent(ctx.app, args.get("scope") or "all")
++
++
+ # ---------------------------------------------------------------- raw command
+ def raw_command(ctx, args):
+     return ctx.command(args["method"], args.get("params") or {})
+@@ -520,18 +648,30 @@ def build_tools():
+     add("openshot_duck_music", "audio", "Lower the music track while the voice (the chosen audio) is speaking.",
+         S(dict(src, music_layer=INT, level_percent=INT), ["music_layer"]), duck_music)
+ 
++    add("openshot_ui_state", "observe", "Which parts of the editor are open: the mode showing (video or thumbnail), the photo editor's pages and "
++        "whether the user is following you.", S(), ui_state)
++    add("openshot_ui_switch", "observe", "Move the editor to the video timeline or to a page of the photo editor so the user can see it (pages start at 1). "
++        "You do not need to switch to edit a page: the thumbnail tools take a page argument.", S({"mode": STR, "page": INT}), ui_switch)
++    add("openshot_brand_guide", "observe", "The design / brand guide the user wrote for this project and its template: what the video or pictures should look like. "
++        "Read it before you edit and follow it. scope: all, project or template.", S({"scope": STR}), brand_guide_get)
++    add("openshot_agent_history", "observe", "What AI agents changed, in order, with step numbers (see openshot_agent_undo).", S(), agent_history)
++    add("openshot_agent_undo", "observe", "Take back your own recent changes: steps=N (default 1), to_step=<id> (undo that step and everything after it) or all=true. "
++        "It only undoes AI changes, and refuses if someone else changed things after.",
++        S({"steps": INT, "to_step": INT, "all": BOOL}), agent_undo)
++    add("openshot_thumbnail_page", "thumbnail", "Add, duplicate or delete a page of the photo editor, or set a page background colour.",
++        S({"action": STR, "page": INT, "color": STR}, ["action"]), thumbnail_page)
+     add("openshot_thumbnail_get", "observe", "The current thumbnail design: canvas size, pages and items with numbers for updating.", S(), thumbnail_get)
+-    add("openshot_thumbnail_preview", "observe", "The current thumbnail page as a picture.", S({"max_width": INT}), thumbnail_preview)
++    add("openshot_thumbnail_preview", "observe", "The current thumbnail page as a picture.", S({"max_width": INT, "page": INT}), thumbnail_preview)
+     add("openshot_thumbnail_set_canvas", "thumbnail", "Set the thumbnail canvas size in pixels (e.g. 1080x1920 for TikTok).",
+-        S({"width": INT, "height": INT}, ["width", "height"]), thumbnail_set_canvas)
+-    add("openshot_thumbnail_apply_template", "thumbnail", "Apply a thumbnail template to the current page.", S({"template_id": STR}, ["template_id"]), thumbnail_apply_template)
++        S({"width": INT, "height": INT, "page": INT}, ["width", "height"]), thumbnail_set_canvas)
++    add("openshot_thumbnail_apply_template", "thumbnail", "Apply a thumbnail template to the current page.", S({"template_id": STR, "page": INT}, ["template_id"]), thumbnail_apply_template)
+     add("openshot_thumbnail_add", "thumbnail", "Add text, a shape or a photo to the thumbnail page. photo needs a path in the allowed folders.",
+         S({"kind": STR, "text": STR, "style_id": STR, "size": INT, "path": STR, "x": NUM, "y": NUM, "width": NUM, "height": NUM,
+-           "rotation": NUM, "opacity": NUM, "color": STR, "radius": INT, "ellipse": BOOL, "arrow": BOOL}, ["kind"]),
++           "rotation": NUM, "opacity": NUM, "color": STR, "radius": INT, "ellipse": BOOL, "arrow": BOOL, "page": INT}, ["kind"]),
+         thumbnail_add, paths=lambda a: [a["path"]] if a.get("path") else [])
+     add("openshot_thumbnail_update", "thumbnail", "Change or delete an item (index from openshot_thumbnail_get).",
+         S({"index": INT, "text": STR, "x": NUM, "y": NUM, "width": NUM, "height": NUM, "rotation": NUM, "opacity": NUM,
+-           "color": STR, "delete": BOOL}, ["index"]), thumbnail_update)
++           "color": STR, "delete": BOOL, "page": INT}, ["index"]), thumbnail_update)
+ 
+     add("openshot_export_video", "export", "Export the project to a video file (output in an allowed folder). Use wait=true to wait for it to finish.",
+         S({"output": STR, "preset": STR, "profile": STR, "quality": STR, "start_frame": INT, "end_frame": INT, "wait": BOOL}, ["output"]),
+@@ -539,7 +679,7 @@ def build_tools():
+     add("openshot_save_project", "export", "Save the project as an .osp file in an allowed folder.",
+         S({"path": STR, "overwrite": BOOL}, ["path"]), _passthrough("project.save", {}), paths=lambda a: [a.get("path", "")])
+     add("openshot_thumbnail_export", "export", "Save the current thumbnail page as a .png or .jpg in an allowed folder.",
+-        S({"path": STR, "overwrite": BOOL}, ["path"]), thumbnail_export, paths=lambda a: [a.get("path", "")])
++        S({"path": STR, "overwrite": BOOL, "page": INT}, ["path"]), thumbnail_export, paths=lambda a: [a.get("path", "")])
+ 
+     add("openshot_command", "raw", "Run any editor command by name (see openshot_list_commands). Each command still needs its own permission.",
+         S({"method": STR, "params": {"type": "object"}}, ["method"]), raw_command, paths=raw_paths, needs=raw_needs)
+diff --git a/src/classes/task_hub.py b/src/classes/task_hub.py
+new file mode 100644
+index 0000000..7c76ff4
+--- /dev/null
++++ b/src/classes/task_hub.py
+@@ -0,0 +1,109 @@
++"""
++ @file
++ @brief Background tasks: one list for exports, LocalSend transfers and anything else that takes a while
++
++ Producers (the export dialog, the picture exporter, LocalSend) register a Task and update it as they go; the Task
++ Center window and the status bar read the list. A task can carry an "open" callback (bring its dialog back) and a
++ "cancel" callback. Everything here is plain Python plus one QObject for the change signal, and is only touched
++ from the UI thread.
++"""
++
++import itertools
++import time
++
++from qt_api import QObject, pyqtSignal
++
++KINDS = {"video": "Video export", "pictures": "Picture export", "send": "Sending", "receive": "Receiving", "other": "Task"}
++ACTIVE = ("queued", "running")
++_ids = itertools.count(1)
++
++
++class Task:
++    def __init__(self, kind, title, key=None, on_open=None, on_cancel=None):
++        self.id = next(_ids)
++        self.kind, self.title, self.key = kind, title, key
++        self.on_open, self.on_cancel = on_open, on_cancel
++        self.state = "queued"          # queued, running, done, failed or cancelled
++        self.progress = -1.0           # 0..1, or -1 while unknown
++        self.detail = ""
++        self.path = ""                 # the finished file or folder, when there is one
++        self.started = time.time()
++        self.ended = None
++
++    @property
++    def active(self):
++        return self.state in ACTIVE
++
++    @property
++    def kind_name(self):
++        return KINDS.get(self.kind, KINDS["other"])
++
++    def percent(self):
++        return int(round(self.progress * 100)) if self.progress >= 0 else -1
++
++
++class TaskHub(QObject):
++    changed = pyqtSignal(object)       # a task was added or changed (None: the list was cleaned up)
++
++    def __init__(self):
++        super().__init__()
++        self.tasks = []                # oldest first
++        self._by_key = {}
++
++    def add(self, kind, title, key=None, on_open=None, on_cancel=None):
++        task = Task(kind, title, key, on_open, on_cancel)
++        self.tasks.append(task)
++        if key is not None:
++            self._by_key[(kind, key)] = task
++        del self.tasks[:-60]
++        self.changed.emit(task)
++        return task
++
++    def find(self, kind, key):
++        return self._by_key.get((kind, key))
++
++    def update(self, task, state=None, progress=None, detail=None, path=None, title=None):
++        if state is not None:
++            task.state = state
++            if state not in ACTIVE:
++                task.ended = time.time()
++                if state == "done":
++                    task.progress = 1.0
++        if progress is not None:
++            task.progress = max(-1.0, min(1.0, progress))
++        if detail is not None:
++            task.detail = detail
++        if path is not None:
++            task.path = path
++        if title is not None:
++            task.title = title
++        self.changed.emit(task)
++
++    def active(self):
++        return [t for t in self.tasks if t.active]
++
++    def clear_finished(self):
++        self.tasks = [t for t in self.tasks if t.active]
++        self._by_key = {k: t for k, t in self._by_key.items() if t in self.tasks}
++        self.changed.emit(None)
++
++    def summary(self):
++        """(text, progress 0..1 or -1) for the status bar button."""
++        running = self.active()
++        if not running:
++            return "Tasks", -1.0
++        known = [t.progress for t in running if t.progress >= 0]
++        average = sum(known) / len(known) if known else -1.0
++        text = "%d running" % len(running) if len(running) > 1 else "%s %s" % (
++            running[0].kind_name, "%d%%" % running[0].percent() if running[0].progress >= 0 else "...")
++        return text, average
++
++
++_hub = None
++
++
++def get_hub():
++    global _hub
++    if _hub is None:
++        _hub = TaskHub()
++    return _hub
+diff --git a/src/classes/timeline.py b/src/classes/timeline.py
+index 6e13671..81ad382 100644
+--- a/src/classes/timeline.py
++++ b/src/classes/timeline.py
+@@ -76,7 +76,7 @@ class TimelineSync(UpdateInterface):
+         # Ignore changes that don't affect libopenshot
+         if action and len(action.key) >= 1 and action.key[0].lower() in [
+                 "auto_optimize", "files", "history", "markers", "layers", "scale",
+-                "profile", "profile_settings", "export_settings", "settings"]:
++                "profile", "profile_settings", "export_settings", "settings", "brand_guide", "file_folders"]:
+             return
+ 
+         # Enter edit mode for property updates — disable caching until the user seeks or plays.
+diff --git a/src/settings/_default.project b/src/settings/_default.project
+index 5ca4acf..79b4154 100644
+--- a/src/settings/_default.project
++++ b/src/settings/_default.project
+@@ -29,6 +29,8 @@
+   "profile_settings": {},
+   "profile": "HD 720p 30 fps",
+   "export_settings": null,
++  "brand_guide": {},
++  "file_folders": [],
+   "layers": [
+     {
+       "id": "L1",
+diff --git a/src/settings/_default.settings b/src/settings/_default.settings
+index 1db9638..06a9fa7 100644
+--- a/src/settings/_default.settings
++++ b/src/settings/_default.settings
+@@ -1829,6 +1829,26 @@
+     "value": "Ctrl+Return | Ctrl+Enter",
+     "type": "text"
+   },
++  {
++    "category": "General",
++    "title": "Photo editor undo / redo",
++    "restart": false,
++    "setting": "thumbnail-undo-scope",
++    "value": "global",
++    "type": "dropdown",
++    "values": [
++      {"value": "global", "name": "One list for the whole design"},
++      {"value": "page", "name": "Separate list for each page"}
++    ]
++  },
++  {
++    "category": "General",
++    "title": "Show agent activity in the status bar",
++    "restart": false,
++    "setting": "agent-status-bar",
++    "value": true,
++    "type": "bool"
++  },
+   {
+     "category": "General",
+     "title": "Timeline keyboard version",
+diff --git a/src/windows/agent_changes.py b/src/windows/agent_changes.py
+new file mode 100644
+index 0000000..3219bcf
+--- /dev/null
++++ b/src/windows/agent_changes.py
+@@ -0,0 +1,94 @@
++"""
++ @file
++ @brief "AI Changes": everything AI agents changed, with undo for one step, the last step, or all of it
++"""
++
++from qt_api import QtCore, QtGui, QtWidgets
++
++from classes.agent_activity import get_activity
++
++Qt = QtCore.Qt
++
++
++class AgentChangesDialog(QtWidgets.QDialog):
++    def __init__(self, window):
++        super().__init__(window)
++        self.window_ref = window
++        self.activity = get_activity()
++        self.setWindowTitle("AI changes")
++        self.setModal(False)
++        self.resize(640, 500)
++        col = QtWidgets.QVBoxLayout(self)
++        note = QtWidgets.QLabel("Every change an AI agent made, newest first. Pick a step and choose \"Go back to before this step\" "
++                                "to undo it and everything after it. Changes you made by hand after that step are undone too.")
++        note.setWordWrap(True)
++        note.setStyleSheet("color: gray;")
++        col.addWidget(note)
++        self.list = QtWidgets.QListWidget()
++        self.list.itemSelectionChanged.connect(self._sync_buttons)
++        col.addWidget(self.list, 1)
++        row = QtWidgets.QHBoxLayout()
++        self.to_step = QtWidgets.QPushButton("Go back to before this step")
++        self.to_step.clicked.connect(self.revert_selected)
++        self.last = QtWidgets.QPushButton("Undo last AI change")
++        self.last.clicked.connect(self.undo_last)
++        self.all = QtWidgets.QPushButton("Undo all AI changes")
++        self.all.clicked.connect(self.undo_all)
++        close = QtWidgets.QPushButton("Close")
++        close.clicked.connect(self.hide)
++        for widget in (self.to_step, self.last, self.all):
++            row.addWidget(widget)
++        row.addStretch(1)
++        row.addWidget(close)
++        col.addLayout(row)
++        self.activity.changed.connect(self.refresh)
++        self.refresh()
++
++    def refresh(self):
++        self.list.clear()
++        for step in reversed(self.activity.steps):
++            stamp = QtCore.QDateTime.fromSecsSinceEpoch(int(step.time)).toString("HH:mm:ss")
++            text = "#%d  %s   %s  -  %s   [%s]" % (step.id, stamp, step.agent, step.summary, step.where)
++            item = QtWidgets.QListWidgetItem(text + ("   (undone)" if step.reverted else ""))
++            item.setData(Qt.UserRole, step.id)
++            if step.reverted:
++                font = item.font()
++                font.setStrikeOut(True)
++                item.setFont(font)
++                item.setForeground(QtGui.QBrush(QtGui.QColor("#8a8f98")))
++            self.list.addItem(item)
++        self._sync_buttons()
++
++    def _sync_buttons(self):
++        live = bool(self.activity.active_steps())
++        picked = self.list.currentItem()
++        step_id = picked.data(Qt.UserRole) if picked is not None else None
++        pending = any(s.id == step_id and not s.reverted for s in self.activity.steps)
++        self.to_step.setEnabled(pending)
++        self.last.setEnabled(live)
++        self.all.setEnabled(live)
++
++    def _confirm(self, text):
++        return QtWidgets.QMessageBox.question(self, "Undo AI changes", text) == QtWidgets.QMessageBox.Yes
++
++    def _done(self, count):
++        self.window_ref.statusBar.showMessage("Undid %d AI change%s." % (count, "" if count == 1 else "s"), 6000)
++
++    def revert_selected(self):
++        item = self.list.currentItem()
++        if item is None:
++            return
++        step_id = item.data(Qt.UserRole)
++        later = sum(1 for s in self.activity.steps if s.id >= step_id and not s.reverted)
++        if self._confirm("Go back to before step #%d? This undoes %d AI change%s, and anything you changed by hand since."
++                         % (step_id, later, "" if later == 1 else "s")):
++            self._done(self.activity.revert_from(step_id))
++
++    def undo_last(self):
++        if self._confirm("Undo the last AI change?"):
++            self._done(self.activity.undo_last())
++
++    def undo_all(self):
++        count = len(self.activity.active_steps())
++        if self._confirm("Undo all %d AI change%s? Anything you changed by hand since the first one is undone too." % (count, "" if count == 1 else "s")):
++            self._done(self.activity.undo_all())
+diff --git a/src/windows/brand_guide_dialog.py b/src/windows/brand_guide_dialog.py
+new file mode 100644
+index 0000000..b175098
+--- /dev/null
++++ b/src/windows/brand_guide_dialog.py
+@@ -0,0 +1,83 @@
++"""
++ @file
++ @brief The Design / Brand Guide window: describe what a project or template should look like, for you and for AI agents
++"""
++
++from qt_api import QtCore, QtWidgets
++
++from classes import brand_guide
++
++Qt = QtCore.Qt
++
++
++class BrandGuideDialog(QtWidgets.QDialog):
++    def __init__(self, title, guide, parent=None, intro=""):
++        super().__init__(parent)
++        self.setWindowTitle(title)
++        self.resize(640, 720)
++        col = QtWidgets.QVBoxLayout(self)
++        note = QtWidgets.QLabel(intro or "Describe in as much detail as you like what you are looking for. "
++                                "AI agents read this before they edit, and follow it.")
++        note.setWordWrap(True)
++        note.setStyleSheet("color: gray;")
++        col.addWidget(note)
++        scroll = QtWidgets.QScrollArea()
++        scroll.setWidgetResizable(True)
++        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
++        body = QtWidgets.QWidget()
++        form = QtWidgets.QVBoxLayout(body)
++        self.edits = {}
++        for key, label, hint in brand_guide.FIELDS:
++            caption = QtWidgets.QLabel(label)
++            caption.setStyleSheet("font-weight: bold;")
++            edit = QtWidgets.QPlainTextEdit()
++            edit.setPlaceholderText(hint)
++            edit.setPlainText((guide or {}).get(key, ""))
++            edit.setMinimumHeight(110 if key == "overview" else 64)
++            edit.setTabChangesFocus(True)
++            self.edits[key] = edit
++            form.addWidget(caption)
++            form.addWidget(edit)
++        scroll.setWidget(body)
++        col.addWidget(scroll, 1)
++        row = QtWidgets.QHBoxLayout()
++        clear = QtWidgets.QPushButton("Clear all")
++        clear.clicked.connect(lambda: [e.clear() for e in self.edits.values()])
++        save = QtWidgets.QPushButton("Save")
++        save.setObjectName("acceptButton")
++        save.setDefault(True)
++        save.clicked.connect(self.accept)
++        cancel = QtWidgets.QPushButton("Cancel")
++        cancel.clicked.connect(self.reject)
++        row.addWidget(clear)
++        row.addStretch(1)
++        row.addWidget(cancel)
++        row.addWidget(save)
++        col.addLayout(row)
++
++    def guide(self):
++        return brand_guide.clean({key: edit.toPlainText() for key, edit in self.edits.items()})
++
++
++def edit_project_guide(window):
++    from classes.app import get_app
++    app = get_app()
++    dialog = BrandGuideDialog("Design / brand guide - this project", brand_guide.project_guide(app), window,
++                              "Saved with the project. Describe in detail what you are looking for in this project so "
++                              "an AI agent knows exactly how to edit the videos and pictures.")
++    if dialog.exec_() == QtWidgets.QDialog.Accepted:
++        brand_guide.set_project_guide(app, dialog.guide())
++        try:
++            window.statusBar.showMessage("Brand guide saved with the project.", 4000)
++        except Exception:    # pylint: disable=broad-except
++            pass
++
++
++def edit_template_guide(parent, template_id, name):
++    dialog = BrandGuideDialog("Design / brand guide - %s" % name, brand_guide.template_guide(template_id), parent,
++                              "Kept for this template (in your user folder, so it is not lost between projects). "
++                              "Agents follow it whenever they use the template.")
++    if dialog.exec_() == QtWidgets.QDialog.Accepted:
++        brand_guide.set_template_guide(template_id, dialog.guide(), name)
++        return True
++    return False
+diff --git a/src/windows/export.py b/src/windows/export.py
+index 3e064ac..ef81a5d 100644
+--- a/src/windows/export.py
++++ b/src/windows/export.py
+@@ -106,7 +106,18 @@ class Export(QDialog):
+         self.buttonBox.addButton(self.export_button, QDialogButtonBox.AcceptRole)
+         self.buttonBox.addButton(self.cancel_button, QDialogButtonBox.RejectRole)
+         self.close_button.setVisible(False)
++        self.background_button = QPushButton(_('Run in background'))
++        self.background_button.setToolTip(_('Hide this window and keep exporting. Open it again from the Tasks button in the status bar.'))
++        self.background_button.clicked.connect(self.run_in_background)
++        self.buttonBox.addButton(self.background_button, QDialogButtonBox.ActionRole)
++        self.background_button.setVisible(False)
+         self.exporting = False
++        self.backgrounded = False
++        self.task = None
++        self._last_error = None
++        self.ExportStarted.connect(self._task_started)
++        self.ExportFrame.connect(self._task_progress)
++        self.ExportEnded.connect(self._task_ended)
+         # Created when an export ends, as a third tab (success summary or error)
+         self.result_tab = None
+         self.export_elapsed = None
+@@ -372,6 +383,53 @@ class Export(QDialog):
+         self.progressExportVideo.setFormat(percentage_string)
+         self.setWindowTitle("%s %s" % (percentage_string, title_message))
+ 
++    def run_in_background(self):
++        self.backgrounded = True
++        (self.host if getattr(self, "host", None) is not None else self).hide()
++        try:
++            get_app().window.statusBar.showMessage(get_app()._tr("Exporting in the background - open the Tasks button to see it"), 6000)
++        except Exception:    # pylint: disable=broad-except
++            pass
++
++    def _task_started(self, path, start_frame, end_frame):
++        from classes.task_hub import get_hub
++        self.task = get_hub().add("video", "Exporting " + os.path.basename(path), on_open=self.bring_back,
++                                  on_cancel=self.cancel_export)
++        get_hub().update(self.task, state="running", progress=0.0, path=path)
++        self.background_button.setVisible(True)
++
++    def _task_progress(self, title_message, start_frame, end_frame, current_frame, _format):
++        if self.task is not None and end_frame > start_frame:
++            from classes.task_hub import get_hub
++            get_hub().update(self.task, progress=(current_frame - start_frame) / float(end_frame - start_frame),
++                             detail=title_message.strip())
++
++    def _task_ended(self, path):
++        self.background_button.setVisible(False)
++        if self.task is None:
++            return
++        from classes.task_hub import get_hub
++        if self._last_error:
++            get_hub().update(self.task, state="failed", detail=str(self._last_error))
++        elif not self.exporting:
++            get_hub().update(self.task, state="cancelled", detail="Cancelled")
++        else:
++            get_hub().update(self.task, state="done", detail="Finished", path=path)
++
++    def bring_back(self):
++        self.backgrounded = False
++        host = getattr(self, "host", None)
++        if host is not None:
++            host.show_tab("video")
++            return
++        self.show()
++        self.raise_()
++        self.activateWindow()
++
++    def cancel_export(self):
++        """Stop a running export (from the Task Center): the frame loop sees the flag and winds up."""
++        self.exporting = False
++
+     def updateChannels(self, *_args):
+         """Update the # of channels to match the channel layout"""
+         log.info("updateChannels")
+@@ -979,6 +1037,7 @@ class Export(QDialog):
+                 return
+ 
+         # Start fresh after a previous export from this dialog
++        self._last_error = None
+         self.clear_export_result()
+         self.cancel_button.setVisible(True)
+         self.close_button.setVisible(False)
+@@ -1251,6 +1310,7 @@ class Export(QDialog):
+             # Show friendly error
+             friendly_error = error_type_str.split("> ")[0].replace("<", "")
+             export_error = friendly_error
++            self._last_error = friendly_error
+ 
+             # The finished dialog shows errors in its own tab; otherwise prompt
+             if not (self.s.get("show_finished_window") and self.exporting):
+@@ -1294,8 +1354,12 @@ class Export(QDialog):
+                 self.show_export_result(export_file_path, mode, export_error)
+             self.prepare_next_export()
+ 
+-            # Raise the window
+-            self.show()
++            # Raise the window, unless the export was sent to the background
++            if self.backgrounded:
++                get_app().window.statusBar.showMessage(
++                    _("Export finished: %s") % os.path.basename(export_file_path) if export_succeeded else _("Export did not finish"), 10000)
++            elif getattr(self, "host", None) is None:
++                self.show()
+             if export_succeeded:
+                 self.celebrate_export()
+         else:
+diff --git a/src/windows/export_center.py b/src/windows/export_center.py
+new file mode 100644
+index 0000000..8bf5d7f
+--- /dev/null
++++ b/src/windows/export_center.py
+@@ -0,0 +1,211 @@
++"""
++ @file
++ @brief One Export window for videos and pictures, with the status of every export underneath
++
++ The Video tab hosts the normal video export dialog. The Pictures tab exports pages from the photo editor as
++ images or one PDF; it renders one page per event-loop turn so the editor stays usable and the Task Center shows
++ the progress. Both kinds appear in the list at the bottom.
++"""
++
++import os
++
++from qt_api import QtCore, QtGui, QtWidgets, isdeleted
++
++from classes.app import get_app
++from classes.task_hub import get_hub
++from windows.task_center import TaskList
++
++Qt = QtCore.Qt
++
++
++class PicturesTab(QtWidgets.QWidget):
++    def __init__(self, center):
++        super().__init__()
++        self.center = center
++        col = QtWidgets.QVBoxLayout(self)
++        self.note = QtWidgets.QLabel()
++        self.note.setWordWrap(True)
++        col.addWidget(self.note)
++        form = QtWidgets.QFormLayout()
++        self.what = QtWidgets.QComboBox()
++        self.what.addItem("This page", "page")
++        self.what.addItem("All pages", "all")
++        self.what.addItem("All pages as one PDF", "pdf")
++        self.what.currentIndexChanged.connect(self._sync)
++        form.addRow("Export", self.what)
++        self.fmt = QtWidgets.QComboBox()
++        self.fmt.addItems(["png", "jpg"])
++        self.fmt_label = QtWidgets.QLabel("Format")
++        form.addRow(self.fmt_label, self.fmt)
++        self.name = QtWidgets.QLineEdit("page")
++        self.name_label = QtWidgets.QLabel("File name")
++        form.addRow(self.name_label, self.name)
++        folder_row = QtWidgets.QHBoxLayout()
++        self.folder = QtWidgets.QLineEdit(os.path.join(os.path.expanduser("~"), "Pictures"))
++        browse = QtWidgets.QPushButton("Browse...")
++        browse.clicked.connect(self._browse)
++        folder_row.addWidget(self.folder, 1)
++        folder_row.addWidget(browse)
++        form.addRow("Save in", folder_row)
++        col.addLayout(form)
++        self.open_editor = QtWidgets.QPushButton("Open the photo editor")
++        self.open_editor.clicked.connect(self.center.open_photo_editor)
++        col.addWidget(self.open_editor)
++        self.go = QtWidgets.QPushButton("Export pictures")
++        self.go.setObjectName("acceptButton")
++        self.go.clicked.connect(self.start)
++        col.addWidget(self.go)
++        col.addStretch(1)
++        self._sync()
++
++    def editor(self):
++        return getattr(get_app().window, "thumbnail_editor", None)
++
++    def refresh(self):
++        editor = self.editor()
++        ready = editor is not None
++        self.open_editor.setVisible(not ready)
++        self.go.setEnabled(ready)
++        self.note.setText("Export pages of the photo editor design." if ready else
++                          "The photo editor has not been opened yet, so there is nothing to export.")
++
++    def _sync(self):
++        kind = self.what.currentData()
++        self.fmt.setVisible(kind != "pdf")
++        self.fmt_label.setVisible(kind != "pdf")
++        self.name.setText({"page": "page", "all": "page", "pdf": "catalog"}[kind])
++
++    def _browse(self):
++        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Save pictures in", self.folder.text())
++        if folder:
++            self.folder.setText(folder)
++
++    def start(self):
++        editor = self.editor()
++        if editor is None:
++            return
++        folder = self.folder.text().strip()
++        try:
++            os.makedirs(folder, exist_ok=True)
++        except OSError as ex:
++            QtWidgets.QMessageBox.warning(self, "Export", "Cannot use that folder: %s" % ex)
++            return
++        kind, name = self.what.currentData(), (self.name.text().strip() or "page")
++        self.center.export_pictures(editor, kind, folder, name, self.fmt.currentText())
++
++
++class ExportCenter(QtWidgets.QDialog):
++    def __init__(self, window):
++        super().__init__(window)
++        self.window_ref = window
++        self.setWindowTitle("Export")
++        self.setModal(False)
++        self.resize(820, 760)
++        col = QtWidgets.QVBoxLayout(self)
++        self.tabs = QtWidgets.QTabWidget()
++        self.video_holder = QtWidgets.QWidget()
++        self.video_layout = QtWidgets.QVBoxLayout(self.video_holder)
++        self.video_layout.setContentsMargins(0, 0, 0, 0)
++        self.pictures = PicturesTab(self)
++        self.tabs.addTab(self.video_holder, "Video")
++        self.tabs.addTab(self.pictures, "Pictures")
++        col.addWidget(self.tabs, 1)
++        col.addWidget(QtWidgets.QLabel("Status"))
++        self.status = TaskList(kinds=("video", "pictures"))
++        self.status.setFixedHeight(150)
++        col.addWidget(self.status)
++        self.video = None
++        self._jobs = []
++        self.new_video_dialog()
++
++    # ---- the video export dialog lives in the first tab
++    def new_video_dialog(self):
++        from windows.export import Export
++        if self.video is not None and not isdeleted(self.video):
++            self.video.deleteLater()
++        dialog = Export(self)
++        dialog.setWindowFlags(Qt.Widget)
++        dialog.host = self
++        dialog.finished.connect(lambda _r, d=dialog: self._video_finished(d))
++        self.video_layout.addWidget(dialog)
++        dialog.show()
++        for button in (dialog.close_button, dialog.background_button):
++            button.setVisible(False)
++        self.video = dialog
++
++    def _video_finished(self, dialog):
++        if dialog is not self.video:
++            return
++        QtCore.QTimer.singleShot(0, self._rebuild_video)
++
++    def _rebuild_video(self):
++        self.new_video_dialog()
++
++    def video_busy(self):
++        return self.video is not None and not isdeleted(self.video) and self.video.exporting
++
++    def show_tab(self, which):
++        self.tabs.setCurrentIndex(1 if which == "pictures" else 0)
++        self.pictures.refresh()
++        self.show()
++        self.raise_()
++        self.activateWindow()
++
++    def open_photo_editor(self):
++        window = self.window_ref
++        if getattr(window, "thumbnail_editor", None) is None:
++            window.actionModeThumbnail.trigger()
++        self.pictures.refresh()
++
++    # ---- pictures
++    def export_pictures(self, editor, kind, folder, name, fmt):
++        editor.snapshot_page()
++        if kind == "page":
++            indexes = [editor.current]
++        else:
++            indexes = list(range(len(editor.pages)))
++        hub = get_hub()
++        target = os.path.join(folder, "%s.pdf" % name) if kind == "pdf" else folder
++        title = "%d page%s to %s" % (len(indexes), "" if len(indexes) == 1 else "s", os.path.basename(target) or target)
++        task = hub.add("pictures", title, on_open=lambda: self.show_tab("pictures"))
++        job = {"task": task, "editor": editor, "indexes": indexes, "kind": kind, "folder": folder, "name": name,
++               "fmt": fmt, "images": [], "done": 0, "cancel": False, "target": target}
++        task.on_cancel = lambda j=job: j.__setitem__("cancel", True)
++        hub.update(task, state="running", progress=0.0, path=target)
++        self._jobs.append(job)
++        QtCore.QTimer.singleShot(0, lambda: self._step(job))
++
++    def _step(self, job):
++        hub, task, editor = get_hub(), job["task"], job["editor"]
++        if job["cancel"]:
++            hub.update(task, state="cancelled", detail="Cancelled")
++            self._jobs.remove(job)
++            return
++        try:
++            total = len(job["indexes"])
++            if job["done"] < total:
++                index = job["indexes"][job["done"]]
++                image = editor.render_page_image(index)
++                if job["kind"] == "pdf":
++                    job["images"].append(image)
++                else:
++                    number = index + 1
++                    path = os.path.join(job["folder"], "%s-%02d.%s" % (job["name"], number, job["fmt"])) \
++                        if job["kind"] == "all" else os.path.join(job["folder"], "%s.%s" % (job["name"], job["fmt"]))
++                    if not image.save(path, quality=95):
++                        raise OSError("could not write " + path)
++                job["done"] += 1
++                hub.update(task, progress=job["done"] / float(total + (1 if job["kind"] == "pdf" else 0)),
++                           detail="Page %d of %d" % (job["done"], total))
++                QtCore.QTimer.singleShot(0, lambda: self._step(job))
++                return
++            if job["kind"] == "pdf":
++                editor.write_pdf_images(job["images"], job["target"])
++            hub.update(task, state="done", detail="%d file%s saved" % (1 if job["kind"] == "pdf" else total, "" if total == 1 else "s"))
++        except Exception as ex:    # pylint: disable=broad-except
++            hub.update(task, state="failed", detail=str(ex))
++        self._jobs.remove(job)
++        try:
++            self.window_ref.statusBar.showMessage("Picture export %s" % task.state, 8000)
++        except Exception:    # pylint: disable=broad-except
++            pass
+diff --git a/src/windows/file_folders.py b/src/windows/file_folders.py
+new file mode 100644
+index 0000000..c4be346
+--- /dev/null
++++ b/src/windows/file_folders.py
+@@ -0,0 +1,268 @@
++"""
++ @file
++ @brief Folders for the Project Files panel
++
++ A file belongs to a folder by a "folder" path on its project record ("Intros/Clips"; empty is the top level), so
++ moving files is saved with the project and can be undone. Folders that hold nothing yet are kept in the project's
++ "file_folders" list. The bar above the file list shows the path you are in, the folders inside it, and takes files
++ dragged onto a folder. Nothing here changes the files on disk.
++"""
++
++import json
++
++from qt_api import QtCore, QtGui, QtWidgets
++
++from classes.app import get_app
++from classes.logger import log
++from classes.query import File
++
++Qt = QtCore.Qt
++SEP = "/"
++FILE_IDS_HTML = "clip"
++
++
++def join(parent, name):
++    return (parent + SEP + name) if parent else name
++
++
++def parent_of(path):
++    return path.rsplit(SEP, 1)[0] if SEP in path else ""
++
++
++def leaf(path):
++    return path.rsplit(SEP, 1)[-1]
++
++
++def clean_name(name):
++    return name.replace(SEP, "-").replace("\\", "-").strip()
++
++
++def all_folders(app):
++    """Every folder path: the stored (maybe empty) ones plus the ones files sit in, with their parents."""
++    found = set()
++    stored = app.project.get("file_folders")
++    for path in (stored if isinstance(stored, list) else []):
++        found.add(path)
++    for file in File.filter():
++        found.add(file.data.get("folder", "") or "")
++    found.discard("")
++    for path in list(found):
++        while SEP in path:
++            path = parent_of(path)
++            found.add(path)
++    return sorted(found, key=str.lower)
++
++
++def children(folders, current):
++    return [f for f in folders if parent_of(f) == current]
++
++
++def store_folders(app, folders):
++    app.updates.update(["file_folders"], sorted(set(f for f in folders if f), key=str.lower))
++
++
++def move_files(file_ids, folder):
++    app = get_app()
++    moved = 0
++    for file_id in file_ids:
++        file = File.get(id=file_id)
++        if file is None or (file.data.get("folder", "") or "") == folder:
++            continue
++        file.data["folder"] = folder
++        file.save()
++        moved += 1
++    return moved
++
++
++class FolderChip(QtWidgets.QPushButton):
++    dropped = QtCore.pyqtSignal(list)
++
++    def __init__(self, text, path, parent=None):
++        super().__init__(text, parent)
++        self.path = path
++        self.setAcceptDrops(True)
++        self.setFlat(True)
++        self.setCursor(Qt.PointingHandCursor)
++        self.setContextMenuPolicy(Qt.CustomContextMenu)
++
++    def dragEnterEvent(self, event):
++        if event.mimeData().hasText():
++            event.acceptProposedAction()
++            self.setStyleSheet("background: rgba(42,130,218,0.35);")
++
++    def dragLeaveEvent(self, event):
++        self.setStyleSheet("")
++
++    def dropEvent(self, event):
++        self.setStyleSheet("")
++        try:
++            ids = json.loads(event.mimeData().text())
++        except ValueError:
++            return
++        if isinstance(ids, list) and all(isinstance(i, str) for i in ids):
++            event.acceptProposedAction()
++            self.dropped.emit(ids)
++
++
++class FolderBar(QtWidgets.QFrame):
++    """Path, sub-folders and a New folder button. `model` is the FilesModel whose proxy it filters."""
++
++    changed = QtCore.pyqtSignal()
++
++    def __init__(self, window, model):
++        super().__init__()
++        self.window, self.model = window, model
++        self.current = ""
++        self.setObjectName("fileFolderBar")
++        outer = QtWidgets.QHBoxLayout(self)
++        outer.setContentsMargins(4, 2, 4, 2)
++        outer.setSpacing(2)
++        self.path_row = QtWidgets.QHBoxLayout()
++        self.path_row.setSpacing(0)
++        outer.addLayout(self.path_row)
++        self.chip_row = QtWidgets.QHBoxLayout()
++        self.chip_row.setSpacing(2)
++        outer.addLayout(self.chip_row)
++        outer.addStretch(1)
++        self.new_button = QtWidgets.QToolButton()
++        self.new_button.setText("New folder")
++        self.new_button.setAutoRaise(True)
++        self.new_button.setToolTip("Make a folder here to organise project files (the files themselves stay where they are)")
++        self.new_button.clicked.connect(self.new_folder)
++        outer.addWidget(self.new_button)
++        self.refresh()
++
++    # ---- state
++    def refresh(self):
++        folders = all_folders(get_app())
++        if self.current and self.current not in folders:
++            self.current = ""
++        for layout in (self.path_row, self.chip_row):
++            while layout.count():
++                item = layout.takeAt(0)
++                if item.widget() is not None:
++                    item.widget().deleteLater()
++        # breadcrumb: Project > A > B
++        parts, path = [""], ""
++        for name in (self.current.split(SEP) if self.current else []):
++            path = join(path, name)
++            parts.append(path)
++        for number, target in enumerate(parts):
++            label = "Project" if not target else leaf(target)
++            chip = FolderChip(label, target)
++            chip.setEnabled(target != self.current)
++            chip.clicked.connect(lambda _=False, t=target: self.open_folder(t))
++            chip.dropped.connect(lambda ids, t=target: self.move_to(ids, t))
++            self.path_row.addWidget(chip)
++            if number < len(parts) - 1:
++                self.path_row.addWidget(QtWidgets.QLabel(">"))
++        for folder in children(folders, self.current):
++            chip = FolderChip("\U0001F4C1 " + leaf(folder), folder)
++            chip.clicked.connect(lambda _=False, t=folder: self.open_folder(t))
++            chip.dropped.connect(lambda ids, t=folder: self.move_to(ids, t))
++            chip.customContextMenuRequested.connect(lambda pos, c=chip: self.folder_menu(c, pos))
++            self.chip_row.addWidget(chip)
++        self.model.refresh_folder_cache()
++        self.model.proxy_model.invalidateFilter()
++
++    def open_folder(self, path):
++        self.current = path
++        self.refresh()
++        self.changed.emit()
++
++    # ---- actions
++    def new_folder(self):
++        name, ok = QtWidgets.QInputDialog.getText(self.window, "New folder", "Folder name")
++        name = clean_name(name) if ok else ""
++        if not name:
++            return
++        path = join(self.current, name)
++        folders = all_folders(get_app())
++        if path in folders:
++            self.open_folder(path)
++            return
++        store_folders(get_app(), folders + [path])
++        self.refresh()
++
++    def folder_menu(self, chip, pos):
++        menu = QtWidgets.QMenu(self)
++        rename = menu.addAction("Rename...")
++        delete = menu.addAction("Delete folder (files move up)")
++        chosen = menu.exec_(chip.mapToGlobal(pos))
++        if chosen is rename:
++            name, ok = QtWidgets.QInputDialog.getText(self.window, "Rename folder", "Folder name", text=leaf(chip.path))
++            if ok and clean_name(name):
++                self.rename(chip.path, clean_name(name))
++        elif chosen is delete:
++            self.delete(chip.path)
++
++    def rename(self, old, name):
++        new = join(parent_of(old), name)
++        if new == old:
++            return
++        app = get_app()
++        folders = [new + f[len(old):] if (f == old or f.startswith(old + SEP)) else f for f in all_folders(app)]
++        for file in File.filter():
++            folder = file.data.get("folder", "") or ""
++            if folder == old or folder.startswith(old + SEP):
++                file.data["folder"] = new + folder[len(old):]
++                file.save()
++        store_folders(app, folders)
++        if self.current == old or self.current.startswith(old + SEP):
++            self.current = new + self.current[len(old):]
++        self.refresh()
++
++    def delete(self, path):
++        app = get_app()
++        up = parent_of(path)
++        folders = [f for f in all_folders(app) if f != path]
++        folders = [(up + f[len(path):] if up else f[len(path) + 1:]) if f.startswith(path + SEP) else f for f in folders]
++        for file in File.filter():
++            folder = file.data.get("folder", "") or ""
++            if folder == path or folder.startswith(path + SEP):
++                rest = folder[len(path):].lstrip(SEP)
++                file.data["folder"] = join(up, rest) if rest else up
++                file.save()
++        store_folders(app, folders)
++        if self.current == path or self.current.startswith(path + SEP):
++            self.current = up
++        self.refresh()
++
++    def move_to(self, ids, folder):
++        count = move_files(ids, folder)
++        self.refresh()
++        if count:
++            self.window.statusBar.showMessage("Moved %d file%s to %s." % (count, "" if count == 1 else "s", folder or "Project"), 4000)
++
++    def move_selected_menu(self, menu, file_ids):
++        """Add 'Move to folder' to a file's context menu."""
++        if not file_ids:
++            return
++        sub = menu.addMenu("Move to folder")
++        folders = all_folders(get_app())
++        sub.addAction("Project (top level)", lambda: self.move_to(file_ids, ""))
++        for folder in folders:
++            sub.addAction(folder, lambda f=folder: self.move_to(file_ids, f))
++        sub.addSeparator()
++        sub.addAction("New folder...", lambda: self._move_to_new(file_ids))
++
++    def _move_to_new(self, file_ids):
++        name, ok = QtWidgets.QInputDialog.getText(self.window, "New folder", "Folder name")
++        name = clean_name(name) if ok else ""
++        if not name:
++            return
++        path = join(self.current, name)
++        store_folders(get_app(), all_folders(get_app()) + [path])
++        self.move_to(file_ids, path)
++
++
++def install(window):
++    model = window.files_model
++    bar = FolderBar(window, model)
++    window.file_folders = bar
++    layout = window.tabFiles
++    try:
++        layout.insertWidget(1, bar)
++    except Exception:    # pylint: disable=broad-except
++        log.warning("Could not add the folder bar to the Project Files panel", exc_info=True)
++    return bar
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index 01a6d40..9cf9093 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -416,6 +416,9 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+                 # User canceled prompt
+                 return
+ 
++        from classes.agent_activity import get_activity
++        get_activity().reset()
++
+         # Stop preview thread
+         self.SpeedSignal.emit(0)
+         self.PauseSignal.emit()
+@@ -1106,15 +1109,16 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+             log.info('canceled')
+ 
+     def actionExportVideo_trigger(self, checked=True):
+-        # show window
+-        from windows.export import Export
+-        win = Export()
+-        # Run the dialog event loop - blocking interaction on this window during this time
+-        result = win.exec_()
+-        if result == QDialog.Accepted:
+-            log.info('Export Video add confirmed')
+-        else:
+-            log.info('Export Video add cancelled')
++        self.show_export_center("video")
++
++    def show_export_center(self, tab="video"):
++        """The one Export window: video and pictures, with the status of every export."""
++        from qt_api import isdeleted
++        from windows.export_center import ExportCenter
++        center = getattr(self, "export_center", None)
++        if center is None or isdeleted(center):
++            center = self.export_center = ExportCenter(self)
++        center.show_tab(tab)
+ 
+     def actionExportEDL_trigger(self, checked=True):
+         """Export EDL File"""
+@@ -1793,9 +1797,10 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         s = app.get_settings()
+         _ = app._tr
+ 
+-        # Prepare to use the status bar
+-        self.statusBar = QStatusBar()
+-        self.setStatusBar(self.statusBar)
++        # Prepare to use the status bar (the one made at start-up carries the agent and task buttons)
++        if not isinstance(getattr(self, "statusBar", None), QStatusBar):
++            self.statusBar = QStatusBar()
++            self.setStatusBar(self.statusBar)
+ 
+         # Determine path for saved frame - Default export path
+         recommended_path = s.getDefaultPath(s.actionType.SAVE)
+@@ -3696,6 +3701,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+             {"action": self.actionModeVideo, "style": Qt.ToolButtonTextOnly, "stylesheet": "QToolButton { padding: 4px 14px; border-bottom: 2px solid transparent; } QToolButton:checked { border-bottom: 2px solid #0078FF; font-weight: bold; }"},
+             {"action": self.actionModeThumbnail, "style": Qt.ToolButtonTextOnly, "stylesheet": "QToolButton { padding: 4px 14px; border-bottom: 2px solid transparent; } QToolButton:checked { border-bottom: 2px solid #0078FF; font-weight: bold; }"},
+             {"expand": True},
++        ] + [{"widget": w} for w in getattr(getattr(self, "studio_status", None), "toolbar_widgets", [])] + [
+             {"action": self.actionSave, "style": Qt.ToolButtonTextBesideIcon},
+             {"action": self.actionExportVideo, "style": Qt.ToolButtonTextBesideIcon},
+         ]
+@@ -4987,6 +4993,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         # Show our currently-enabled project files view
+         self.filesView.show()
+         self.files_model.update_model()
++        from windows import file_folders
++        file_folders.install(self)
+         self.filesView.setFocus()
+         if self.filesView == self.filesTreeView:
+             self.filesTreeView.refresh_view()
+@@ -6099,6 +6107,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         # Set up status bar
+         self.statusBar = QStatusBar()
+         self.setStatusBar(self.statusBar)
++        from windows.studio_status import install as install_studio_status
++        install_studio_status(self)
+ 
+         # Process events before continuing
+         # TODO: Figure out why this is needed for a backup recovery to correctly show up on the timeline
+diff --git a/src/windows/models/files_model.py b/src/windows/models/files_model.py
+index 55a5a8c..285ae7a 100644
+--- a/src/windows/models/files_model.py
++++ b/src/windows/models/files_model.py
+@@ -128,6 +128,14 @@ class FileFilterProxyModel(QSortFilterProxyModel):
+         from qt_api import isdeleted, get_proxy_filter_regex, regex_is_empty, regex_matches
+         files_filter = get_app().window.filesFilter
+         filter_text = "" if isdeleted(files_filter) else files_filter.text()
++        # Only the files in the folder being viewed (a text search looks in every folder)
++        if not filter_text:
++            bar = getattr(get_app().window, "file_folders", None)
++            if bar is not None:
++                id_index = self.sourceModel().index(sourceRow, 5, sourceParent)
++                file_id = self.sourceModel().data(id_index)
++                if self.model_owner.folder_of(file_id) != bar.current:
++                    return False
+         if get_app().window.actionFilesShowVideo.isChecked() \
+                 or get_app().window.actionFilesShowAudio.isChecked() \
+                 or get_app().window.actionFilesShowImage.isChecked() \
+@@ -307,9 +315,30 @@ class FilesModel(QObject, updates.UpdateInterface):
+                 # Clear existing items. For full project loads, batch updates for faster UI rebuild.
+                 self.update_model(clear=True, progressive_ui=False)
+ 
++    def refresh_folder_cache(self):
++        """file id -> folder path, read once so filtering thousands of rows stays quick."""
++        try:
++            self._folders = {f.data["id"]: (f.data.get("folder", "") or "") for f in File.filter()}
++        except Exception:    # pylint: disable=broad-except
++            self._folders = {}
++
++    def folder_of(self, file_id):
++        folders = getattr(self, "_folders", None)
++        if folders is None:
++            self.refresh_folder_cache()
++            folders = self._folders
++        return folders.get(file_id, self._new_file_folder())
++
++    @staticmethod
++    def _new_file_folder():
++        """New imports land in the folder being viewed."""
++        bar = getattr(get_app().window, "file_folders", None)
++        return bar.current if bar is not None else ""
++
+     def update_model(self, clear=True, delete_file_id=None, update_file_id=None, progressive_ui=True):
+         log.debug("updating files model.")
+         app = get_app()
++        self.refresh_folder_cache()
+ 
+         self.ignore_updates = True
+ 
+@@ -435,6 +464,11 @@ class FilesModel(QObject, updates.UpdateInterface):
+         if not progressive_ui:
+             get_app().window.resize_contents()
+ 
++        # Keep the folder bar and its filter in step (undo / redo / imports change which folder files are in)
++        bar = getattr(app.window, "file_folders", None)
++        if bar is not None:
++            QTimer.singleShot(0, bar.refresh)
++
+         # Emit signal when model is updated
+         self.ModelRefreshed.emit()
+         self._rebuild_generation_placeholders()
+@@ -546,7 +580,9 @@ class FilesModel(QObject, updates.UpdateInterface):
+                     # Log our not-an-image-sequence import
+                     log.info("Imported media file {}".format(filepath))
+ 
+-                # Save file
++                # Save file (into the folder being viewed)
++                if self._new_file_folder():
++                    new_file.data["folder"] = self._new_file_folder()
+                 new_file.save()
+                 scroll_to_files.append(new_file)
+ 
+@@ -684,6 +720,8 @@ class FilesModel(QObject, updates.UpdateInterface):
+ 
+             new_file = File()
+             new_file.data = file_data
++            if self._new_file_folder():
++                new_file.data["folder"] = self._new_file_folder()
+             new_file.save()
+             log.info("Imported media file {}".format(filepath))
+             return new_file
+diff --git a/src/windows/preview_thread.py b/src/windows/preview_thread.py
+index 7cb2e80..a6a6068 100644
+--- a/src/windows/preview_thread.py
++++ b/src/windows/preview_thread.py
+@@ -49,7 +49,7 @@ class PreviewParent(QObject, UpdateInterface):
+         """ This method is invoked by the UpdateManager each time a change happens (i.e UpdateInterface) """
+ 
+         # Ignore changes that don't affect libopenshot
+-        if action and len(action.key) >= 1 and action.key[0].lower() in ["files", "history", "markers", "layers", "scale", "profile", "sample_rate", "export_settings", "settings"]:
++        if action and len(action.key) >= 1 and action.key[0].lower() in ["files", "history", "markers", "layers", "scale", "profile", "sample_rate", "export_settings", "settings", "brand_guide", "file_folders"]:
+             return
+ 
+         if not getattr(self, "_use_timeline_sync_max", True):
+diff --git a/src/windows/studio_status.py b/src/windows/studio_status.py
+new file mode 100644
+index 0000000..f4e26ea
+--- /dev/null
++++ b/src/windows/studio_status.py
+@@ -0,0 +1,170 @@
++"""
++ @file
++ @brief Status bar extras: what the AI agent is doing ("Follow agent"), the AI Changes window and the Task Center
++"""
++
++import time
++
++from qt_api import QAction, QObject, QtCore, QtWidgets, isdeleted
++
++from classes.agent_activity import get_activity
++from classes.app import get_app
++from classes.logger import log
++from classes.task_hub import get_hub
++
++Qt = QtCore.Qt
++IDLE_AFTER = 25    # seconds without a tool call before the agent shows as idle
++
++
++class StudioStatus(QObject):
++    def __init__(self, window):
++        super().__init__(window)
++        self.window = window
++        self.activity = get_activity()
++        self.hub = get_hub()
++        self.changes = None
++        self.tasks = None
++        bar = window.statusBar
++        self.agent_widgets = []
++
++        self.agent_button = QtWidgets.QToolButton()
++        self.agent_button.setAutoRaise(True)
++        self.agent_button.setText("AI: idle")
++        self.agent_button.setToolTip("What AI agents are doing. Click to see their changes and undo them.")
++        self.agent_button.clicked.connect(self.show_changes)
++        self.follow = QtWidgets.QToolButton()
++        self.follow.setCheckable(True)
++        self.follow.setAutoRaise(True)
++        self.follow.setText("Follow agent")
++        self.follow.setStyleSheet("QToolButton:checked { background-color: #0078FF; color: #FFFFFF; border-radius: 4px; padding: 2px 6px; }")
++        self.follow.setToolTip("Switch to the page the agent is working on, and stay with it as it moves between pages")
++        self.follow.toggled.connect(self._follow_toggled)
++        self.agent_widgets = [self.agent_button, self.follow]
++
++        self.task_button = QtWidgets.QToolButton()
++        self.task_button.setAutoRaise(True)
++        self.task_button.setText("Tasks")
++        self.task_button.setToolTip("Exports and file transfers running in the background")
++        self.task_button.clicked.connect(self.show_tasks)
++        self.task_bar = QtWidgets.QProgressBar()
++        self.task_bar.setFixedSize(90, 12)
++        self.task_bar.setTextVisible(False)
++        self.task_bar.hide()
++        self.toolbar_widgets = [self.agent_button, self.follow, self.task_bar, self.task_button]
++
++        self.activity.working.connect(self._working)
++        self.activity.changed.connect(self._changed)
++        self.hub.changed.connect(self._tasks_changed)
++        self.idle_timer = QtCore.QTimer(self)
++        self.idle_timer.setInterval(2000)
++        self.idle_timer.timeout.connect(self._tick)
++        self.idle_timer.start()
++        self.apply_visibility()
++        self.add_menu_actions()
++
++    def place_in_toolbar(self):
++        """The status bar is hidden by the themes, so these live in the top toolbar, just left of Save. The theme
++        builds that toolbar from studio_toolbar_settings(), which lists these widgets; build it again now."""
++        export = getattr(self.window, "actionExportVideo", None)
++        if export is not None:
++            export.setText("Export")
++            export.setToolTip("Export videos and pictures, and see the progress")
++        QtCore.QTimer.singleShot(0, lambda: self.task_bar.setVisible(bool(self.hub.active())))
++        theme = get_app().theme_manager.get_current_theme()
++        if theme is None:
++            return    # the theme has not built the toolbar yet; it will include these widgets when it does
++        try:
++            theme.set_toolbar_buttons(self.window.toolBar, icon_size=20, settings=self.window.studio_toolbar_settings())
++        except Exception:    # pylint: disable=broad-except
++            log.warning("Could not place the agent and task buttons in the toolbar", exc_info=True)
++            for widget in self.toolbar_widgets:
++                self.window.statusBar.addPermanentWidget(widget)
++
++    # ---- menu
++    def add_menu_actions(self):
++        window, menu = self.window, self.window.menuFile
++        anchor = getattr(window, "actionAIAgents", None)
++        specs = (("Design / Brand Guide...", self.show_brand_guide, "actionBrandGuide"),
++                 ("AI Changes...", self.show_changes, "actionAIChanges"),
++                 ("Tasks...", self.show_tasks, "actionTasks"))
++        for text, slot, name in specs:
++            action = QAction(text, window)
++            action.setObjectName(name)
++            action.triggered.connect(lambda checked=False, s=slot: s())
++            if anchor is not None:
++                menu.insertAction(anchor, action)
++            else:
++                menu.addAction(action)
++            setattr(window, name, action)
++
++    def apply_visibility(self):
++        try:
++            show = bool(get_app().get_settings().get("agent-status-bar"))
++        except Exception:    # pylint: disable=broad-except
++            show = True
++        for widget in self.agent_widgets:
++            widget.setVisible(show)
++
++    # ---- windows
++    def show_changes(self):
++        from windows.agent_changes import AgentChangesDialog
++        if self.changes is None or isdeleted(self.changes):
++            self.changes = AgentChangesDialog(self.window)
++        self.changes.refresh()
++        self.changes.show()
++        self.changes.raise_()
++
++    def show_tasks(self):
++        from windows.task_center import TaskCenter
++        if self.tasks is None or isdeleted(self.tasks):
++            self.tasks = TaskCenter(self.window)
++        self.tasks.show()
++        self.tasks.raise_()
++
++    def show_brand_guide(self):
++        from windows.brand_guide_dialog import edit_project_guide
++        edit_project_guide(self.window)
++
++    # ---- agent
++    def _follow_toggled(self, on):
++        self.activity.follow = bool(on)
++        self.window.statusBar.showMessage("Following the agent: the view moves to the page it works on." if on
++                                          else "Stopped following the agent: it works in the background.", 4000)
++
++    def _working(self, info):
++        self.apply_visibility()
++        text = "AI %s: %s  -  %s" % (info["agent"], info["summary"], info["where"] + (" page %d" % info["page"] if info.get("page") else ""))
++        self.agent_button.setText(text if len(text) < 64 else text[:61] + "...")
++        self.agent_button.setStyleSheet("font-weight: bold; color: #2a82da;")
++
++    def _changed(self):
++        steps = len(self.activity.active_steps())
++        if steps and not self.agent_button.text().startswith("AI "):
++            self.agent_button.setText("AI: %d change%s" % (steps, "" if steps == 1 else "s"))
++
++    def _tick(self):
++        self.task_bar.setVisible(bool(self.hub.active()))
++        last = self.activity.last
++        if last and time.time() - last["time"] > IDLE_AFTER:
++            steps = len(self.activity.active_steps())
++            self.agent_button.setText("AI: %d change%s" % (steps, "" if steps == 1 else "s") if steps else "AI: idle")
++            self.agent_button.setStyleSheet("")
++
++    # ---- tasks
++    def _tasks_changed(self, _task):
++        text, progress = self.hub.summary()
++        self.task_button.setText(text)
++        running = bool(self.hub.active())
++        self.task_bar.setVisible(running)
++        if running:
++            if progress < 0:
++                self.task_bar.setRange(0, 0)
++            else:
++                self.task_bar.setRange(0, 100)
++                self.task_bar.setValue(int(progress * 100))
++
++
++def install(window):
++    window.studio_status = StudioStatus(window)
++    window.studio_status.place_in_toolbar()
++    return window.studio_status
+diff --git a/src/windows/task_center.py b/src/windows/task_center.py
+new file mode 100644
+index 0000000..827a3d5
+--- /dev/null
++++ b/src/windows/task_center.py
+@@ -0,0 +1,159 @@
++"""
++ @file
++ @brief Task Center: every export and file transfer that is running or recently finished, with its progress
++
++ TaskList is the list itself (it is also embedded in the Export window). TaskCenter is the stand-alone window
++ the status bar button opens; the "Open" button on a row brings the dialog behind that task back.
++"""
++
++import os
++
++from qt_api import QtCore, QtWidgets
++
++from classes.task_hub import get_hub
++
++Qt = QtCore.Qt
++STATE_TEXT = {"queued": "Waiting", "running": "Running", "done": "Finished", "failed": "Failed", "cancelled": "Cancelled"}
++STATE_COLOR = {"done": "#1fa855", "failed": "#e5484d", "cancelled": "#8a8f98", "running": "#2a82da", "queued": "#8a8f98"}
++
++
++class TaskRow(QtWidgets.QFrame):
++    def __init__(self, task, hub, parent=None):
++        super().__init__(parent)
++        self.task, self.hub = task, hub
++        self.setFrameShape(QtWidgets.QFrame.StyledPanel)
++        col = QtWidgets.QVBoxLayout(self)
++        col.setContentsMargins(10, 8, 10, 8)
++        col.setSpacing(4)
++        top = QtWidgets.QHBoxLayout()
++        self.title = QtWidgets.QLabel()
++        self.title.setStyleSheet("font-weight: bold;")
++        self.state = QtWidgets.QLabel()
++        top.addWidget(self.title, 1)
++        top.addWidget(self.state)
++        col.addLayout(top)
++        self.bar = QtWidgets.QProgressBar()
++        self.bar.setTextVisible(True)
++        self.bar.setFixedHeight(16)
++        col.addWidget(self.bar)
++        bottom = QtWidgets.QHBoxLayout()
++        self.detail = QtWidgets.QLabel()
++        self.detail.setStyleSheet("color: gray;")
++        self.detail.setWordWrap(True)
++        bottom.addWidget(self.detail, 1)
++        self.open_button = QtWidgets.QPushButton("Open")
++        self.open_button.setToolTip("Bring back the window for this task")
++        self.open_button.clicked.connect(lambda: task.on_open and task.on_open())
++        self.file_button = QtWidgets.QPushButton("Show file")
++        self.file_button.clicked.connect(self._show_file)
++        self.cancel_button = QtWidgets.QPushButton("Cancel")
++        self.cancel_button.clicked.connect(lambda: task.on_cancel and task.on_cancel())
++        for button in (self.open_button, self.file_button, self.cancel_button):
++            bottom.addWidget(button)
++        col.addLayout(bottom)
++        self.refresh()
++
++    def _show_file(self):
++        path = self.task.path
++        if path and os.path.exists(path):
++            target = path if os.path.isdir(path) else os.path.dirname(path)
++            from qt_api import QtGui
++            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(target))
++
++    def refresh(self):
++        task = self.task
++        self.title.setText("%s: %s" % (task.kind_name, task.title))
++        self.state.setText(STATE_TEXT.get(task.state, task.state))
++        self.state.setStyleSheet("color: %s; font-weight: bold;" % STATE_COLOR.get(task.state, "gray"))
++        if task.progress < 0:
++            self.bar.setRange(0, 0 if task.active else 1)
++            self.bar.setValue(0)
++        else:
++            self.bar.setRange(0, 100)
++            self.bar.setValue(task.percent())
++        self.detail.setText(task.detail)
++        self.open_button.setVisible(task.on_open is not None and task.active)
++        self.cancel_button.setVisible(task.on_cancel is not None and task.active)
++        self.file_button.setVisible(bool(task.path) and task.state == "done")
++
++
++class TaskList(QtWidgets.QScrollArea):
++    """The tasks, newest first. kinds limits which kinds are listed (None: all)."""
++
++    def __init__(self, kinds=None, parent=None):
++        super().__init__(parent)
++        self.kinds = kinds
++        self.hub = get_hub()
++        self.rows = {}
++        self.setWidgetResizable(True)
++        self.setFrameShape(QtWidgets.QFrame.NoFrame)
++        body = QtWidgets.QWidget()
++        self.column = QtWidgets.QVBoxLayout(body)
++        self.column.setContentsMargins(0, 0, 0, 0)
++        self.empty = QtWidgets.QLabel("Nothing running. Exports and file transfers show up here.")
++        self.empty.setAlignment(Qt.AlignCenter)
++        self.empty.setStyleSheet("color: gray; padding: 24px;")
++        self.column.addWidget(self.empty)
++        self.column.addStretch(1)
++        self.setWidget(body)
++        self.hub.changed.connect(self._changed)
++        self.rebuild()
++
++    def _wanted(self, task):
++        return self.kinds is None or task.kind in self.kinds
++
++    def rebuild(self):
++        for row in self.rows.values():
++            row.setParent(None)
++            row.deleteLater()
++        self.rows = {}
++        for task in reversed(self.hub.tasks):
++            if self._wanted(task):
++                self._add_row(task)
++        self.empty.setVisible(not self.rows)
++
++    def _add_row(self, task):
++        row = TaskRow(task, self.hub)
++        self.rows[task.id] = row
++        self.column.insertWidget(len(self.rows) - 1, row)
++
++    def _changed(self, task):
++        if task is None:
++            self.rebuild()
++            return
++        if not self._wanted(task):
++            return
++        row = self.rows.get(task.id)
++        if row is None:
++            # newest first: put the new row at the top
++            row = TaskRow(task, self.hub)
++            self.rows[task.id] = row
++            self.column.insertWidget(0, row)
++            self.empty.setVisible(False)
++        else:
++            row.refresh()
++
++
++class TaskCenter(QtWidgets.QDialog):
++    def __init__(self, parent=None):
++        super().__init__(parent)
++        self.setWindowTitle("Tasks")
++        self.setModal(False)
++        self.resize(560, 460)
++        col = QtWidgets.QVBoxLayout(self)
++        note = QtWidgets.QLabel("Exports and file transfers keep going in the background. "
++                                "Use Open to bring a task's window back.")
++        note.setWordWrap(True)
++        note.setStyleSheet("color: gray;")
++        col.addWidget(note)
++        self.list = TaskList()
++        col.addWidget(self.list, 1)
++        row = QtWidgets.QHBoxLayout()
++        clear = QtWidgets.QPushButton("Clear finished")
++        clear.clicked.connect(get_hub().clear_finished)
++        close = QtWidgets.QPushButton("Close")
++        close.clicked.connect(self.hide)
++        row.addWidget(clear)
++        row.addStretch(1)
++        row.addWidget(close)
++        col.addLayout(row)
+diff --git a/src/windows/thumbnail_editor.py b/src/windows/thumbnail_editor.py
+index 6355d51..e033b80 100644
+--- a/src/windows/thumbnail_editor.py
++++ b/src/windows/thumbnail_editor.py
+@@ -342,6 +342,11 @@ class PageScene(QtWidgets.QGraphicsScene):
+         target = selected[0] if len(selected) == 1 and selected[0].isVisible() and not self.exporting else None
+         if target is not None and target is self.crop_item:
+             target = None            # cropping has its own handles
++        old = self.overlay.target
++        if old is not None and old is not target and getattr(old, "gesture", None) is not None:
++            old.end_gesture()        # selection moved mid-gesture: don't leave the angle badge behind
++        if target is None or getattr(target, "gesture", None) is None:
++            self.set_angle_label(None)
+         self.overlay.attach(target)
+ 
+     def _leave_crop_if_deselected(self):
+@@ -1957,6 +1962,12 @@ class CanvasView(QtWidgets.QGraphicsView):
+             event.accept()
+             return
+         super().mouseReleaseEvent(event)
++        scene = self.scene()
++        target = scene.overlay.target if scene is not None else None
++        if target is not None and target.gesture is not None:
++            target.end_gesture()
++        elif scene is not None and scene.angle_label is not None:
++            scene.set_angle_label(None)
+ 
+     def keyPressEvent(self, event):
+         key = event.key()
+@@ -2036,6 +2047,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self._temp_dir = None
+         self._history = []     # [(state json, page being edited)], newest last
+         self._future = []
++        self._phist = {}       # per-page undo lists: page uid -> [page state json], newest last
++        self._pfuture = {}
+         self._clean_key = None      # the design as last saved, opened or started new
+         self._copied_payload = None
+         self._copied_page = None
+@@ -2178,14 +2191,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         zones.setMenu(safe_zones.build_menu(zones))
+         row.addWidget(zones)
+         safe_zones.add_listener(self.scene.update)
+-        export = QtWidgets.QToolButton()
+-        export.setText("Export")
+-        export.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+-        menu = QtWidgets.QMenu(export)
+-        menu.addAction("This page as image...", self.export_page)
+-        menu.addAction("All pages as images...", self.export_all_images)
+-        menu.addAction("All pages as one PDF...", self.export_pdf)
+-        export.setMenu(menu)
++        export = QtWidgets.QPushButton("Export")
++        export.setToolTip("Export pictures or a video, and see the progress of every export")
++        export.clicked.connect(self._open_export_center)
+         row.addWidget(export)
+         return row
+ 
+@@ -2693,8 +2701,29 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self._changed(True)
+ 
+     # ------------------------------------------------------------------ undo / redo
++    def _page_uid(self, index):
++        page = self.pages[index]
++        if not page.get("uid"):
++            page["uid"] = uuid.uuid4().hex[:10]
++        return page["uid"]
++
++    def _page_key(self, index):
++        page = self.pages[index]
++        return json.dumps({"bg": page["bg"], "items": page["items"]}, sort_keys=True)
++
++    @staticmethod
++    def undo_scope():
++        """'global' (one list for the design) or 'page' (each page has its own), from Preferences."""
++        try:
++            from classes.app import get_app
++            return "page" if get_app().get_settings().get("thumbnail-undo-scope") == "page" else "global"
++        except Exception:    # pylint: disable=broad-except
++            return "global"
++
+     def _state_key(self):
+         self.snapshot_page()
++        for index in range(len(self.pages)):
++            self._page_uid(index)
+         return json.dumps({"pages": self.pages, "w": self.width_px, "h": self.height_px}, sort_keys=True)
+ 
+     def _changed(self, immediate=False):
+@@ -2712,25 +2741,62 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         if self._restoring:
+             return
+         key = self._state_key()
+-        if self._history and self._history[-1][0] == key:
+-            return
+-        self._history.append((key, self.current))
+-        del self._history[:-HISTORY_LIMIT]
+-        self._future.clear()
++        if not (self._history and self._history[-1][0] == key):
++            self._history.append((key, self.current))
++            del self._history[:-HISTORY_LIMIT]
++            self._future.clear()
++        self._sync_pages()
+         self._update_history_buttons()
+ 
++    def _sync_pages(self):
++        """Give every page's own undo list its current state (both kinds of list are always kept up to date)."""
++        for index in range(len(self.pages)):
++            uid, key = self._page_uid(index), self._page_key(index)
++            hist = self._phist.setdefault(uid, [])
++            if not hist or hist[-1] != key:
++                hist.append(key)
++                del hist[:-HISTORY_LIMIT]
++                self._pfuture.pop(uid, None)
++
++    def _sync_global(self):
++        key = self._state_key()
++        if not (self._history and self._history[-1][0] == key):
++            self._history.append((key, self.current))
++            del self._history[:-HISTORY_LIMIT]
++            self._future.clear()
++
+     def _reset_history(self):
+         self._commit_timer.stop()
+         self._history, self._future = [], []
++        self._phist, self._pfuture = {}, {}
+         self.commit()
+         self._clean_key = self._history[-1][0] if self._history else None
+ 
+     def _update_history_buttons(self):
+-        self.undo_button.setEnabled(len(self._history) > 1)
+-        self.redo_button.setEnabled(bool(self._future))
++        if not hasattr(self, "undo_button"):
++            return
++        if self.undo_scope() == "page" and self.pages:
++            uid = self._page_uid(self.current)
++            self.undo_button.setEnabled(len(self._phist.get(uid, [])) > 1)
++            self.redo_button.setEnabled(bool(self._pfuture.get(uid)))
++            self.undo_button.setToolTip("Undo on this page")
++            self.redo_button.setToolTip("Redo on this page")
++        else:
++            self.undo_button.setEnabled(len(self._history) > 1)
++            self.redo_button.setEnabled(bool(self._future))
++            self.undo_button.setToolTip("Undo")
++            self.redo_button.setToolTip("Redo")
+ 
+     def undo(self):
+         self.commit()    # fold in anything still waiting to be recorded
++        if self.undo_scope() == "page":
++            uid = self._page_uid(self.current)
++            hist = self._phist.get(uid, [])
++            if len(hist) < 2:
++                return
++            self._pfuture.setdefault(uid, []).append(hist.pop())
++            self._apply_page(self.current, hist[-1])
++            return
+         if len(self._history) < 2:
+             return
+         undone = self._history.pop()
+@@ -2738,12 +2804,36 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self._restore(self._history[-1][0], undone[1])
+ 
+     def redo(self):
++        if self.undo_scope() == "page":
++            uid = self._page_uid(self.current)
++            future = self._pfuture.get(uid)
++            if not future:
++                return
++            key = future.pop()
++            self._phist.setdefault(uid, []).append(key)
++            self._apply_page(self.current, key)
++            return
+         if not self._future:
+             return
+         state = self._future.pop()
+         self._history.append(state)
+         self._restore(*state)
+ 
++    def _apply_page(self, index, key):
++        """Put one page back to a recorded state without touching the other pages."""
++        data = json.loads(key)
++        self._restoring = True
++        try:
++            uid = self._page_uid(index)
++            self.pages[index] = {"bg": data["bg"], "items": data["items"], "uid": uid}
++            if index == self.current:
++                self._load_page(index)
++            self._refresh_pages_list()
++        finally:
++            self._restoring = False
++        self._sync_global()
++        self._update_history_buttons()
++
+     def _restore(self, key, page):
+         data = json.loads(key)
+         self._restoring = True
+@@ -2759,6 +2849,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+             self._refresh_pages_list()
+         finally:
+             self._restoring = False
++        self._sync_pages()
+         self._update_history_buttons()
+ 
+     def _sync_preset_combo(self):
+@@ -2788,10 +2879,13 @@ class ThumbnailEditor(QtWidgets.QWidget):
+ 
+     # ------------------------------------------------------------------ pages ("catalog")
+     def snapshot_page(self):
++        uid = self.pages[self.current].get("uid")
+         self.pages[self.current] = {
+             "bg": self.scene.background_color(),
+             "items": [item.to_dict() for item in self.scene.content_items()],
+         }
++        if uid:
++            self.pages[self.current]["uid"] = uid
+ 
+     def _load_page(self, index):
+         self.scene.clearSelection()
+@@ -2801,6 +2895,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self.current = index
+         self._refresh_layers()
+         self._on_selection_changed()
++        self._update_history_buttons()
+ 
+     def goto_page(self, index):
+         if index < 0 or index == self.current or index >= len(self.pages):
+@@ -2818,6 +2913,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+     def duplicate_page(self):
+         self.snapshot_page()
+         copy = json.loads(json.dumps(self.pages[self.current]))
++        copy["uid"] = uuid.uuid4().hex[:10]
+         self.pages.insert(self.current + 1, copy)
+         self._load_page(self.current + 1)
+         self._refresh_pages_list()
+@@ -3220,11 +3316,16 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         tid = card.data(Qt.UserRole)
+         menu = QtWidgets.QMenu(self)
+         menu.addAction("Use on this page", lambda: self.apply_canvas_template(tid))
++        menu.addAction("Design / brand guide...", lambda: self._template_guide(tid, card.text()))
+         if not tid.startswith("builtin:"):
+             menu.addAction("Rename...", lambda: self._rename_template("canvas", tid))
+             menu.addAction("Delete", lambda: self._delete_template("canvas", tid))
+         menu.exec_(self.template_list.mapToGlobal(pos))
+ 
++    def _template_guide(self, tid, name):
++        from windows.brand_guide_dialog import edit_template_guide
++        edit_template_guide(self, tid, name.rstrip(" *"))
++
+     def _rename_template(self, kind, tid):
+         entry = self.templates.get(kind, tid)
+         if entry is None:
+@@ -3598,7 +3699,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+     # a fresh design (File > New project). Saved templates and text styles live in the user's folder and stay.
+     def is_dirty(self):
+         self.commit()
+-        return bool(self._history) and self._history[-1][0] != self._clean_key
++        return bool(self._history) and self._state_key() != self._clean_key
+ 
+     def confirm_new_design(self, parent=None):
+         """Offer to save the design before it is cleared. True when it is fine to go ahead."""
+@@ -3952,7 +4053,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         with open(path, "w", encoding="utf-8") as handle:
+             json.dump(self.design_dict(), handle)
+         self.commit()
+-        self._clean_key = self._history[-1][0] if self._history else None
++        self._clean_key = self._state_key()
+         return True
+ 
+     def open_design(self):
+@@ -3962,6 +4063,21 @@ class ThumbnailEditor(QtWidgets.QWidget):
+             with open(path, encoding="utf-8") as handle:
+                 self.load_design(json.load(handle))
+ 
++    def _open_export_center(self):
++        from classes.app import get_app
++        get_app().window.show_export_center("pictures")
++
++    def render_page_image(self, index):
++        """One page as an image (the page being edited is taken from the live scene)."""
++        if index == self.current:
++            self.snapshot_page()
++            return render_scene(self.scene)
++        scene = PageScene(self.width_px, self.height_px, self.store)
++        fill_scene(scene, self.pages[index])
++        image = render_scene(scene)
++        scene.deleteLater()
++        return image
++
+     def render_all_pages(self):
+         self.snapshot_page()
+         images = []
+@@ -3995,7 +4111,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
+             self.write_pdf(path)
+ 
+     def write_pdf(self, path, dpi=150):
+-        images = self.render_all_pages()
++        self.write_pdf_images(self.render_all_pages(), path, dpi)
++
++    def write_pdf_images(self, images, path, dpi=150):
+         pdf = QtGui.QPdfWriter(path)
+         pdf.setResolution(dpi)
+         pdf.setPageSize(QtGui.QPageSize(QtCore.QSizeF(self.width_px / dpi * 25.4, self.height_px / dpi * 25.4),
+diff --git a/src/windows/video_templates.py b/src/windows/video_templates.py
+index 31ac665..2a19996 100644
+--- a/src/windows/video_templates.py
++++ b/src/windows/video_templates.py
+@@ -623,13 +623,22 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
+ 
+     def video_menu(self, pos):
+         card = self.video_list.itemAt(pos)
+-        entry = self.templates.get("video", card.data(Qt.UserRole)) if card else None
+-        if entry is None:
++        if card is None:
+             return
++        entry = self.templates.get("video", card.data(Qt.UserRole))
+         menu = QtWidgets.QMenu(self)
+-        rename = menu.addAction("Rename...")
+-        delete = menu.addAction("Delete")
++        guide = menu.addAction("Design / brand guide...")
++        rename = delete = None
++        if entry is not None:
++            rename = menu.addAction("Rename...")
++            delete = menu.addAction("Delete")
+         chosen = menu.exec_(self.video_list.mapToGlobal(pos))
++        if chosen is guide:
++            from windows.brand_guide_dialog import edit_template_guide
++            edit_template_guide(self, card.data(Qt.UserRole), card.text().rstrip(" *"))
++            return
++        if entry is None:
++            return
+         if chosen is rename:
+             name, ok = QtWidgets.QInputDialog.getText(self, "Rename template", "Name", text=entry["name"])
+             if ok:
+diff --git a/src/windows/views/files_listview.py b/src/windows/views/files_listview.py
+index 6268d42..6972332 100644
+--- a/src/windows/views/files_listview.py
++++ b/src/windows/views/files_listview.py
+@@ -287,6 +287,10 @@ class FilesListView(QListView):
+                 action.triggered.connect(lambda: get_app().window.actionProfileEdit_trigger(file_profile, duplicate=True))
+             menu.addMenu(profile_menu)
+ 
++            folders = getattr(self.win, "file_folders", None)
++            if folders is not None:
++                picked = self.win.files_model.selected_file_ids() or [file_id]
++                folders.move_selected_menu(menu, picked if file_id in picked else [file_id])
+             add_bound_action(menu, self.win, "actionFile_Properties", _("File Properties"), "actionFile_Properties_trigger")
+             menu.addSeparator()
+             add_bound_action(menu, self.win, "actionRemove_from_Project", _("Remove from Project"), "actionRemove_from_Project_trigger")
+diff --git a/src/windows/views/files_treeview.py b/src/windows/views/files_treeview.py
+index d9f0376..10d01eb 100644
+--- a/src/windows/views/files_treeview.py
++++ b/src/windows/views/files_treeview.py
+@@ -280,6 +280,10 @@ class FilesTreeView(NameColumnKeyboardSearchMixin, QTreeView):
+                 action.triggered.connect(lambda: get_app().window.actionProfileEdit_trigger(file_profile))
+             menu.addMenu(profile_menu)
+ 
++            folders = getattr(self.win, "file_folders", None)
++            if folders is not None:
++                picked = self.win.files_model.selected_file_ids() or [file_id]
++                folders.move_selected_menu(menu, picked if file_id in picked else [file_id])
+             add_bound_action(menu, self.win, "actionFile_Properties", _("File Properties"), "actionFile_Properties_trigger")
+             menu.addSeparator()
+             add_bound_action(menu, self.win, "actionRemove_from_Project", _("Remove from Project"), "actionRemove_from_Project_trigger")
+-- 
+2.36.0.windows.1
+

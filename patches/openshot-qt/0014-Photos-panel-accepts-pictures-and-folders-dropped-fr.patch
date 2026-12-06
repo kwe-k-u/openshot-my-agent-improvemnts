@@ -1,0 +1,492 @@
+From 57f2ef2da5926a8a19b17623a7362cc742181ba8 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Sun, 1 Nov 2026 09:53:35 +0000
+Subject: [PATCH 14/35] Photos panel accepts pictures and folders dropped from
+ Explorer
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/windows/thumbnail_editor.py | 320 +++++++++++++++++++++++++++++++-
+ 1 file changed, 313 insertions(+), 7 deletions(-)
+
+diff --git a/src/windows/thumbnail_editor.py b/src/windows/thumbnail_editor.py
+index 6ecc74e..ef07ef7 100644
+--- a/src/windows/thumbnail_editor.py
++++ b/src/windows/thumbnail_editor.py
+@@ -261,12 +261,16 @@ class ImageStore:
+         return self.pixmaps[key]
+ 
+ 
++MAX_PHOTO_ZOOM = 8.0     # how far a photo can be zoomed inside its frame
++
++
+ class PageScene(QtWidgets.QGraphicsScene):
+     geometry_changed = pyqtSignal(object)
+     edit_requested = pyqtSignal(object)
+     interaction_finished = pyqtSignal()
+     swap_requested = pyqtSignal(object, object, QtCore.QPointF)
+     context_requested = pyqtSignal(object, QtCore.QPoint)
++    crop_changed = pyqtSignal(object)    # a photo entered/left crop mode or was moved/zoomed inside its frame
+ 
+     def __init__(self, width, height, store, parent=None):
+         super().__init__(parent)
+@@ -280,6 +284,7 @@ class PageScene(QtWidgets.QGraphicsScene):
+         self.angle_snap = angle_snap.enabled    # rotation snaps to 0 / 90 / 180 / 270 degrees
+         self.angle_label = None      # (scene point, text, snapped) shown while rotating
+         self.show_zones = True       # draw the social-app safe zones (editor only)
++        self.crop_item = None        # the photo being cropped (its picture can be dragged inside the frame)
+         self.canvas = QtCore.QRectF(0, 0, width, height)
+         self.background = QtWidgets.QGraphicsRectItem(self.canvas)
+         self.background.setPen(QtGui.QPen(Qt.NoPen))
+@@ -290,6 +295,7 @@ class PageScene(QtWidgets.QGraphicsScene):
+         self.addItem(self.overlay)
+         self.set_canvas_size(width, height)
+         self.selectionChanged.connect(self.sync_overlay)
++        self.selectionChanged.connect(self._leave_crop_if_deselected)
+ 
+     def set_canvas_size(self, width, height):
+         self.canvas = QtCore.QRectF(0, 0, width, height)
+@@ -309,8 +315,26 @@ class PageScene(QtWidgets.QGraphicsScene):
+         """Keep the handle overlay on the one selected item (it floats above every layer)."""
+         selected = [i for i in self.selectedItems() if isinstance(i, BoxItem)]
+         target = selected[0] if len(selected) == 1 and selected[0].isVisible() and not self.exporting else None
++        if target is not None and target is self.crop_item:
++            target = None            # cropping has its own handles
+         self.overlay.attach(target)
+ 
++    def _leave_crop_if_deselected(self):
++        item = self.crop_item
++        if item is not None and (item.scene() is not self or not item.isSelected() or len(self.selectedItems()) > 1):
++            item.set_cropping(False)
++
++    def wheelEvent(self, event):
++        """While cropping, the mouse wheel zooms the picture around the pointer."""
++        item = self.crop_item
++        if item is not None and item.scene() is self:
++            point = item.mapFromScene(event.scenePos())
++            if item.shape().contains(point) and event.delta():
++                item.zoom_at(point, 1.1 ** (event.delta() / 120.0))
++                event.accept()
++                return
++        super().wheelEvent(event)
++
+     # snapping guides
+     def snap_threshold(self):
+         return SNAP_PIXELS / max(self.zoom, 0.05)
+@@ -762,6 +786,7 @@ class BoxItem(QtWidgets.QGraphicsItem):
+ class ImageItem(BoxItem):
+     KIND = "image"
+     LABEL = "Photo"
++    CROP_HINT = "Drag to move  \u00b7  scroll or drag a corner to zoom  \u00b7  Enter to finish"
+ 
+     def __init__(self, width, height, key=None):
+         super().__init__(width, height)
+@@ -770,11 +795,164 @@ class ImageItem(BoxItem):
+         self.focus_x = 0.5
+         self.focus_y = 0.5
+         self.radius = 0
++        self.cropping = False        # crop mode: the whole picture is shown and can be dragged inside the frame
++        self._crop_drag = None
+ 
+     def pixmap(self):
+         scene = self.scene()
+         return scene.store.pixmap(self.key) if (scene and self.key) else None
+ 
++    # ---- the picture's rectangle inside the frame (item coordinates); it always covers the frame
++    def image_rect(self):
++        pixmap = self.pixmap()
++        if pixmap is None:
++            return None
++        scale = max(self.w / pixmap.width(), self.h / pixmap.height()) * self.zoom
++        draw_w, draw_h = pixmap.width() * scale, pixmap.height() * scale
++        return QtCore.QRectF((self.w - draw_w) * self.focus_x, (self.h - draw_h) * self.focus_y, draw_w, draw_h)
++
++    def set_image_rect(self, rect):
++        """Place the picture (its width sets the zoom, its corner the position), kept covering the frame."""
++        pixmap = self.pixmap()
++        if pixmap is None:
++            return
++        base = max(self.w / pixmap.width(), self.h / pixmap.height())
++        zoom = min(MAX_PHOTO_ZOOM, max(1.0, rect.width() / (pixmap.width() * base)))
++        draw_w, draw_h = pixmap.width() * base * zoom, pixmap.height() * base * zoom
++        left = min(0.0, max(self.w - draw_w, rect.left()))
++        top = min(0.0, max(self.h - draw_h, rect.top()))
++        self.prepareGeometryChange()
++        self.zoom = zoom
++        self.focus_x = left / (self.w - draw_w) if draw_w - self.w > 1e-6 else 0.5
++        self.focus_y = top / (self.h - draw_h) if draw_h - self.h > 1e-6 else 0.5
++        self.update()
++        scene = self.scene()
++        if scene is not None:
++            scene.crop_changed.emit(self)
++
++    def zoom_at(self, point, factor):
++        """Zoom by `factor` keeping the picture point under `point` (item coordinates) where it is."""
++        rect = self.image_rect()
++        if rect is not None:
++            self.set_image_rect(QtCore.QRectF(point.x() - (point.x() - rect.left()) * factor,
++                                              point.y() - (point.y() - rect.top()) * factor,
++                                              rect.width() * factor, rect.height() * factor))
++
++    def nudge_image(self, dx, dy):
++        rect = self.image_rect()
++        if rect is not None:
++            self.set_image_rect(rect.translated(dx, dy))
++
++    def set_cropping(self, on):
++        scene = self.scene()
++        if scene is None or on == self.cropping or (on and self.pixmap() is None):
++            return
++        if on and scene.crop_item is not None and scene.crop_item is not self:
++            scene.crop_item.set_cropping(False)
++        self.prepareGeometryChange()
++        self.cropping = on
++        self._crop_drag = None
++        self.setFlag(QtWidgets.QGraphicsItem.ItemIsMovable, not on)     # dragging moves the picture, not the frame
++        self.setAcceptHoverEvents(on)
++        if on:
++            scene.crop_item = self
++        elif scene.crop_item is self:
++            scene.crop_item = None
++        scene.sync_overlay()
++        self.update()
++        scene.crop_changed.emit(self)
++
++    def _crop_corner(self, pos):
++        """The corner (0|1, 0|1) of the picture under an item-space point, or None."""
++        rect = self.image_rect()
++        if rect is None:
++            return None
++        reach = self.handle_size() * 1.2
++        for hx in (0, 1):
++            for hy in (0, 1):
++                corner = QtCore.QPointF(rect.left() + hx * rect.width(), rect.top() + hy * rect.height())
++                if abs(pos.x() - corner.x()) <= reach and abs(pos.y() - corner.y()) <= reach:
++                    return hx, hy
++        return None
++
++    def boundingRect(self):
++        rect = super().boundingRect()
++        if self.cropping:
++            image = self.image_rect()
++            if image is not None:
++                unit = 1.0 / self.zoom_factor()
++                rect = rect.united(image.adjusted(-8 * unit, -8 * unit, 8 * unit, 8 * unit))
++                rect = rect.adjusted(0, 0, 0, 70 * unit)
++        return rect
++
++    def shape(self):
++        path = super().shape()
++        if self.cropping:
++            image = self.image_rect()
++            if image is not None:
++                path.setFillRule(Qt.WindingFill)      # the picture overlaps the frame; odd-even would punch a hole
++                path.addRect(image)
++        return path
++
++    def mousePressEvent(self, event):
++        scene = self.scene()
++        if self.cropping and scene is not None and event.button() == Qt.LeftButton:
++            rect = self.image_rect()
++            corner = self._crop_corner(event.pos())
++            self._crop_drag = {"start": QtCore.QPointF(event.pos()), "rect": QtCore.QRectF(rect), "corner": corner}
++            scene.interacting = True
++            event.accept()
++            return
++        super().mousePressEvent(event)
++
++    def mouseMoveEvent(self, event):
++        drag = self._crop_drag
++        if drag is None:
++            super().mouseMoveEvent(event)
++            return
++        rect, pos = drag["rect"], event.pos()
++        if drag["corner"] is None:
++            delta = pos - drag["start"]
++            self.set_image_rect(rect.translated(delta.x(), delta.y()))
++        else:
++            hx, hy = drag["corner"]
++            anchor = QtCore.QPointF(rect.left() + (1 - hx) * rect.width(), rect.top() + (1 - hy) * rect.height())
++            factor = max(abs(pos.x() - anchor.x()) / rect.width(), abs(pos.y() - anchor.y()) / rect.height(), 0.05)
++            self.set_image_rect(QtCore.QRectF(anchor.x() + (rect.left() - anchor.x()) * factor,
++                                              anchor.y() + (rect.top() - anchor.y()) * factor,
++                                              rect.width() * factor, rect.height() * factor))
++        event.accept()
++
++    def mouseReleaseEvent(self, event):
++        if self._crop_drag is not None:
++            self._crop_drag = None
++            scene = self.scene()
++            if scene is not None:
++                scene.interacting = False
++                scene.interaction_finished.emit()
++            event.accept()
++            return
++        super().mouseReleaseEvent(event)
++
++    def hoverMoveEvent(self, event):
++        corner = self._crop_corner(event.pos()) if self.cropping else None
++        if corner is None:
++            self.setCursor(Qt.SizeAllCursor)
++        else:
++            self.setCursor(Qt.SizeFDiagCursor if corner[0] == corner[1] else Qt.SizeBDiagCursor)
++        super().hoverMoveEvent(event)
++
++    def mouseDoubleClickEvent(self, event):
++        scene = self.scene()
++        if scene is not None:
++            if self.cropping:
++                self.set_cropping(False)
++            elif self.pixmap() is not None:
++                self.set_cropping(True)
++            else:
++                scene.edit_requested.emit(self)     # an empty slot: pick a photo
++        event.accept()
++
+     def paint_content(self, painter):
+         scene = self.scene()
+         rect = QtCore.QRectF(0, 0, self.w, self.h)
+@@ -793,16 +971,56 @@ class ImageItem(BoxItem):
+                 painter.setFont(QtGui.QFont("Sans", max(8, int(min(self.w, self.h) / 9))))
+                 painter.drawText(rect, Qt.AlignCenter | Qt.TextWordWrap, "+\nPick or drop a photo")
+             return
++        target = self.image_rect()
++        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
++        showing_crop = self.cropping and scene is not None and not scene.exporting and not scene.thumbnail
++        if showing_crop:
++            painter.save()
++            painter.setOpacity(painter.opacity() * 0.35)      # the part of the picture outside the frame
++            painter.drawPixmap(target, pixmap, QtCore.QRectF(pixmap.rect()))
++            painter.restore()
+         path = QtGui.QPainterPath()
+         path.addRoundedRect(rect, self.radius, self.radius)
+         painter.save()
+         painter.setClipPath(path)
+-        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+-        scale = max(self.w / pixmap.width(), self.h / pixmap.height()) * self.zoom
+-        draw_w, draw_h = pixmap.width() * scale, pixmap.height() * scale
+-        target = QtCore.QRectF((self.w - draw_w) * self.focus_x, (self.h - draw_h) * self.focus_y, draw_w, draw_h)
+         painter.drawPixmap(target, pixmap, QtCore.QRectF(pixmap.rect()))
+         painter.restore()
++        if showing_crop:
++            self._paint_crop_chrome(painter, target)
++
++    def _paint_crop_chrome(self, painter, image):
++        unit = 1.0 / self.zoom_factor()
++        frame = QtCore.QRectF(0, 0, self.w, self.h)
++        painter.save()
++        painter.setBrush(Qt.NoBrush)
++        grid = QtGui.QPen(QtGui.QColor(255, 255, 255, 110), 0)
++        painter.setPen(grid)
++        for n in (1, 2):                                       # rule-of-thirds guides inside the frame
++            painter.drawLine(QtCore.QPointF(self.w * n / 3, 0), QtCore.QPointF(self.w * n / 3, self.h))
++            painter.drawLine(QtCore.QPointF(0, self.h * n / 3), QtCore.QPointF(self.w, self.h * n / 3))
++        painter.setPen(QtGui.QPen(QtGui.QColor("#2a82da"), 1.5 * unit))
++        painter.drawRect(image)
++        painter.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 2.5 * unit))
++        painter.drawRect(frame)
++        size = self.handle_size() * 1.1
++        painter.setPen(QtGui.QPen(QtGui.QColor("#2a82da"), 0))
++        painter.setBrush(QtGui.QColor("#ffffff"))
++        for hx in (0, 1):
++            for hy in (0, 1):
++                cx, cy = image.left() + hx * image.width(), image.top() + hy * image.height()
++                painter.drawRect(QtCore.QRectF(cx - size / 2, cy - size / 2, size, size))
++        font = QtGui.QFont()
++        font.setPixelSize(max(2, int(14 * unit)))
++        painter.setFont(font)
++        metrics = QtGui.QFontMetricsF(font)
++        width, height = metrics.horizontalAdvance(self.CROP_HINT) + 20 * unit, metrics.height() + 10 * unit
++        pill = QtCore.QRectF(self.w / 2 - width / 2, self.h + 14 * unit, width, height)
++        painter.setPen(Qt.NoPen)
++        painter.setBrush(QtGui.QColor(30, 33, 38, 225))
++        painter.drawRoundedRect(pill, height / 2, height / 2)
++        painter.setPen(QtGui.QColor("#ffffff"))
++        painter.drawText(pill, Qt.AlignCenter, self.CROP_HINT)
++        painter.restore()
+ 
+     def extra(self):
+         return {"key": self.key, "zoom": self.zoom, "fx": self.focus_x, "fy": self.focus_y, "radius": self.radius}
+@@ -1424,6 +1642,36 @@ class LibraryList(QtWidgets.QListWidget):
+         data.setData(self.MIME, "\n".join(keys).encode("utf-8"))
+         return data
+ 
++    # Picture files dragged in from Explorer (or any file manager) are added to the list.
++    files_dropped = pyqtSignal(list)
++
++    @staticmethod
++    def _local_paths(mime):
++        return [u.toLocalFile() for u in mime.urls() if u.isLocalFile()] if mime.hasUrls() else []
++
++    def dragEnterEvent(self, event):
++        if self._local_paths(event.mimeData()):
++            event.setDropAction(Qt.CopyAction)
++            event.accept()
++        else:
++            event.ignore()
++
++    def dragMoveEvent(self, event):
++        if self._local_paths(event.mimeData()):
++            event.setDropAction(Qt.CopyAction)
++            event.accept()
++        else:
++            event.ignore()
++
++    def dropEvent(self, event):
++        paths = self._local_paths(event.mimeData())
++        if not paths:
++            event.ignore()
++            return
++        event.setDropAction(Qt.CopyAction)
++        event.accept()
++        self.files_dropped.emit(paths)
++
+ 
+ class TextEditDialog(QtWidgets.QDialog):
+     """Edit a text layer's words. Cancel is on the left and OK on the right."""
+@@ -1485,6 +1733,16 @@ class CanvasView(QtWidgets.QGraphicsView):
+ 
+     def keyPressEvent(self, event):
+         key = event.key()
++        crop = getattr(self.scene(), "crop_item", None)
++        if crop is not None and crop.scene() is self.scene():
++            if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Escape):
++                crop.set_cropping(False)
++                return
++            step = 10 if event.modifiers() & Qt.ShiftModifier else 1
++            move = {Qt.Key_Left: (-step, 0), Qt.Key_Right: (step, 0), Qt.Key_Up: (0, -step), Qt.Key_Down: (0, step)}.get(key)
++            if move:
++                crop.nudge_image(*move)
++                return
+         if key in (Qt.Key_Delete, Qt.Key_Backspace):
+             self.delete_pressed.emit()
+             return
+@@ -1548,6 +1806,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self.scene.selectionChanged.connect(self._on_selection_changed)
+         self.scene.geometry_changed.connect(self._on_geometry_changed)
+         self.scene.edit_requested.connect(self._edit_item)
++        self.scene.crop_changed.connect(self._on_crop_changed)
+         self.scene.interaction_finished.connect(self.commit)
+         self.scene.swap_requested.connect(self._on_swap)
+         self.scene.context_requested.connect(self._show_item_menu)
+@@ -1792,8 +2051,11 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         add = QtWidgets.QPushButton("Add photos from computer...")
+         add.clicked.connect(self.add_photos_dialog)
+         col.addWidget(add)
+-        col.addWidget(QtWidgets.QLabel("From your project. Click a photo to use it, or drag it onto the canvas."))
++        col.addWidget(QtWidgets.QLabel("From your project. Click a photo to use it, or drag it onto the canvas. You can also drop pictures or folders here from Explorer."))
+         self.library_list = self._card_list((92, 92), drag=True)
++        self.library_list.setAcceptDrops(True)
++        self.library_list.viewport().setAcceptDrops(True)
++        self.library_list.files_dropped.connect(self.add_photo_paths)
+         self.library_list.itemClicked.connect(lambda item: self.use_image(item.data(Qt.UserRole)))
+         self.library_list.customContextMenuRequested.connect(self._library_menu)
+         col.addWidget(self.library_list, 1)
+@@ -2012,7 +2274,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+     def _image_props(self):
+         from windows.editor_widgets import Card, SliderField, SnapSlider
+         self.zoom_spin = QtWidgets.QDoubleSpinBox()
+-        self.zoom_spin.setRange(1.0, 5.0)
++        self.zoom_spin.setRange(1.0, MAX_PHOTO_ZOOM)
+         self.zoom_spin.setSingleStep(0.1)
+         self.zoom_spin.valueChanged.connect(lambda _=0: None if self._loading else self._apply_image())
+         self.fx_slider = SnapSlider(Qt.Horizontal)
+@@ -2022,11 +2284,15 @@ class ThumbnailEditor(QtWidgets.QWidget):
+             slider.set_snaps([50])
+             slider.valueChanged.connect(lambda _=0: None if self._loading else self._apply_image())
+         self.img_radius_spin = self._spin(0, 1000, self._apply_image)
++        self.crop_button = QtWidgets.QPushButton("Crop photo")
++        self.crop_button.setToolTip("Drag the picture inside its frame, scroll to zoom (double-click the photo also works)")
++        self.crop_button.clicked.connect(self.toggle_crop)
+         replace = QtWidgets.QPushButton("Replace photo...")
+         replace.clicked.connect(self.replace_selected_photo)
+         clear = QtWidgets.QPushButton("Empty this slot")
+         clear.clicked.connect(self.clear_selected_photo)
+         card = Card("Photo")
++        card.add(self.crop_button)
+         card.add(SliderField("Zoom", self.zoom_spin, "×", snaps=(1.0, 2.0, 3.0)))
+         card.add(SliderField("Shift left / right", self.fx_slider, "%"))
+         card.add(SliderField("Shift up / down", self.fy_slider, "%"))
+@@ -2431,9 +2697,20 @@ class ThumbnailEditor(QtWidgets.QWidget):
+     def add_photos_dialog(self):
+         """Photos picked here go to the list in the Photos panel; click one there to put it on the canvas."""
+         paths, _filter = QtWidgets.QFileDialog.getOpenFileNames(self, "Add photos", "", IMAGE_FILTER)
++        self.add_photo_paths(paths)
++
++    def add_photo_paths(self, paths):
++        """Add picture files (and the pictures inside any dropped folders) to the Photos panel."""
++        added = 0
+         for path in paths:
+-            if QtGui.QImageReader(path).size().isValid():
++            if os.path.isdir(path):
++                inside = [os.path.join(path, name) for name in sorted(os.listdir(path))]
++                added += self.add_photo_paths([p for p in inside if os.path.isfile(p)])
++            elif QtGui.QImageReader(path).size().isValid():
++                before = len(self.library)
+                 self._add_library(os.path.normpath(path))
++                added += len(self.library) - before
++        return added
+ 
+     def _on_files_dropped(self, paths, scene_pos):
+         for path in paths:
+@@ -2862,6 +3139,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
+             menu.addAction("Save text style as template...", self.save_text_style)
+             menu.addSeparator()
+         elif isinstance(item, ImageItem):
++            if item.key:
++                menu.addAction("Done cropping" if item.cropping else "Crop photo", self.toggle_crop)
+             menu.addAction("Replace photo...", self.replace_selected_photo)
+             if item.key:
+                 menu.addAction("Empty this slot", self.clear_selected_photo)
+@@ -2889,7 +3168,30 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self._schedule_thumb()
+         self._changed(True)
+ 
++    def toggle_crop(self):
++        item = self.single_item()
++        if isinstance(item, ImageItem) and item.key:
++            item.set_cropping(not item.cropping)
++            self.view.setFocus()      # so Enter / Esc / arrow keys reach the canvas
++
++    def _on_crop_changed(self, item):
++        """The picture was moved or zoomed in its frame (or crop mode started or ended): sync the panel."""
++        if item is not self.single_item() or not isinstance(item, ImageItem):
++            return
++        self._loading = True
++        try:
++            self.zoom_spin.setValue(item.zoom)
++            self.fx_slider.setValue(int(round(item.focus_x * 100)))
++            self.fy_slider.setValue(int(round(item.focus_y * 100)))
++            self.crop_button.setText("Done cropping" if item.cropping else "Crop photo")
++            self._base_image = self._read_image_style()
++        finally:
++            self._loading = False
++        self._changed()
++        self._schedule_thumb()
++
+     def _reset_photo_view(self, item):
++        item.prepareGeometryChange()
+         item.zoom, item.focus_x, item.focus_y = 1.0, 0.5, 0.5
+         item.update()
+         self._on_selection_changed()
+@@ -2961,6 +3263,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
+                 self.fx_slider.setValue(int(item.focus_x * 100))
+                 self.fy_slider.setValue(int(item.focus_y * 100))
+                 self.img_radius_spin.setValue(int(item.radius))
++                self.crop_button.setText("Done cropping" if item.cropping else "Crop photo")
++                self.crop_button.setEnabled(bool(item.key))
+                 self._base_image = self._read_image_style()
+             elif isinstance(item, TextItem):
+                 self.kind_stack.setCurrentIndex(1)
+@@ -3085,6 +3389,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         changes = self._changed_only(now, self._base_image)
+         self._base_image = now
+         for item in items:
++            if item.cropping:
++                item.prepareGeometryChange()      # the crop view's bounds depend on zoom and position
+             for key, value in changes.items():
+                 setattr(item, key, value)
+         self._batch_done(items)
+-- 
+2.36.0.windows.1
+

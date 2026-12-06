@@ -1,0 +1,70 @@
+From d12e3edc2d134767551a79f0e4e4cf30066d9a5a Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Sat, 31 Oct 2026 11:34:26 +0000
+Subject: [PATCH 08/35] Draw template placeholders as dashed numbered cards on
+ the timeline
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../views/timeline_backend/paint/clip.py      | 39 +++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/src/windows/views/timeline_backend/paint/clip.py b/src/windows/views/timeline_backend/paint/clip.py
+index 5177f36..bb351b8 100644
+--- a/src/windows/views/timeline_backend/paint/clip.py
++++ b/src/windows/views/timeline_backend/paint/clip.py
+@@ -1093,12 +1093,51 @@ class ClipPainter(ItemHeaderMixin, BasePainter):
+             else:
+                 painter.fillRect(inner_rect, QBrush(overlay))
+ 
++    def _draw_placeholder_card(self, painter, inner, slot, segment):
++        """Paint an empty template slot as a dashed card with its number and a drop hint."""
++        card = QRectF(inner).adjusted(2.0, 2.0, -2.0, -2.0)
++        if card.width() < 4.0 or card.height() < 4.0:
++            return
++        painter.setRenderHint(QPainter.Antialiasing, True)
++        painter.fillRect(inner, QColor(26, 30, 40))
++        accent = QColor(255, 196, 60)
++        fill = QColor(accent)
++        fill.setAlpha(36)
++        pen = QPen(accent, 1.5, Qt.DashLine)
++        painter.setPen(pen)
++        painter.setBrush(fill)
++        painter.drawRoundedRect(card, 6.0, 6.0)
++
++        # Keep the text anchored to the clip start so it stays visible while scrolled
++        left = card.left() - float(segment.get("offset_px", 0.0) or 0.0)
++        label_rect = QRectF(max(card.left(), left) + 6.0, card.top(),
++                            card.right() - max(card.left(), left) - 10.0, card.height())
++        if label_rect.width() < 10.0:
++            return
++        font = painter.font()
++        font.setBold(True)
++        font.setPixelSize(max(9, min(13, int(card.height() * 0.4))))
++        painter.setFont(font)
++        painter.setPen(accent)
++        number = int(slot.get("slot", 0) or 0) + 1
++        text = "%d  Drop video or photo" % number
++        if label_rect.width() < 120.0:
++            text = str(number)
++        painter.drawText(label_rect, Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine, text)
++
+     def _draw_clip_contents(self, painter, clip, inner_rect, segment):
+         bw = float(self.border_width or 0.0)
+         inner = inner_rect.adjusted(bw, bw, -bw, -bw)
+         painter.save()
+         painter.setClipRect(inner)
+ 
++        data = getattr(clip, "data", None)
++        slot = data.get("placeholder") if isinstance(data, dict) else None
++        if isinstance(slot, dict):
++            self._draw_placeholder_card(painter, inner, slot, segment)
++            painter.restore()
++            return [], False, None
++
+         has_waveform = self._draw_waveform(painter, clip, inner, segment)
+         pending_thumbs = False
+         if not has_waveform:
+-- 
+2.36.0.windows.1
+

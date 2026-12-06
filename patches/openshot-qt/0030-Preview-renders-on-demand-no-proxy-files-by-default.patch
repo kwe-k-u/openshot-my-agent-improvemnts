@@ -1,0 +1,83 @@
+From e31383d2c7d1170f6f0831a254deffc5f2640011 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Thu, 19 Nov 2026 19:41:34 +0000
+Subject: [PATCH 30/35] Preview renders on demand: no proxy files by default
+
+The preview quality menu drops the proxy actions and says frames are
+rendered on demand around the playhead. Auto-Optimize defaults to "never"
+and the old "ask" setting counts as off; the per-file Optimize menu stays
+for anyone who wants proxies.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/settings/_default.settings |  2 +-
+ src/windows/auto_optimize.py   |  5 ++++-
+ src/windows/preview_quality.py | 16 ++++++----------
+ 3 files changed, 11 insertions(+), 12 deletions(-)
+
+diff --git a/src/settings/_default.settings b/src/settings/_default.settings
+index 27d9923..b1ea658 100644
+--- a/src/settings/_default.settings
++++ b/src/settings/_default.settings
+@@ -418,7 +418,7 @@
+     "category": "Optimize",
+     "setting": "auto-optimize",
+     "type": "dropdown",
+-    "value": "ask",
++    "value": "never",
+     "values": [
+       {"value": "ask", "name": "Ask"},
+       {"value": "always", "name": "Always"},
+diff --git a/src/windows/auto_optimize.py b/src/windows/auto_optimize.py
+index 4c02c53..d242854 100644
+--- a/src/windows/auto_optimize.py
++++ b/src/windows/auto_optimize.py
+@@ -55,7 +55,10 @@ class AutoOptimizeController(QObject):
+         choice = self.app.project.get("auto_optimize")
+         if isinstance(choice, bool):
+             return "always" if choice else "never"
+-        return self.app.get_settings().get("auto-optimize") or "ask"
++        # The preview renders on demand at the chosen preview size, so proxy copies are never made unless the user
++        # turns Auto-Optimize on ("Always"); the old "Ask" suggestion is treated as off.
++        setting = self.app.get_settings().get("auto-optimize") or "never"
++        return "never" if setting == "ask" else setting
+ 
+     def changed(self, action):
+         if action.type == "load":
+diff --git a/src/windows/preview_quality.py b/src/windows/preview_quality.py
+index a8793e7..a91aa28 100644
+--- a/src/windows/preview_quality.py
++++ b/src/windows/preview_quality.py
+@@ -4,8 +4,8 @@
+ 
+  The preview is drawn by libopenshot at the size of the preview widget. At "Half" or "Quarter" it renders 4 or 16
+  times fewer pixels and the picture is stretched to the widget, which makes heavy clips and effects play smoothly.
+- Exports always use the full project size. The choice is remembered. "Optimize" builds small proxy copies of the
+- videos for even smoother playback, using the editor's existing proxy service.
++ Exports always use the full project size. The choice is remembered. Frames are rendered on demand around the
++ playhead; no proxy files are written (the per-file "Optimize" menu still exists for anyone who wants them).
+ """
+ 
+ import json
+@@ -234,14 +234,10 @@ def build_menu(button, window):
+         action.triggered.connect(lambda _checked=False, value=height: set_height(value))
+         group.addAction(action)
+     menu.addSeparator()
+-    optimize = menu.addAction("Optimize large videos now (proxies)")
+-    optimize.setToolTip("Makes small copies of big videos so they play smoothly. Exports still use the originals.")
+-    optimize.triggered.connect(lambda: window.statusBar.showMessage(
+-        "Optimizing %d video(s) for smooth playback..." % optimize_all(window), 5000))
+-    auto = menu.addAction("Optimize new videos automatically")
+-    auto.setCheckable(True)
+-    auto.setChecked(state["auto_optimize"])
+-    auto.toggled.connect(set_auto_optimize)
++    note = menu.addAction("Rendered on demand - no proxy files")
++    note.setEnabled(False)
++    note.setToolTip("The preview decodes only the frames around the playhead, at the size chosen above. "
++                    "Nothing is written to disk, and changing the size frees the old frames at once.")
+     return menu
+ 
+ 
+-- 
+2.36.0.windows.1
+

@@ -1,0 +1,1694 @@
+From 900e4b7692c12a6ddd951828c87f1b9887a7d1c8 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Fri, 30 Oct 2026 16:35:00 +0000
+Subject: [PATCH 06/35] Add MCP server so AI agents can use the editor, with
+ per-agent permissions
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/classes/mcp/__init__.py       |   4 +
+ src/classes/mcp/manager.py        | 213 ++++++++++++
+ src/classes/mcp/permissions.py    | 233 +++++++++++++
+ src/classes/mcp/server.py         | 165 +++++++++
+ src/classes/mcp/tools.py          | 535 ++++++++++++++++++++++++++++++
+ src/tests/test_mcp_permissions.py |  65 ++++
+ src/windows/audio_panel.py        |  26 +-
+ src/windows/main_window.py        |  16 +
+ src/windows/mcp_settings.py       | 319 ++++++++++++++++++
+ 9 files changed, 1575 insertions(+), 1 deletion(-)
+ create mode 100644 src/classes/mcp/__init__.py
+ create mode 100644 src/classes/mcp/manager.py
+ create mode 100644 src/classes/mcp/permissions.py
+ create mode 100644 src/classes/mcp/server.py
+ create mode 100644 src/classes/mcp/tools.py
+ create mode 100644 src/tests/test_mcp_permissions.py
+ create mode 100644 src/windows/mcp_settings.py
+
+diff --git a/src/classes/mcp/__init__.py b/src/classes/mcp/__init__.py
+new file mode 100644
+index 0000000..f78e7f5
+--- /dev/null
++++ b/src/classes/mcp/__init__.py
+@@ -0,0 +1,4 @@
++"""
++ @file
++ @brief MCP (Model Context Protocol) server that lets AI agents use the editor, with access controls
++"""
+diff --git a/src/classes/mcp/manager.py b/src/classes/mcp/manager.py
+new file mode 100644
+index 0000000..52ea3d2
+--- /dev/null
++++ b/src/classes/mcp/manager.py
+@@ -0,0 +1,213 @@
++"""
++ @file
++ @brief Ties the MCP server to the editor: permission checks, running tools on the UI thread, asking the user
++
++ HTTP requests arrive on server threads. The Gateway checks the agent's permissions, rate limit and folder scope
++ there; the tool itself (and any "ask me first" prompt) then runs on the UI thread through the Bridge, because
++ the editor's data and widgets may only be touched from there.
++"""
++
++import json
++import os
++import threading
++import time
++
++from qt_api import QtCore, QtWidgets, QObject, pyqtSignal, pyqtSlot
++
++from classes import info
++from classes.logger import log
++from classes.mcp import permissions
++from classes.mcp.server import McpServer
++from classes.mcp.tools import Context, Deferred, Image, ToolError, build_tools
++
++WAIT_SECONDS = 3600    # longest a tool call may take (speech to text can be slow)
++
++
++class _Job:
++    def __init__(self, fn):
++        self.fn, self.event, self.result, self.error = fn, threading.Event(), None, None
++
++    def run(self):
++        try:
++            self.result = self.fn()
++        except BaseException as ex:    # pylint: disable=broad-except
++            self.error = ex
++        self.event.set()
++
++
++class Bridge(QObject):
++    request = pyqtSignal(object)
++
++    def __init__(self):
++        super().__init__()
++        self.request.connect(self._run, QtCore.Qt.QueuedConnection)
++
++    @pyqtSlot(object)
++    def _run(self, job):
++        job.run()
++
++    def call(self, fn):
++        """Run fn on the UI thread and return its result (or raise its error)."""
++        job = _Job(fn)
++        if threading.current_thread() is threading.main_thread():
++            job.run()
++        else:
++            self.request.emit(job)
++            if not job.event.wait(WAIT_SECONDS):
++                raise TimeoutError("the editor did not answer in time")
++        if job.error is not None:
++            raise job.error
++        return job.result
++
++
++class Gateway:
++    def __init__(self, app, store, audit, bridge):
++        self.store, self.audit, self.bridge = store, audit, bridge
++        self.rate = permissions.RateLimiter()
++        self.tools = build_tools()
++        self.ctx = Context(app)
++        self._saved = 0.0
++
++    # ---- listing
++    def list_tools(self, agent):
++        listed = []
++        for tool in self.tools.values():
++            if self.store.mode(agent, tool.category) == "deny":
++                continue
++            listed.append({"name": tool.name, "description": tool.description, "inputSchema": tool.schema,
++                           "annotations": {"readOnlyHint": tool.category == "observe", "openWorldHint": False}})
++        return listed
++
++    # ---- calling
++    @staticmethod
++    def _result(data, error=False):
++        if isinstance(data, Image):
++            import base64
++            content = [{"type": "image", "data": base64.b64encode(data.png).decode("ascii"), "mimeType": "image/png"}]
++            if data.text:
++                content.append({"type": "text", "text": data.text})
++            return {"content": content, "isError": False}
++        text = data if isinstance(data, str) else json.dumps(data, default=str)
++        return {"content": [{"type": "text", "text": text}], "isError": bool(error)}
++
++    def _deny(self, agent, name, args, message, outcome="denied"):
++        self.audit.add(agent, name, self._summary(args), outcome + ": " + message)
++        return self._result(message, error=True)
++
++    @staticmethod
++    def _summary(args):
++        try:
++            return json.dumps(args, default=str)
++        except (TypeError, ValueError):
++            return str(args)
++
++    def call_tool(self, agent, name, args):
++        tool = self.tools.get(name)
++        if tool is None or not isinstance(args, dict):
++            return self._deny(agent, str(name), args, "Unknown tool or bad arguments.", "error")
++        if not self.rate.allow(agent):
++            return self._deny(agent, name, args, "Too many calls: this agent is limited to %s per minute." % agent.get("rate"), "rate-limited")
++        try:
++            needs = tool.needs(args)
++        except Exception:    # pylint: disable=broad-except
++            return self._deny(agent, name, args, "Bad arguments.", "error")
++        modes = {c: self.store.mode(agent, c) for c in needs}
++        blocked = sorted(c for c, m in modes.items() if m == "deny")
++        if blocked:
++            names = {c[0]: c[1] for c in permissions.CATEGORIES}
++            return self._deny(agent, name, args, "Not permitted: this agent has no access to '%s'. The user can change this in the editor (File > AI Agents)." %
++                              "', '".join(names[c] for c in blocked))
++        folders = agent.get("folders") or []
++        for path in tool.paths(args):
++            if path and not permissions.within(path, folders):
++                where = ("allowed folders: " + ", ".join(folders)) if folders else "no folders are allowed for this agent"
++                return self._deny(agent, name, args, "Path not allowed (%s): %s" % (where, path))
++        ask = sorted(c for c, m in modes.items() if m == "ask")
++
++        def run_here():
++            if ask and not self.approve(agent, tool, args, ask):
++                return ("denied", None)
++            return ("ok", tool.handler(self.ctx, args))
++
++        try:
++            state, data = self.bridge.call(run_here)
++            if state == "denied":
++                return self._deny(agent, name, args, "The user declined this action.")
++            if isinstance(data, Deferred):
++                if not data.event.wait(WAIT_SECONDS):
++                    raise TimeoutError("timed out")
++                if data.error:
++                    raise ToolError(str(data.error))
++                data = data.result
++            agent["calls"] = agent.get("calls", 0) + 1
++            agent["last_used"] = time.time()
++            if time.time() - self._saved > 10:
++                self._saved = time.time()
++                self.store.save()
++            self.audit.add(agent, name, self._summary(args), "ok")
++            return self._result(data)
++        except ToolError as ex:
++            self.audit.add(agent, name, self._summary(args), "error: %s" % ex)
++            return self._result(str(ex), error=True)
++        except Exception as ex:    # pylint: disable=broad-except
++            log.warning("MCP tool %s failed", name, exc_info=True)
++            self.audit.add(agent, name, self._summary(args), "error: %s" % ex)
++            return self._result("%s: %s" % (type(ex).__name__, ex), error=True)
++
++    # ---- asking the user (UI thread)
++    def approve(self, agent, tool, args, categories):
++        box = QtWidgets.QMessageBox(self.ctx.window)
++        box.setIcon(QtWidgets.QMessageBox.Question)
++        box.setWindowTitle("AI agent request")
++        box.setText("%s wants to run '%s'." % (agent["name"], tool.name))
++        detail = self._summary(args)
++        box.setInformativeText("%s\n\nThis needs your OK (%s)." % (detail[:600], ", ".join(categories)))
++        once = box.addButton("Allow once", QtWidgets.QMessageBox.AcceptRole)
++        always = box.addButton("Always allow this", QtWidgets.QMessageBox.YesRole)
++        deny = box.addButton("Deny", QtWidgets.QMessageBox.RejectRole)
++        box.setDefaultButton(deny)
++        box.exec_()
++        chosen = box.clickedButton()
++        if chosen is always:
++            for category in categories:
++                agent["categories"][category] = "allow"
++            self.store.save()
++            return True
++        return chosen is once
++
++
++class McpManager(QObject):
++    """Owns the settings, the server and the gateway for one running editor."""
++
++    def __init__(self, window):
++        super().__init__(window)
++        from classes.app import get_app
++        self.window = window
++        path = os.environ.get("OPENSHOT_MCP_SETTINGS") or os.path.join(info.USER_PATH, "mcp_agents.json")
++        self.store = permissions.AgentStore(path)
++        self.audit = permissions.AuditLog(os.path.join(os.path.dirname(path), "mcp_audit.log"))
++        self.bridge = Bridge()
++        self.gateway = Gateway(get_app(), self.store, self.audit, self.bridge)
++        self.server = McpServer(self.gateway)
++        self.error = ""
++        self.apply()
++
++    def apply(self):
++        """Start or stop the server to match the settings."""
++        self.error = ""
++        try:
++            if self.store.data["enabled"] and not self.server.running:
++                self.server.start(self.store.data["port"])
++            elif not self.store.data["enabled"] and self.server.running:
++                self.server.stop()
++        except OSError as ex:
++            self.error = str(ex)
++            log.warning("MCP server could not start: %s", ex)
++
++    def shutdown(self):
++        self.server.stop()
++
++    def show_settings(self):
++        from windows.mcp_settings import McpSettingsDialog
++        dialog = McpSettingsDialog(self, self.window)
++        dialog.exec_()
+diff --git a/src/classes/mcp/permissions.py b/src/classes/mcp/permissions.py
+new file mode 100644
+index 0000000..093e4aa
+--- /dev/null
++++ b/src/classes/mcp/permissions.py
+@@ -0,0 +1,233 @@
++"""
++ @file
++ @brief Who may do what: agents, permission categories and levels, folder scope, rate limit and audit log
++
++ No Qt in here, so the rules can be tested on their own. Tokens are never stored: only their SHA-256 hash.
++ Each agent has, per category, "allow", "ask" (the user is asked every time) or "deny", plus a list of folders
++ that file paths in tool calls must stay inside, and a calls-per-minute limit.
++"""
++
++import hashlib
++import hmac
++import json
++import os
++import secrets
++import time
++import uuid
++from collections import deque
++
++CATEGORIES = [
++    ("observe", "See", "Read the project, media, timeline and rendered frames"),
++    ("edit", "Edit timeline", "Add, change and remove clips, text, effects and transitions; undo and redo"),
++    ("import", "Import media", "Bring media files into the project (from the allowed folders)"),
++    ("audio", "Audio tools", "Auto captions, noise removal, voice clean-up, silence cutting, beat-sync, music ducking"),
++    ("thumbnail", "Thumbnail editor", "Create and change thumbnail / collage designs"),
++    ("export", "Export and save", "Write files: export videos and pictures, save projects (to the allowed folders)"),
++    ("project", "Project control", "Open or replace projects and control the editor session"),
++    ("raw", "Raw commands", "Run any editor command directly with the generic command tool"),
++]
++CATEGORY_IDS = [c[0] for c in CATEGORIES]
++
++LEVELS = {
++    "observer": ("Observer (read only)", {"observe": "allow"}),
++    "editor": ("Editor", {"observe": "allow", "edit": "allow", "import": "allow", "audio": "allow", "thumbnail": "allow"}),
++    "producer": ("Producer (editor + export)", {"observe": "allow", "edit": "allow", "import": "allow", "audio": "allow",
++                                                 "thumbnail": "allow", "export": "ask"}),
++    "admin": ("Full access", {c: "allow" for c in CATEGORY_IDS}),
++}
++MODES = ("allow", "ask", "deny")
++DEFAULT_RATE = 120    # tool calls per minute
++
++
++def hash_token(token):
++    return hashlib.sha256(token.encode("utf-8")).hexdigest()
++
++
++class AgentStore:
++    """Settings of the MCP server and its agents, kept in one JSON file."""
++
++    def __init__(self, path):
++        self.path = path
++        self.data = {"enabled": False, "port": 8765, "paused": False, "agents": []}
++        self.load()
++
++    def load(self):
++        try:
++            with open(self.path, encoding="utf-8") as handle:
++                loaded = json.load(handle)
++            for key in self.data:
++                if key in loaded:
++                    self.data[key] = loaded[key]
++        except (OSError, ValueError):
++            pass
++
++    def save(self):
++        os.makedirs(os.path.dirname(self.path), exist_ok=True)
++        temp = self.path + ".tmp"
++        with open(temp, "w", encoding="utf-8") as handle:
++            json.dump(self.data, handle, indent=1)
++        try:
++            os.chmod(temp, 0o600)
++        except OSError:
++            pass
++        os.replace(temp, self.path)
++
++    # ---- agents
++    @property
++    def agents(self):
++        return self.data["agents"]
++
++    def get(self, agent_id):
++        return next((a for a in self.agents if a["id"] == agent_id), None)
++
++    def add_agent(self, name, level="observer"):
++        """Create an agent. Returns (agent, token): the token is shown to the user once and cannot be recovered."""
++        token = "osmcp_" + secrets.token_urlsafe(32)
++        agent = {"id": uuid.uuid4().hex[:10], "name": name.strip() or "Agent", "token_hash": hash_token(token),
++                 "level": level, "categories": dict(LEVELS[level][1]), "folders": [], "rate": DEFAULT_RATE,
++                 "created": time.time(), "last_used": None, "calls": 0}
++        self.agents.append(agent)
++        self.save()
++        return agent, token
++
++    def new_token(self, agent_id):
++        agent = self.get(agent_id)
++        token = "osmcp_" + secrets.token_urlsafe(32)
++        agent["token_hash"] = hash_token(token)
++        self.save()
++        return token
++
++    def remove_agent(self, agent_id):
++        self.data["agents"] = [a for a in self.agents if a["id"] != agent_id]
++        self.save()
++
++    def set_level(self, agent_id, level):
++        agent = self.get(agent_id)
++        agent["level"] = level
++        agent["categories"] = dict(LEVELS[level][1])
++        self.save()
++
++    def authenticate(self, token):
++        """The agent that owns this token, or None."""
++        if not token:
++            return None
++        digest = hash_token(token)
++        for agent in self.agents:
++            if hmac.compare_digest(agent["token_hash"], digest):
++                return agent
++        return None
++
++    def mode(self, agent, category):
++        return agent["categories"].get(category, "deny")
++
++
++def within(path, folders):
++    """True when `path` is inside one of `folders` (symlinks and .. resolved)."""
++    try:
++        real = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
++    except (OSError, ValueError):
++        return False
++    for folder in folders:
++        try:
++            root = os.path.realpath(os.path.abspath(os.path.expanduser(folder)))
++            if os.path.commonpath([real, root]) == root:
++                return True
++        except (OSError, ValueError):
++            continue
++    return False
++
++
++class RateLimiter:
++    def __init__(self):
++        self.calls = {}
++
++    def allow(self, agent):
++        now = time.monotonic()
++        window = self.calls.setdefault(agent["id"], deque())
++        while window and now - window[0] > 60:
++            window.popleft()
++        if len(window) >= int(agent.get("rate") or DEFAULT_RATE):
++            return False
++        window.append(now)
++        return True
++
++
++class AuditLog:
++    """The most recent tool calls, in memory and appended to a file."""
++
++    def __init__(self, path=None, size=500):
++        self.path = path
++        self.entries = deque(maxlen=size)
++        self.listeners = []
++
++    def add(self, agent, tool, summary, outcome):
++        entry = {"time": time.time(), "agent": agent["name"] if agent else "?", "tool": tool,
++                 "summary": summary[:300], "outcome": outcome}
++        self.entries.append(entry)
++        if self.path:
++            try:
++                os.makedirs(os.path.dirname(self.path), exist_ok=True)
++                with open(self.path, "a", encoding="utf-8") as handle:
++                    handle.write(json.dumps(entry) + "\n")
++            except OSError:
++                pass
++        for callback in list(self.listeners):
++            try:
++                callback(entry)
++            except RuntimeError:
++                self.listeners.remove(callback)
++        return entry
++
++
++# ---- which category an editor command belongs to
++OBSERVE_SUFFIXES = (".get", ".list", ".properties", ".types", ".describe", ".status", ".overview", ".view",
++                    ".strip", ".thumbnail", ".preview", ".capabilities", ".fonts", ".match", ".validate")
++EXPORT_METHODS = {"export.start", "export.cancel", "project.save"}
++PROJECT_METHODS = {"project.open", "session.show", "session.stop"}
++IMPORT_METHODS = {"file.import"}
++PATH_PARAMS = ("path", "output", "from_file", "mask")
++
++
++def classify_method(method, params=None):
++    """Category needed to run one editor command, e.g. "clip.set" -> "edit"."""
++    if method in EXPORT_METHODS:
++        return "export"
++    if method in PROJECT_METHODS:
++        return "project"
++    if method in IMPORT_METHODS:
++        return "import"
++    if method.startswith(("export.", "operation.", "session.", "profile.")) or method.endswith(OBSERVE_SUFFIXES):
++        return "observe"
++    if method == "project.profile.get":
++        return "observe"
++    return "edit"
++
++
++def command_needs(method, params):
++    """All categories a command (or every command of a batch) needs: a set of category ids."""
++    params = params or {}
++    if method in ("edit.apply", "edit.bulk"):
++        needed = {"edit"}
++        for entry in params.get("commands", []) if isinstance(params.get("commands"), list) else []:
++            if isinstance(entry, dict) and isinstance(entry.get("method"), str):
++                needed.add(classify_method(entry["method"].replace("effects.", "effect.", 1)))
++        return needed
++    return {classify_method(method)}
++
++
++def command_paths(method, params):
++    """File paths a command reads or writes, for folder checks."""
++    found = []
++    params = params or {}
++    stack = [params]
++    while stack:
++        item = stack.pop()
++        if isinstance(item, dict):
++            for key, value in item.items():
++                if key in PATH_PARAMS and isinstance(value, str):
++                    found.append(value)
++                elif isinstance(value, (dict, list)):
++                    stack.append(value)
++        elif isinstance(item, list):
++            stack.extend(item)
++    return found
+diff --git a/src/classes/mcp/server.py b/src/classes/mcp/server.py
+new file mode 100644
+index 0000000..5c6f9ae
+--- /dev/null
++++ b/src/classes/mcp/server.py
+@@ -0,0 +1,165 @@
++"""
++ @file
++ @brief The HTTP side of the MCP server (Streamable HTTP transport, JSON responses)
++
++ Listens on 127.0.0.1 only. Every request needs "Authorization: Bearer <agent token>", and a request
++ that carries an Origin header from anywhere but this computer is refused (protects against web pages
++ trying to reach the server). Tool calls are handed to the Gateway, which checks permissions and runs
++ them on the editor's UI thread. No Qt here.
++"""
++
++import json
++import threading
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from urllib.parse import urlparse
++
++from classes.logger import log
++
++SUPPORTED = ("2025-06-18", "2025-03-26", "2024-11-05")
++INSTRUCTIONS = (
++    "This server controls the OpenShot-based video and thumbnail editor running on the user's computer. "
++    "Call openshot_project_info first, then openshot_list_timeline / openshot_get_frame to see the edit. "
++    "Times are in seconds, layers are track numbers (higher = on top). What you may do depends on the access "
++    "level the user gave this agent; tools you may not use are not listed. Some actions ask the user first.")
++
++
++class _Handler(BaseHTTPRequestHandler):
++    gateway = None
++    protocol_version = "HTTP/1.1"
++
++    def log_message(self, fmt, *args):
++        log.debug("mcp http: " + fmt, *args)
++
++    def _send(self, status, payload=None, headers=None):
++        body = b"" if payload is None else json.dumps(payload).encode("utf-8")
++        self.send_response(status)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(body)))
++        for key, value in (headers or {}).items():
++            self.send_header(key, value)
++        self.end_headers()
++        if body:
++            self.wfile.write(body)
++
++    def _origin_ok(self):
++        origin = self.headers.get("Origin")
++        if not origin:
++            return True
++        host = urlparse(origin).hostname or ""
++        return host in ("localhost", "127.0.0.1", "::1")
++
++    def do_GET(self):
++        self._send(405, {"error": "This server speaks MCP over POST only."}, {"Allow": "POST"})
++
++    def do_DELETE(self):
++        self._send(405, None, {"Allow": "POST"})
++
++    def do_POST(self):
++        # Read the body first, even for requests we refuse: unread data on a kept-alive connection breaks the reply
++        length = int(self.headers.get("Content-Length") or 0)
++        if length > 4 * 1024 * 1024:
++            self.close_connection = True
++            self._send(413, {"error": "Request too large"}, {"Connection": "close"})
++            return
++        body = self.rfile.read(length) if length else b""
++        if urlparse(self.path).path.rstrip("/") not in ("/mcp", ""):
++            self._send(404, {"error": "Use /mcp"})
++            return
++        if not self._origin_ok():
++            self._send(403, {"error": "Origin not allowed"})
++            return
++        auth = self.headers.get("Authorization", "")
++        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
++        agent = self.gateway.store.authenticate(token)
++        if agent is None:
++            self.gateway.audit.add(None, "(connect)", "rejected: missing or unknown token", "denied")
++            self._send(401, {"error": "Invalid or missing token"}, {"WWW-Authenticate": 'Bearer realm="openshot-mcp"'})
++            return
++        if self.gateway.store.data.get("paused"):
++            self._send(503, {"jsonrpc": "2.0", "id": None,
++                             "error": {"code": -32000, "message": "The user has paused all agent access in the editor."}})
++            return
++        try:
++            message = json.loads(body.decode("utf-8"))
++        except (ValueError, UnicodeDecodeError):
++            self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
++            return
++        if isinstance(message, list):
++            replies = [r for r in (self._handle(agent, m) for m in message) if r is not None]
++            if replies:
++                self._send(200, replies)
++            else:
++                self._send(202)
++            return
++        reply = self._handle(agent, message)
++        if reply is None:
++            self._send(202)
++        else:
++            self._send(200, reply)
++
++    def _handle(self, agent, message):
++        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
++            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
++        method, ident, params = message.get("method"), message.get("id"), message.get("params") or {}
++        if ident is None:    # a notification: no reply
++            return None
++        try:
++            if method == "initialize":
++                wanted = params.get("protocolVersion")
++                result = {"protocolVersion": wanted if wanted in SUPPORTED else SUPPORTED[1],
++                          "capabilities": {"tools": {"listChanged": False}},
++                          "serverInfo": {"name": "openshot-editor", "version": "1.0"},
++                          "instructions": INSTRUCTIONS}
++            elif method == "ping":
++                result = {}
++            elif method == "tools/list":
++                result = {"tools": self.gateway.list_tools(agent)}
++            elif method == "tools/call":
++                result = self.gateway.call_tool(agent, params.get("name"), params.get("arguments") or {})
++            else:
++                return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "Method not found: %s" % method}}
++            return {"jsonrpc": "2.0", "id": ident, "result": result}
++        except Exception as ex:    # pylint: disable=broad-except
++            log.warning("mcp request failed", exc_info=True)
++            return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32603, "message": str(ex)}}
++
++
++class McpServer:
++    def __init__(self, gateway):
++        self.gateway = gateway
++        self.httpd = None
++        self.thread = None
++        self.port = None
++
++    @property
++    def running(self):
++        return self.httpd is not None
++
++    def start(self, port):
++        handler = type("Handler", (_Handler,), {"gateway": self.gateway})
++        last = None
++        for candidate in range(int(port), int(port) + 10):
++            try:
++                self.httpd = ThreadingHTTPServer(("127.0.0.1", candidate), handler)
++                self.port = candidate
++                break
++            except OSError as ex:
++                last = ex
++        if self.httpd is None:
++            raise OSError("no free port near %s: %s" % (port, last))
++        self.httpd.daemon_threads = True
++        self.thread = threading.Thread(target=self.httpd.serve_forever, name="mcp-http", daemon=True)
++        self.thread.start()
++        log.info("MCP server listening on http://127.0.0.1:%s/mcp", self.port)
++
++    def stop(self):
++        if self.httpd is not None:
++            self.httpd.shutdown()
++            self.httpd.server_close()
++            self.httpd = None
++            self.port = None
++            log.info("MCP server stopped")
++
++    @property
++    def url(self):
++        return "http://127.0.0.1:%s/mcp" % self.port if self.port else ""
+diff --git a/src/classes/mcp/tools.py b/src/classes/mcp/tools.py
+new file mode 100644
+index 0000000..02758a3
+--- /dev/null
++++ b/src/classes/mcp/tools.py
+@@ -0,0 +1,535 @@
++"""
++ @file
++ @brief The tools an AI agent can call: what each one is, which permission category it needs and what it does
++
++ Handlers run on the editor's UI thread (the Gateway sees to that). A handler returns plain data, an Image,
++ or a Deferred for work that finishes later (speech to text and other background jobs).
++"""
++
++import base64
++import copy
++import json
++import os
++import tempfile
++import threading
++import time
++
++from classes.logger import log
++from classes.mcp import permissions
++
++
++class ToolError(Exception):
++    pass
++
++
++class Image:
++    def __init__(self, png, text=""):
++        self.png, self.text = png, text
++
++
++class Deferred:
++    """A result that arrives later: the HTTP thread waits for `event`."""
++
++    def __init__(self):
++        self.event = threading.Event()
++        self.result = None
++        self.error = None
++
++    def finish(self, result=None, error=None):
++        self.result, self.error = result, error
++        self.event.set()
++
++
++class Tool:
++    def __init__(self, name, category, description, schema, handler, paths=None, needs=None):
++        self.name, self.category, self.description = name, category, description
++        self.schema, self.handler = schema, handler
++        self.paths = paths or (lambda args: [])
++        self.needs = needs or (lambda args: {category})
++
++
++def S(props=None, required=()):
++    return {"type": "object", "properties": props or {}, "required": list(required), "additionalProperties": False}
++
++
++NUM = {"type": "number"}
++INT = {"type": "integer"}
++STR = {"type": "string"}
++BOOL = {"type": "boolean"}
++
++
++class Context:
++    """Everything a tool handler needs from the running editor."""
++
++    def __init__(self, app):
++        self.app = app
++
++    @property
++    def window(self):
++        return self.app.window
++
++    @property
++    def service(self):
++        server = getattr(self.app, "agent_server", None)
++        if server is not None:
++            return server.service
++        if not hasattr(self, "_service"):
++            from classes.agent.service import EditingService
++            self._service = EditingService(self.app, "mcp", "gui")
++        return self._service
++
++    def command(self, method, params=None):
++        from classes.agent.protocol import CommandError
++        try:
++            return self.service.execute(method, params or {})
++        except CommandError as ex:
++            raise ToolError("%s: %s" % (getattr(ex, "code", "error"), ex))
++
++    @property
++    def fps(self):
++        fps = self.app.project.get("fps")
++        return float(fps["num"]) / float(fps["den"])
++
++    def audio_panel(self):
++        return self.window._ensure_audio_dock().widget()
++
++    def thumbnail_editor(self):
++        window = self.window
++        if window.thumbnail_editor is None:
++            previous = getattr(window, "ui_mode", "video")
++            window.set_ui_mode("thumbnail")
++            window.set_ui_mode(previous)
++        return window.thumbnail_editor
++
++
++# ---------------------------------------------------------------- observe
++def project_info(ctx, args):
++    reply = ctx.command("project.get")
++    info = dict(reply.get("data") or reply)
++    info["revision"] = reply.get("revision")
++    info["ui_mode"] = getattr(ctx.window, "ui_mode", "video")
++    try:
++        info["playhead_seconds"] = round(max(0, ctx.window.preview_thread.current_frame - 1) / ctx.fps, 3)
++    except Exception:    # pylint: disable=broad-except
++        pass
++    return info
++
++
++def list_media(ctx, args):
++    rows = []
++    for f in ctx.app.project.get("files") or []:
++        rows.append({k: f.get(k) for k in ("id", "name", "path", "media_type", "duration", "width", "height", "fps",
++                                           "has_audio", "has_video") if k in f})
++    return {"files": rows}
++
++
++def list_timeline(ctx, args):
++    project = ctx.app.project
++    from classes.query import Track
++    labels = {t.data["number"]: t.data.get("label", "") for t in Track.filter()}
++    numbers = sorted(labels)
++    clips = []
++    for c in project.get("clips") or []:
++        pos, length = float(c["position"]), float(c["end"]) - float(c["start"])
++        if args.get("layer") is not None and c["layer"] != args["layer"]:
++            continue
++        if args.get("start") is not None and pos + length < args["start"]:
++            continue
++        if args.get("end") is not None and pos > args["end"]:
++            continue
++        kind = "caption" if c.get("caption") else "text" if c.get("direct_text") else "media"
++        row = {"id": c["id"], "kind": kind, "layer": c["layer"], "track": labels.get(c["layer"]) or "Track %d" % (numbers.index(c["layer"]) + 1),
++               "position": round(pos, 3), "length": round(length, 3), "source_start": round(float(c["start"]), 3),
++               "title": c.get("title"), "file_id": c.get("file_id"),
++               "has_audio": bool((c.get("reader") or {}).get("has_audio")),
++               "effects": [e.get("class_name") or e.get("type") for e in c.get("effects", [])]}
++        if kind != "media":
++            row["text"] = (c.get("direct_text") or {}).get("text")
++        clips.append(row)
++    clips.sort(key=lambda r: (r["position"], r["layer"]))
++    limit = int(args.get("limit") or 200)
++    return {"tracks": [{"layer": n, "label": labels[n], "index": i + 1} for i, n in enumerate(numbers)],
++            "clips": clips[:limit], "clip_count": len(clips), "truncated": len(clips) > limit,
++            "transitions": len([e for e in project.get("effects") or []])}
++
++
++def get_frame(ctx, args):
++    seconds = max(0.0, float(args.get("time", 0)))
++    width = max(160, min(1280, int(args.get("max_width") or 640)))
++    with tempfile.TemporaryDirectory(prefix="openshot-mcp-") as folder:
++        frame = int(round(seconds * ctx.fps)) + 1
++        paths = ctx.window.grab_timeline_frames([frame], folder)
++        if not paths:
++            raise ToolError("Could not render that frame.")
++        from qt_api import QtCore, QtGui
++        image = QtGui.QImage(paths[0])
++        if image.width() > width:
++            image = image.scaledToWidth(width, QtCore.Qt.SmoothTransformation)
++        buffer = QtCore.QBuffer()
++        buffer.open(QtCore.QIODevice.WriteOnly)
++        image.save(buffer, "PNG")
++        return Image(bytes(buffer.data()), "Timeline frame at %.2f s (%dx%d)" % (seconds, image.width(), image.height()))
++
++
++def list_commands(ctx, args):
++    from classes.agent import validation
++    try:
++        validation.arguments("x", {})
++    except Exception:    # pylint: disable=broad-except
++        pass
++    out = {}
++    for method, actions in sorted(validation.arguments._commands.items()):
++        out[method] = {"category": permissions.classify_method(method),
++                       "params": [{"name": a.dest, "required": bool(a.required)} for a in actions]}
++    return out
++
++
++def list_templates(ctx, args):
++    from windows import video_templates as vt
++    from windows.thumbnail_editor import TEXT_PRESETS, TemplateStore, builtin_canvas_templates
++    store = TemplateStore()
++    return {
++        "video_templates": [{"id": t["id"], "name": t["name"], "clips": t["slots"], "seconds": vt.template_length(t),
++                             "about": t["about"]} for t in vt.VIDEO_TEMPLATES]
++        + [{"id": e["id"], "name": e["name"], "saved_by_user": True, "seconds": e["length"]} for e in store.entries("video")],
++        "thumbnail_templates": [{"id": t["id"], "name": t["name"]} for t in builtin_canvas_templates()]
++        + [{"id": e["id"], "name": e["name"], "saved_by_user": True} for e in store.entries("canvas")],
++        "text_styles": [{"id": p["id"], "name": p["name"]} for p in TEXT_PRESETS]
++        + [{"id": e["id"], "name": e["name"], "saved_by_user": True} for e in store.entries("text")],
++    }
++
++
++def set_playhead(ctx, args):
++    frame = int(round(float(args["time"]) * ctx.fps)) + 1
++    ctx.window.preview_thread.player.Seek(frame)
++    return {"playhead_seconds": float(args["time"])}
++
++
++# ---------------------------------------------------------------- edit
++def _passthrough(method, mapping):
++    """A tool that forwards its arguments to one editor command; `mapping` renames tool args to command params."""
++    def handler(ctx, args):
++        params = {mapping.get(k, k): v for k, v in args.items()}
++        return ctx.command(method, params)
++    return handler
++
++
++def apply_video_template(ctx, args):
++    from classes.query import File
++    from windows import video_templates as vt
++    window = ctx.window
++    files = [File.get(id=i) for i in args.get("file_ids", [])]
++    files = [f for f in files if f]
++    if not files:
++        raise ToolError("Give file_ids of media already in the project (see openshot_list_media).")
++    tid = args["template_id"]
++    template = next((t for t in vt.VIDEO_TEMPLATES if t["id"] == tid), None)
++    position = args.get("position")
++    if template is not None:
++        count = vt.apply_video_template(window, template, files, args.get("title", ""), position)
++    else:
++        entry = vt.TemplateStore().get("video", tid)
++        if entry is None:
++            raise ToolError("Unknown template_id; see openshot_list_templates.")
++        count = vt.apply_user_template(window, entry, files, position)
++    return {"items_created": count}
++
++
++def save_timeline_template(ctx, args):
++    from windows import video_templates as vt
++    entry = vt.save_timeline_template(ctx.window, args["name"], args.get("clip_ids") or None)
++    if entry is None:
++        raise ToolError("There are no clips to save.")
++    return {"template_id": vt.TemplateStore().add("video", entry), "items": len(entry["items"])}
++
++
++# ---------------------------------------------------------------- audio (background jobs)
++def _audio_job(ctx, args, start):
++    """Run one Audio-tab action; returns a Deferred that finishes with the panel's status message."""
++    panel = ctx.audio_panel()
++    panel.refresh_sources()
++    if args.get("clip_ids"):
++        panel.use_clips(args["clip_ids"])
++    elif args.get("layer") is not None:
++        if not panel.use_layer(args["layer"]):
++            raise ToolError("No clip with audio on that layer.")
++    else:
++        raise ToolError("Say which audio to use: clip_ids, or a layer number.")
++    deferred = Deferred()
++    before = len(panel._jobs)
++    panel.on_complete = lambda message, error: deferred.finish({"message": message}, error)
++    start(panel)
++    if len(panel._jobs) == before:    # nothing was started (nothing to do, or an input was missing)
++        panel.on_complete = None
++        raise ToolError(panel.status.text() or "Nothing to do.")
++    return deferred
++
++
++def create_captions(ctx, args):
++    def start(panel):
++        panel.language_combo.setCurrentIndex(max(0, panel.language_combo.findData(args.get("language", "auto"))))
++        if args.get("style_id"):
++            index = panel.style_combo.findData(args["style_id"])
++            if index < 0:
++                raise ToolError("Unknown style_id; see openshot_list_templates (text_styles).")
++            panel.style_combo.setCurrentIndex(index)
++        panel.words_spin.setValue(int(args.get("words_per_line", 5)))
++        panel.replace_check.setChecked(bool(args.get("replace_existing", True)))
++        panel.create_captions()
++    return _audio_job(ctx, args, start)
++
++
++def audio_cleanup(ctx, args):
++    from classes import audio_tools
++    kinds = {"noise": (audio_tools.NOISE_FILTER, "Remove noise"), "voice": (audio_tools.VOICE_FILTER, "Clean up voice"),
++             "loudness": (audio_tools.LOUDNESS_FILTER, "Match loudness")}
++    if args["kind"] not in kinds:
++        raise ToolError("kind must be noise, voice or loudness")
++
++    def start(panel):
++        panel.mute_check.setChecked(bool(args.get("mute_original", True)))
++        panel.clean_audio(*kinds[args["kind"]])
++    return _audio_job(ctx, args, start)
++
++
++def cut_silences(ctx, args):
++    def start(panel):
++        panel.silence_db.setValue(int(args.get("threshold_db", -35)))
++        panel.silence_len.setValue(float(args.get("min_seconds", 0.4)))
++        panel.cut_silences()
++    return _audio_job(ctx, args, start)
++
++
++def beat_sync(ctx, args):
++    def start(panel):
++        panel.beats_spin.setValue(int(args.get("beats_per_cut", 2)))
++        if args.get("action") == "cut":
++            from classes.query import Clip
++            targets = args.get("target_clip_ids") or []
++            if not targets:
++                raise ToolError("action=cut needs target_clip_ids (the video clips to re-time).")
++            panel.window.selected_items = [{"id": c, "type": "clip"} for c in targets]
++            panel.cut_to_beat()
++        else:
++            panel.add_beat_markers()
++    return _audio_job(ctx, args, start)
++
++
++def duck_music(ctx, args):
++    def start(panel):
++        panel.refresh_sources()
++        index = -1
++        from classes.query import Clip
++        for i in range(panel.music_combo.count()):
++            ids = panel.music_combo.itemData(i)[1]
++            if any((Clip.get(id=c) or object).data.get("layer") == args["music_layer"] for c in ids if Clip.get(id=c)):
++                index = i
++        if index < 0:
++            raise ToolError("No audio clip on music_layer.")
++        panel.music_combo.setCurrentIndex(index)
++        panel.duck_spin.setValue(int(args.get("level_percent", 25)))
++        panel.duck_music()
++    return _audio_job(ctx, args, start)
++
++
++# ---------------------------------------------------------------- thumbnail editor
++def thumbnail_get(ctx, args):
++    editor = ctx.thumbnail_editor()
++    editor.snapshot_page()
++    pages = []
++    for page in editor.pages:
++        pages.append({"background": page["bg"], "items": [
++            {k: v for k, v in item.items() if k in ("kind", "name", "x", "y", "w", "h", "rot", "opacity", "text", "key", "color", "size")}
++            for item in page["items"]]})
++    return {"width": editor.width_px, "height": editor.height_px, "current_page": editor.current, "pages": pages}
++
++
++def thumbnail_set_canvas(ctx, args):
++    ctx.thumbnail_editor().set_canvas_size(int(args["width"]), int(args["height"]))
++    return {"width": int(args["width"]), "height": int(args["height"])}
++
++
++def thumbnail_apply_template(ctx, args):
++    editor = ctx.thumbnail_editor()
++    editor.apply_canvas_template(args["template_id"])
++    return thumbnail_get(ctx, {})
++
++
++def thumbnail_add(ctx, args):
++    editor = ctx.thumbnail_editor()
++    kind = args["kind"]
++    if kind == "text":
++        if args.get("style_id"):
++            editor.add_text_style(args["style_id"])
++        else:
++            editor.add_text(args.get("text", "Your text"), int(args.get("size", 72)))
++        item = editor.single_item()
++        if args.get("text"):
++            item.set_text(args["text"])
++            item.refit()
++    elif kind == "shape":
++        editor.add_shape(int(args.get("radius", 0)), bool(args.get("ellipse", False)), bool(args.get("arrow", False)))
++        item = editor.single_item()
++    elif kind == "photo":
++        key = editor.store.add_path(args["path"])
++        if not key:
++            raise ToolError("That picture could not be opened.")
++        editor.use_image(key)
++        item = editor.single_item()
++    else:
++        raise ToolError("kind must be text, shape or photo")
++    _place(item, args)
++    editor._after_change(item, True)
++    return {"added": item.name, "index": editor.scene.content_items().index(item)}
++
++
++def _place(item, args):
++    from qt_api import QtGui
++    if "x" in args or "y" in args:
++        item.setPos(float(args.get("x", item.pos().x())), float(args.get("y", item.pos().y())))
++    if "width" in args or "height" in args:
++        item.set_size(float(args.get("width", item.w)), float(args.get("height", item.h)))
++    if "rotation" in args:
++        item.setRotation(float(args["rotation"]))
++    if "opacity" in args:
++        item.setOpacity(float(args["opacity"]))
++    if args.get("color") and hasattr(item, "color"):
++        item.color = QtGui.QColor(args["color"])
++        if hasattr(item, "_cache"):
++            item._cache = None
++        item.update()
++
++
++def thumbnail_update(ctx, args):
++    editor = ctx.thumbnail_editor()
++    items = editor.scene.content_items()
++    index = int(args["index"])
++    if not 0 <= index < len(items):
++        raise ToolError("index out of range (0..%d); see openshot_thumbnail_get" % (len(items) - 1))
++    item = items[index]
++    if args.get("delete"):
++        editor.scene.removeItem(item)
++        editor._refresh_layers()
++        editor._changed(True)
++        return {"deleted": True}
++    if args.get("text") is not None and hasattr(item, "set_text"):
++        item.set_text(args["text"])
++        item.refit()
++    _place(item, args)
++    editor._after_change(item, True)
++    return {"updated": item.name}
++
++
++def thumbnail_export(ctx, args):
++    from windows.thumbnail_editor import render_scene
++    editor = ctx.thumbnail_editor()
++    editor.snapshot_page()
++    path = args["path"]
++    if not path.lower().endswith((".png", ".jpg", ".jpeg")):
++        raise ToolError("path must end in .png or .jpg")
++    if os.path.exists(path) and not args.get("overwrite"):
++        raise ToolError("That file exists; pass overwrite=true to replace it.")
++    render_scene(editor.scene).save(path, quality=95)
++    return {"saved": path}
++
++
++def thumbnail_preview(ctx, args):
++    from qt_api import QtCore
++    from windows.thumbnail_editor import render_scene
++    editor = ctx.thumbnail_editor()
++    editor.snapshot_page()
++    width = max(200, min(1000, int(args.get("max_width") or 540)))
++    image = render_scene(editor.scene, width / float(editor.width_px))
++    buffer = QtCore.QBuffer()
++    buffer.open(QtCore.QIODevice.WriteOnly)
++    image.save(buffer, "PNG")
++    return Image(bytes(buffer.data()), "Thumbnail page %d" % (editor.current + 1))
++
++
++# ---------------------------------------------------------------- raw command
++def raw_command(ctx, args):
++    return ctx.command(args["method"], args.get("params") or {})
++
++
++def raw_needs(args):
++    return {"raw"} | permissions.command_needs(args.get("method", ""), args.get("params"))
++
++
++def raw_paths(args):
++    return permissions.command_paths(args.get("method", ""), args.get("params"))
++
++
++def build_tools():
++    t = []
++    add = lambda *a, **k: t.append(Tool(*a, **k))
++    add("openshot_project_info", "observe", "Project size, frame rate, track layers, counts, playhead and editor mode.", S(), project_info)
++    add("openshot_list_media", "observe", "The media files in the project (id, name, type, duration, size, audio).", S(), list_media)
++    add("openshot_list_timeline", "observe", "Tracks and clips on the timeline with positions in seconds, kind (media/text/caption), effects. Filter by layer or time.",
++        S({"layer": INT, "start": NUM, "end": NUM, "limit": INT}), list_timeline)
++    add("openshot_get_frame", "observe", "Render the timeline at a time (seconds) and return it as a picture so you can see the edit.",
++        S({"time": NUM, "max_width": INT}), get_frame)
++    add("openshot_list_templates", "observe", "Video templates, thumbnail templates and text/caption styles you can use.", S(), list_templates)
++    add("openshot_list_commands", "observe", "Every editor command and its parameters (for openshot_command).", S(), list_commands)
++    add("openshot_set_playhead", "observe", "Move the playhead to a time in seconds.", S({"time": NUM}, ["time"]), set_playhead)
++
++    add("openshot_add_clip", "edit", "Put a project media file on a track. layer is a track number from openshot_project_info.",
++        S({"file_id": STR, "layer": INT, "position": NUM, "start": NUM, "end": NUM, "volume": NUM}, ["file_id", "layer"]),
++        _passthrough("clip.add", {}))
++    add("openshot_update_clip", "edit", "Change clip properties: values is an object like {\"position\": 5, \"alpha\": {\"Points\": [...]}} (see openshot_command clip.properties).",
++        S({"id": STR, "values": {"type": "object"}}, ["id", "values"]), _passthrough("clip.set", {}),
++        paths=lambda a: permissions.command_paths("clip.set", a))    # a clip's source file path must stay in the allowed folders
++    add("openshot_remove_clip", "edit", "Remove a clip from the timeline.", S({"id": STR}, ["id"]), _passthrough("clip.remove", {}))
++    add("openshot_split_clip", "edit", "Cut a clip in two at a time (seconds on the timeline).", S({"id": STR, "at": NUM}, ["id", "at"]), _passthrough("clip.split", {}))
++    add("openshot_add_text", "edit", "Add an editable text clip. layer is a track number; place may be top, center, bottom, lower-third...",
++        S({"text": STR, "layer": INT, "position": NUM, "duration": NUM, "place": STR, "font_family": STR, "font_size": NUM,
++           "color": STR, "background": STR, "stroke": STR, "stroke_width": NUM, "alignment": STR}, ["text", "layer"]),
++        _passthrough("text.add", {}))
++    add("openshot_add_effect", "edit", "Attach an effect to a clip (type from openshot_command effect.types).", S({"clip_id": STR, "type": STR}, ["clip_id", "type"]),
++        _passthrough("effect.add", {}))
++    add("openshot_undo", "edit", "Undo the last change.", S(), lambda ctx, a: ctx.command("history.undo"))
++    add("openshot_redo", "edit", "Redo the last undone change.", S(), lambda ctx, a: ctx.command("history.redo"))
++    add("openshot_apply_video_template", "edit", "Fill a video template with project media (cut, motion, title). See openshot_list_templates.",
++        S({"template_id": STR, "file_ids": {"type": "array", "items": STR}, "title": STR, "position": NUM}, ["template_id", "file_ids"]),
++        apply_video_template)
++    add("openshot_save_timeline_template", "edit", "Save the timeline (or just the given clips) as a reusable video template.",
++        S({"name": STR, "clip_ids": {"type": "array", "items": STR}}, ["name"]), save_timeline_template)
++
++    add("openshot_import_media", "import", "Import a video, picture or audio file from the allowed folders into the project.",
++        S({"path": STR}, ["path"]), _passthrough("file.import", {}), paths=lambda a: [a.get("path", "")])
++
++    src = {"clip_ids": {"type": "array", "items": STR, "description": "Clips whose audio to use"},
++           "layer": {"type": "integer", "description": "Or: every audio clip on this track"}}
++    add("openshot_create_captions", "audio", "Auto-caption the speech in the chosen audio. Captions become editable text clips on a Captions track. Takes a while; use style_id from openshot_list_templates.",
++        S(dict(src, language=STR, style_id=STR, words_per_line=INT, replace_existing=BOOL)), create_captions)
++    add("openshot_audio_cleanup", "audio", "Make a cleaned copy of the audio: kind = noise, voice or loudness.",
++        S(dict(src, kind=STR, mute_original=BOOL), ["kind"]), audio_cleanup)
++    add("openshot_cut_silences", "audio", "Remove silent parts from the chosen audio clips.", S(dict(src, threshold_db=INT, min_seconds=NUM)), cut_silences)
++    add("openshot_beat_sync", "audio", "Detect the beat of the chosen music: action = markers (add beat markers) or cut (re-time target_clip_ids on the beat).",
++        S(dict(src, action=STR, target_clip_ids={"type": "array", "items": STR}, beats_per_cut=INT)), beat_sync)
++    add("openshot_duck_music", "audio", "Lower the music track while the voice (the chosen audio) is speaking.",
++        S(dict(src, music_layer=INT, level_percent=INT), ["music_layer"]), duck_music)
++
++    add("openshot_thumbnail_get", "observe", "The current thumbnail design: canvas size, pages and items with numbers for updating.", S(), thumbnail_get)
++    add("openshot_thumbnail_preview", "observe", "The current thumbnail page as a picture.", S({"max_width": INT}), thumbnail_preview)
++    add("openshot_thumbnail_set_canvas", "thumbnail", "Set the thumbnail canvas size in pixels (e.g. 1080x1920 for TikTok).",
++        S({"width": INT, "height": INT}, ["width", "height"]), thumbnail_set_canvas)
++    add("openshot_thumbnail_apply_template", "thumbnail", "Apply a thumbnail template to the current page.", S({"template_id": STR}, ["template_id"]), thumbnail_apply_template)
++    add("openshot_thumbnail_add", "thumbnail", "Add text, a shape or a photo to the thumbnail page. photo needs a path in the allowed folders.",
++        S({"kind": STR, "text": STR, "style_id": STR, "size": INT, "path": STR, "x": NUM, "y": NUM, "width": NUM, "height": NUM,
++           "rotation": NUM, "opacity": NUM, "color": STR, "radius": INT, "ellipse": BOOL, "arrow": BOOL}, ["kind"]),
++        thumbnail_add, paths=lambda a: [a["path"]] if a.get("path") else [])
++    add("openshot_thumbnail_update", "thumbnail", "Change or delete an item (index from openshot_thumbnail_get).",
++        S({"index": INT, "text": STR, "x": NUM, "y": NUM, "width": NUM, "height": NUM, "rotation": NUM, "opacity": NUM,
++           "color": STR, "delete": BOOL}, ["index"]), thumbnail_update)
++
++    add("openshot_export_video", "export", "Export the project to a video file (output in an allowed folder). Use wait=true to wait for it to finish.",
++        S({"output": STR, "preset": STR, "profile": STR, "quality": STR, "start_frame": INT, "end_frame": INT, "wait": BOOL}, ["output"]),
++        _passthrough("export.start", {}), paths=lambda a: [a.get("output", "")])
++    add("openshot_save_project", "export", "Save the project as an .osp file in an allowed folder.",
++        S({"path": STR, "overwrite": BOOL}, ["path"]), _passthrough("project.save", {}), paths=lambda a: [a.get("path", "")])
++    add("openshot_thumbnail_export", "export", "Save the current thumbnail page as a .png or .jpg in an allowed folder.",
++        S({"path": STR, "overwrite": BOOL}, ["path"]), thumbnail_export, paths=lambda a: [a.get("path", "")])
++
++    add("openshot_command", "raw", "Run any editor command by name (see openshot_list_commands). Each command still needs its own permission.",
++        S({"method": STR, "params": {"type": "object"}}, ["method"]), raw_command, paths=raw_paths, needs=raw_needs)
++    return {tool.name: tool for tool in t}
+diff --git a/src/tests/test_mcp_permissions.py b/src/tests/test_mcp_permissions.py
+new file mode 100644
+index 0000000..8d5357b
+--- /dev/null
++++ b/src/tests/test_mcp_permissions.py
+@@ -0,0 +1,65 @@
++"""Unit tests for the MCP access rules (no editor needed)."""
++
++import os
++import tempfile
++import unittest
++
++from classes.mcp import permissions as p
++
++
++class PermissionTests(unittest.TestCase):
++    def setUp(self):
++        self.store = p.AgentStore(os.path.join(tempfile.mkdtemp(), "agents.json"))
++
++    def test_token_is_hashed_and_authenticates(self):
++        agent, token = self.store.add_agent("A", "editor")
++        self.assertNotIn(token, open(self.store.path).read())
++        self.assertEqual(self.store.authenticate(token)["id"], agent["id"])
++        self.assertIsNone(self.store.authenticate("osmcp_wrong"))
++        self.assertIsNone(self.store.authenticate(""))
++
++    def test_new_token_cancels_the_old_one(self):
++        agent, old = self.store.add_agent("A")
++        new = self.store.new_token(agent["id"])
++        self.assertIsNone(self.store.authenticate(old))
++        self.assertIsNotNone(self.store.authenticate(new))
++
++    def test_levels(self):
++        observer, _ = self.store.add_agent("o", "observer")
++        producer, _ = self.store.add_agent("p", "producer")
++        self.assertEqual(self.store.mode(observer, "edit"), "deny")
++        self.assertEqual(self.store.mode(producer, "export"), "ask")
++        self.assertEqual(self.store.mode(producer, "raw"), "deny")
++
++    def test_folder_scope_blocks_escape(self):
++        root = tempfile.mkdtemp()
++        self.assertTrue(p.within(os.path.join(root, "a.mp4"), [root]))
++        self.assertFalse(p.within(os.path.join(root, "..", "x.mp4"), [root]))
++        self.assertFalse(p.within(root + "-other", [root]))
++        self.assertFalse(p.within(os.path.join(root, "a.mp4"), []))
++
++    def test_classify(self):
++        self.assertEqual(p.classify_method("clip.list"), "observe")
++        self.assertEqual(p.classify_method("clip.set"), "edit")
++        self.assertEqual(p.classify_method("file.import"), "import")
++        self.assertEqual(p.classify_method("export.start"), "export")
++        self.assertEqual(p.classify_method("export.status"), "observe")
++        self.assertEqual(p.classify_method("project.open"), "project")
++
++    def test_batches_need_every_inner_category(self):
++        needs = p.command_needs("edit.apply", {"commands": [{"method": "clip.set", "params": {}},
++                                                              {"method": "project.save", "params": {}}]})
++        self.assertEqual(needs, {"edit", "export"})
++
++    def test_nested_paths_are_found(self):
++        found = p.command_paths("edit.apply", {"commands": [{"method": "file.import", "params": {"path": "/a/b.mp4"}}]})
++        self.assertEqual(found, ["/a/b.mp4"])
++
++    def test_rate_limit(self):
++        agent = {"id": "x", "rate": 2}
++        limiter = p.RateLimiter()
++        self.assertEqual([limiter.allow(agent) for _ in range(3)], [True, True, False])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/windows/audio_panel.py b/src/windows/audio_panel.py
+index aef6ada..8c03f4a 100644
+--- a/src/windows/audio_panel.py
++++ b/src/windows/audio_panel.py
+@@ -77,6 +77,7 @@ class AudioPanel(QtWidgets.QWidget):
+         self.window = window
+         self.templates = TemplateStore()
+         self._jobs = set()
++        self.on_complete = None    # callback(message, error) for the next finished job (used by the MCP tools)
+         outer = QtWidgets.QVBoxLayout(self)
+         outer.setContentsMargins(6, 6, 6, 6)
+         form = QtWidgets.QFormLayout()
+@@ -224,6 +225,20 @@ class AudioPanel(QtWidgets.QWidget):
+                 if index >= 0:
+                     combo.setCurrentIndex(index)
+ 
++    def use_clips(self, clip_ids):
++        """Make these clips the source (used when a script, not the user, picks the audio)."""
++        self.source.insertItem(0, "Chosen clips (%d)" % len(clip_ids), ("custom", list(clip_ids)))
++        self.source.setCurrentIndex(0)
++
++    def use_layer(self, layer):
++        for index in range(self.source.count()):
++            entry = self.source.itemData(index)
++            clip = Clip.get(id=entry[1][0]) if entry and entry[1] else None
++            if entry and entry[0] == "track" and clip and clip.data["layer"] == layer:
++                self.source.setCurrentIndex(index)
++                return True
++        return False
++
+     def models(self):
+         current = self.model_combo.currentText()
+         self.model_combo.clear()
+@@ -263,11 +278,20 @@ class AudioPanel(QtWidgets.QWidget):
+ 
+         def finish(result, error):
+             self._jobs.discard(job)
++            failure = error
+             if error is not None:
+                 log.warning("Audio job failed: %s", error, exc_info=error)
+                 self.say("Failed: %s" % error)
+             else:
+-                then(result)
++                try:
++                    then(result)
++                except Exception as ex:    # pylint: disable=broad-except
++                    log.warning("Audio job could not finish: %s", ex, exc_info=True)
++                    self.say("Failed: %s" % ex)
++                    failure = ex
++            callback, self.on_complete = self.on_complete, None
++            if callback:
++                callback(self.status.text(), None if failure is None else str(failure))
+ 
+         job.done.connect(finish)
+ 
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index a3f67aa..14039f1 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -3587,6 +3587,21 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+ 
+     # ---- Studio layout: Video / Thumbnail modes, one tabbed side panel, expandable preview ----
+ 
++    def _init_mcp(self):
++        """The AI-agent (MCP) server and its File menu entry. The server stays off until the user turns it on."""
++        from classes.mcp.manager import McpManager
++        self.mcp = McpManager(self)
++        get_app().aboutToQuit.connect(self.mcp.shutdown)
++        self.actionAIAgents = QAction(get_app()._tr("AI Agents (MCP)..."), self)
++        self.actionAIAgents.setObjectName("actionAIAgents")
++        self.actionAIAgents.setToolTip(get_app()._tr("Let AI agents use the editor and choose what they may do"))
++        self.actionAIAgents.triggered.connect(lambda checked=False: self.mcp.show_settings())
++        anchor = getattr(self, "actionSaveFrame", None)
++        if anchor is not None:
++            self.menuFile.insertAction(anchor, self.actionAIAgents)
++        else:
++            self.menuFile.addAction(self.actionAIAgents)
++
+     def _init_studio_ui(self):
+         """Create the Video/Thumbnail mode switch, the expand-preview button and the thumbnail page."""
+         from qt_api import QtWidgets
+@@ -5913,6 +5928,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         # Create dock toolbars, set initial state of items, etc
+         self.setup_toolbars()
+         self._init_studio_ui()
++        self._init_mcp()
+         self.generation_service = GenerationService(self)
+         self.proxy_service = ProxyService(self)
+         self.generation_queue = GenerationQueueManager(self)
+diff --git a/src/windows/mcp_settings.py b/src/windows/mcp_settings.py
+new file mode 100644
+index 0000000..67a4d9c
+--- /dev/null
++++ b/src/windows/mcp_settings.py
+@@ -0,0 +1,319 @@
++"""
++ @file
++ @brief "AI Agents" window: turn the MCP server on, manage agents, set what each may do, see what they did
++"""
++
++import time
++
++from qt_api import QtCore, QtGui, QtWidgets
++
++from classes.mcp import permissions
++
++Qt = QtCore.Qt
++
++
++def _when(stamp):
++    return time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp)) if stamp else "never"
++
++
++class TokenDialog(QtWidgets.QDialog):
++    """Shows a new token once, with ready-to-paste connection settings."""
++
++    def __init__(self, url, token, parent=None):
++        super().__init__(parent)
++        self.setWindowTitle("Agent token")
++        self.setMinimumWidth(620)
++        col = QtWidgets.QVBoxLayout(self)
++        note = QtWidgets.QLabel("Copy this now: the token is not stored and cannot be shown again. "
++                                "Anyone with it can use the editor with this agent's permissions. Make a new token to cancel it.")
++        note.setWordWrap(True)
++        col.addWidget(note)
++        snippets = (
++            ("Token", token),
++            ("Claude Code", 'claude mcp add --transport http openshot %s --header "Authorization: Bearer %s"' % (url, token)),
++            ("Generic MCP client (JSON)", '{"mcpServers": {"openshot": {"type": "http", "url": "%s", "headers": {"Authorization": "Bearer %s"}}}}' % (url, token)),
++        )
++        for title, text in snippets:
++            col.addWidget(QtWidgets.QLabel(title))
++            row = QtWidgets.QHBoxLayout()
++            edit = QtWidgets.QLineEdit(text)
++            edit.setReadOnly(True)
++            copy = QtWidgets.QPushButton("Copy")
++            copy.clicked.connect(lambda _=False, t=text: QtWidgets.QApplication.clipboard().setText(t))
++            row.addWidget(edit, 1)
++            row.addWidget(copy)
++            col.addLayout(row)
++        close = QtWidgets.QPushButton("Done")
++        close.clicked.connect(self.accept)
++        col.addWidget(close, 0, Qt.AlignRight)
++
++
++class AgentEditDialog(QtWidgets.QDialog):
++    def __init__(self, store, agent, parent=None):
++        super().__init__(parent)
++        self.store, self.agent = store, agent
++        self.setWindowTitle("Permissions for %s" % agent["name"])
++        self.setMinimumWidth(640)
++        col = QtWidgets.QVBoxLayout(self)
++        form = QtWidgets.QFormLayout()
++        self.name = QtWidgets.QLineEdit(agent["name"])
++        self.level = QtWidgets.QComboBox()
++        for key, (title, _cats) in permissions.LEVELS.items():
++            self.level.addItem(title, key)
++        self.level.addItem("Custom", "custom")
++        current = agent["level"] if agent["categories"] == permissions.LEVELS.get(agent["level"], (0, None))[1] else "custom"
++        self.level.setCurrentIndex(self.level.findData(current))
++        self.level.activated.connect(self._level_chosen)
++        form.addRow("Name", self.name)
++        form.addRow("Access level", self.level)
++        col.addLayout(form)
++
++        self.table = QtWidgets.QTableWidget(len(permissions.CATEGORIES), 3)
++        self.table.setHorizontalHeaderLabels(["What", "Can the agent...", "Permission"])
++        self.table.verticalHeader().hide()
++        self.table.horizontalHeader().setStretchLastSection(True)
++        self.table.setColumnWidth(0, 130)
++        self.table.setColumnWidth(1, 330)
++        self.modes = {}
++        for row, (cid, title, about) in enumerate(permissions.CATEGORIES):
++            self.table.setItem(row, 0, QtWidgets.QTableWidgetItem(title))
++            self.table.setItem(row, 1, QtWidgets.QTableWidgetItem(about))
++            self.table.item(row, 1).setToolTip(about)
++            combo = QtWidgets.QComboBox()
++            combo.addItem("Allowed", "allow")
++            combo.addItem("Ask me each time", "ask")
++            combo.addItem("Never", "deny")
++            combo.setCurrentIndex(combo.findData(agent["categories"].get(cid, "deny")))
++            combo.activated.connect(lambda _i: self.level.setCurrentIndex(self.level.findData("custom")))
++            self.table.setCellWidget(row, 2, combo)
++            self.modes[cid] = combo
++        self.table.setMinimumHeight(250)
++        col.addWidget(self.table)
++
++        col.addWidget(QtWidgets.QLabel("Folders this agent may read from and write to (imports, exports, saved projects, pictures). "
++                                       "With none listed it cannot touch any file."))
++        self.folders = QtWidgets.QListWidget()
++        self.folders.addItems(agent.get("folders", []))
++        self.folders.setMaximumHeight(90)
++        col.addWidget(self.folders)
++        buttons = QtWidgets.QHBoxLayout()
++        add = QtWidgets.QPushButton("Add folder...")
++        add.clicked.connect(self._add_folder)
++        remove = QtWidgets.QPushButton("Remove")
++        remove.clicked.connect(lambda: [self.folders.takeItem(self.folders.row(i)) for i in self.folders.selectedItems()])
++        buttons.addWidget(add)
++        buttons.addWidget(remove)
++        buttons.addStretch(1)
++        buttons.addWidget(QtWidgets.QLabel("Calls per minute"))
++        self.rate = QtWidgets.QSpinBox()
++        self.rate.setRange(1, 6000)
++        self.rate.setValue(int(agent.get("rate") or permissions.DEFAULT_RATE))
++        buttons.addWidget(self.rate)
++        col.addLayout(buttons)
++
++        box = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Cancel | QtWidgets.QDialogButtonBox.Ok)
++        box.accepted.connect(self._save)
++        box.rejected.connect(self.reject)
++        col.addWidget(box)
++
++    def _level_chosen(self, _index):
++        key = self.level.currentData()
++        if key in permissions.LEVELS:
++            for cid, combo in self.modes.items():
++                combo.setCurrentIndex(combo.findData(permissions.LEVELS[key][1].get(cid, "deny")))
++
++    def _add_folder(self):
++        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Allow this folder")
++        if folder and not self.folders.findItems(folder, Qt.MatchExactly):
++            self.folders.addItem(folder)
++
++    def _save(self):
++        a = self.agent
++        a["name"] = self.name.text().strip() or a["name"]
++        a["categories"] = {cid: combo.currentData() for cid, combo in self.modes.items()}
++        key = self.level.currentData()
++        a["level"] = key if key in permissions.LEVELS else "editor"
++        a["folders"] = [self.folders.item(i).text() for i in range(self.folders.count())]
++        a["rate"] = self.rate.value()
++        self.store.save()
++        self.accept()
++
++
++class McpSettingsDialog(QtWidgets.QDialog):
++    entry_added = QtCore.pyqtSignal(object)    # audit entries come from server threads; the signal hops to the UI thread
++
++    def __init__(self, manager, parent=None):
++        super().__init__(parent)
++        self.manager, self.store = manager, manager.store
++        self.setWindowTitle("AI Agents (MCP)")
++        self.resize(820, 620)
++        col = QtWidgets.QVBoxLayout(self)
++
++        intro = QtWidgets.QLabel(
++            "Let an AI agent (Claude Code, Claude Desktop or any MCP client) use this editor. Nothing can connect until you turn "
++            "the server on and give an agent a token. It only listens on this computer. You decide, per agent, what it may do.")
++        intro.setWordWrap(True)
++        col.addWidget(intro)
++
++        top = QtWidgets.QHBoxLayout()
++        self.enable = QtWidgets.QCheckBox("Turn the agent server on")
++        self.enable.setChecked(self.store.data["enabled"])
++        self.enable.toggled.connect(self._enable_toggled)
++        self.port = QtWidgets.QSpinBox()
++        self.port.setRange(1024, 65500)
++        self.port.setValue(int(self.store.data["port"]))
++        self.port.editingFinished.connect(self._port_changed)
++        self.pause = QtWidgets.QCheckBox("Pause all agents")
++        self.pause.setToolTip("Refuses every agent request until you untick this. Agents stay set up.")
++        self.pause.setChecked(self.store.data["paused"])
++        self.pause.toggled.connect(self._pause_toggled)
++        top.addWidget(self.enable)
++        top.addWidget(QtWidgets.QLabel("Port"))
++        top.addWidget(self.port)
++        top.addStretch(1)
++        top.addWidget(self.pause)
++        col.addLayout(top)
++        self.status = QtWidgets.QLabel()
++        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
++        col.addWidget(self.status)
++
++        tabs = QtWidgets.QTabWidget()
++        col.addWidget(tabs, 1)
++        agents_page = QtWidgets.QWidget()
++        agents_col = QtWidgets.QVBoxLayout(agents_page)
++        self.table = QtWidgets.QTableWidget(0, 5)
++        self.table.setHorizontalHeaderLabels(["Agent", "Access level", "Can export / save", "Last used", "Calls"])
++        self.table.verticalHeader().hide()
++        self.table.horizontalHeader().setStretchLastSection(True)
++        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
++        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
++        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
++        self.table.doubleClicked.connect(lambda _i: self.edit_agent())
++        agents_col.addWidget(self.table, 1)
++        row = QtWidgets.QHBoxLayout()
++        for text, slot in (("Add agent...", self.add_agent), ("Permissions...", self.edit_agent),
++                           ("New token...", self.new_token), ("Remove", self.remove_agent)):
++            button = QtWidgets.QPushButton(text)
++            button.clicked.connect(slot)
++            row.addWidget(button)
++        row.addStretch(1)
++        agents_col.addLayout(row)
++        levels = QtWidgets.QLabel("Levels: Observer = look only. Editor = also edit the timeline, import media, audio tools and thumbnails. "
++                                  "Producer = Editor plus exporting and saving (asks you each time). Full access = everything, including raw commands "
++                                  "and opening other projects. Each permission can be Allowed, Ask me each time, or Never, and file access is limited to the folders you list.")
++        levels.setWordWrap(True)
++        agents_col.addWidget(levels)
++        tabs.addTab(agents_page, "Agents")
++
++        log_page = QtWidgets.QWidget()
++        log_col = QtWidgets.QVBoxLayout(log_page)
++        self.log = QtWidgets.QTableWidget(0, 4)
++        self.log.setHorizontalHeaderLabels(["Time", "Agent", "Tool", "Result"])
++        self.log.verticalHeader().hide()
++        self.log.horizontalHeader().setStretchLastSection(True)
++        self.log.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
++        self.log.setColumnWidth(0, 130)
++        self.log.setColumnWidth(1, 120)
++        self.log.setColumnWidth(2, 220)
++        log_col.addWidget(self.log, 1)
++        log_col.addWidget(QtWidgets.QLabel("Every call is also appended to mcp_audit.log in the editor's data folder."))
++        tabs.addTab(log_page, "Activity")
++
++        for entry in self.manager.audit.entries:
++            self._log_row(entry)
++        self.entry_added.connect(self._log_row)
++        self._listener = self.entry_added.emit
++        self.manager.audit.listeners.append(self._listener)
++        self.finished.connect(lambda _r: self.manager.audit.listeners.remove(self._listener)
++                              if self._listener in self.manager.audit.listeners else None)
++        self.refresh()
++
++    # ---- server settings
++    def _enable_toggled(self, on):
++        self.store.data["enabled"] = bool(on)
++        self.store.save()
++        self.manager.apply()
++        self.refresh()
++
++    def _port_changed(self):
++        if self.port.value() != self.store.data["port"]:
++            self.store.data["port"] = self.port.value()
++            self.store.save()
++            if self.manager.server.running:
++                self.manager.server.stop()
++            self.manager.apply()
++            self.refresh()
++
++    def _pause_toggled(self, on):
++        self.store.data["paused"] = bool(on)
++        self.store.save()
++
++    def refresh(self):
++        server = self.manager.server
++        if self.manager.error:
++            self.status.setText("The server could not start: %s" % self.manager.error)
++        elif server.running:
++            self.status.setText("Running at %s (this computer only)" % server.url)
++        else:
++            self.status.setText("The server is off.")
++        keep = self.table.currentRow()
++        self.table.setRowCount(0)
++        for agent in self.store.agents:
++            self.table.insertRow(self.table.rowCount())
++            r = self.table.rowCount() - 1
++            level = permissions.LEVELS.get(agent["level"], (agent["level"],))[0]
++            if agent["categories"] != permissions.LEVELS.get(agent["level"], (0, None))[1]:
++                level += " (customised)"
++            export = {"allow": "Yes", "ask": "Asks you", "deny": "No"}[self.store.mode(agent, "export")]
++            for c, text in enumerate((agent["name"], level, export, _when(agent.get("last_used")), str(agent.get("calls", 0)))):
++                self.table.setItem(r, c, QtWidgets.QTableWidgetItem(text))
++        if 0 <= keep < self.table.rowCount():
++            self.table.selectRow(keep)
++
++    def _current(self):
++        row = self.table.currentRow()
++        return self.store.agents[row] if 0 <= row < len(self.store.agents) else None
++
++    # ---- agents
++    def add_agent(self):
++        name, ok = QtWidgets.QInputDialog.getText(self, "Add agent", "Name (for example the app that will connect)", text="Claude Code")
++        if not ok:
++            return
++        levels = [(t, k) for k, (t, _c) in permissions.LEVELS.items()]
++        title, ok = QtWidgets.QInputDialog.getItem(self, "Access level", "Start from", [t for t, _k in levels], 0, False)
++        if not ok:
++            return
++        agent, token = self.store.add_agent(name, dict(levels)[title])
++        self.refresh()
++        TokenDialog(self.manager.server.url or "http://127.0.0.1:%s/mcp" % self.store.data["port"], token, self).exec_()
++        if not agent["folders"]:
++            self.table.selectRow(self.store.agents.index(agent))
++            self.edit_agent()
++
++    def edit_agent(self):
++        agent = self._current()
++        if agent and AgentEditDialog(self.store, agent, self).exec_():
++            self.refresh()
++
++    def new_token(self):
++        agent = self._current()
++        if agent:
++            token = self.store.new_token(agent["id"])
++            TokenDialog(self.manager.server.url or "http://127.0.0.1:%s/mcp" % self.store.data["port"], token, self).exec_()
++
++    def remove_agent(self):
++        agent = self._current()
++        if agent and QtWidgets.QMessageBox.question(self, "Remove agent", "Remove %s? Its token stops working at once." % agent["name"]) == QtWidgets.QMessageBox.Yes:
++            self.store.remove_agent(agent["id"])
++            self.refresh()
++
++    # ---- activity
++    def _log_row(self, entry):
++        self.log.insertRow(0)
++        for c, text in enumerate((time.strftime("%H:%M:%S", time.localtime(entry["time"])), entry["agent"], entry["tool"], entry["outcome"])):
++            item = QtWidgets.QTableWidgetItem(text)
++            item.setToolTip(entry["summary"])
++            if c == 3 and not entry["outcome"].startswith("ok"):
++                item.setForeground(QtGui.QBrush(QtGui.QColor("#e4572e")))
++            self.log.setItem(0, c, item)
++
+-- 
+2.36.0.windows.1
+

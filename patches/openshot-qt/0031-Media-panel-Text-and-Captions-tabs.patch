@@ -1,0 +1,314 @@
+From 00afacdf2237ec1b47142069442c67dece3f1554 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Thu, 19 Nov 2026 19:41:53 +0000
+Subject: [PATCH 31/35] Media panel: Text and Captions tabs
+
+- Text assets and captions get filter tabs of their own; each gathers its
+  assets from every folder.
+- Captions are tagged and kept in a Captions folder of Project Files;
+  replacing captions deletes the sources no clip uses any more.
+- The Media filter chips wrap onto a second row instead of hiding the last
+  ones behind the toolbar's overflow arrow.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/classes/direct_text.py        | 34 ++++++++++++
+ src/windows/audio_panel.py        |  7 ++-
+ src/windows/main_window.py        | 13 +++++
+ src/windows/models/files_model.py | 40 ++++++++++++--
+ src/windows/shell/panels.py       | 87 ++++++++++++++++++++++++++++++-
+ 5 files changed, 176 insertions(+), 5 deletions(-)
+
+diff --git a/src/classes/direct_text.py b/src/classes/direct_text.py
+index f2cd84e..9d6152a 100644
+--- a/src/classes/direct_text.py
++++ b/src/classes/direct_text.py
+@@ -318,6 +318,40 @@ def save_text_asset(style, file_id=None):
+     return asset
+ 
+ 
++CAPTIONS_FOLDER = "Captions"
++
++
++def mark_caption_asset(asset):
++    """Tag a text source as a caption and keep it in the Captions folder of Project Files."""
++    data = asset.data
++    if data.get("caption") and data.get("folder") == CAPTIONS_FOLDER:
++        return
++    data["caption"] = True
++    data["folder"] = CAPTIONS_FOLDER
++    asset.save()
++
++
++def caption_file_ids():
++    """Ids of the text sources that are captions: tagged ones, and (for projects made before captions were tagged)
++    the sources of caption clips."""
++    from classes.query import File, Clip
++    found = {f.id for f in File.filter() if f.data.get("caption")}
++    found.update(c.data.get("file_id") for c in Clip.filter() if c.data.get("caption") and c.data.get("file_id"))
++    return found
++
++
++def remove_unused_caption_assets(file_ids):
++    """Delete caption sources that no clip uses any more (after captions were replaced)."""
++    from classes.query import File, Clip
++    used = {c.data.get("file_id") for c in Clip.filter()}
++    for file_id in file_ids:
++        if not file_id or file_id in used:
++            continue
++        asset = File.get(id=file_id)
++        if asset is not None and asset.data.get("direct_text"):
++            asset.delete()
++
++
+ def save_clip_data(data):
+     """Save a whole clip record through the timeline, or directly without an editor window."""
+     from classes.query import Clip
+diff --git a/src/windows/audio_panel.py b/src/windows/audio_panel.py
+index ff7975a..6b0e1b7 100644
+--- a/src/windows/audio_panel.py
++++ b/src/windows/audio_panel.py
+@@ -19,7 +19,8 @@ from qt_api import QtCore, QtGui, QtWidgets, QPointF, pyqtSignal
+ 
+ from classes import audio_tools, info
+ from classes.app import get_app
+-from classes.direct_text import default_text, new_text_clip, save_text_asset
++from classes.direct_text import (default_text, mark_caption_asset, new_text_clip, remove_unused_caption_assets,
++                                 save_text_asset)
+ from classes.logger import log
+ from classes.query import Clip, File, Marker, Track
+ from windows.thumbnail_editor import TEXT_PRESETS, TemplateStore, load_brand_fonts
+@@ -417,8 +418,11 @@ class AudioPanel(QtWidgets.QWidget):
+         preset = self.selected_style()
+         with self._Transaction():
+             if self.replace_check.isChecked():
++                replaced = set()
+                 for clip in Clip.filter(layer=layer):
++                    replaced.add(clip.data.get("file_id"))
+                     clip.delete()
++                remove_unused_caption_assets(replaced)
+             from classes import caption_styles
+             for start, end, text in sorted(phrases):
+                 style = caption_styles.native_style(preset, width, height, text)
+@@ -427,6 +431,7 @@ class AudioPanel(QtWidgets.QWidget):
+                 data["caption"] = True
+                 caption_styles.place(data, preset)
+                 asset = save_text_asset(data["direct_text"])
++                mark_caption_asset(asset)
+                 data["file_id"] = asset.id
+                 data["reader"] = copy.deepcopy(asset.data)
+                 self.window.timeline.update_clip_data(data, only_basic_props=False, ignore_reader=False)
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index ccf7707..13307ca 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -4757,11 +4757,24 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         self.filesActionGroup.addAction(self.actionFilesShowVideo)
+         self.filesActionGroup.addAction(self.actionFilesShowAudio)
+         self.filesActionGroup.addAction(self.actionFilesShowImage)
++        # Text assets and captions get tabs of their own (each gathers its assets from every folder)
++        self.actionFilesShowText = QAction(_("Text"), self)
++        self.actionFilesShowText.setObjectName("actionFilesShowText")
++        self.actionFilesShowText.setToolTip(_("Your text assets (titles, labels, lower thirds), without captions"))
++        self.actionFilesShowCaptions = QAction(_("Captions"), self)
++        self.actionFilesShowCaptions.setObjectName("actionFilesShowCaptions")
++        self.actionFilesShowCaptions.setToolTip(_("Captions made from speech. They are kept in the Captions folder."))
++        for action in (self.actionFilesShowText, self.actionFilesShowCaptions):
++            action.setCheckable(True)
++            action.triggered.connect(lambda _checked=False: self.refreshFilesSignal.emit())
++            self.filesActionGroup.addAction(action)
+         self.actionFilesShowAll.setChecked(True)
+         self.filesToolbar.addAction(self.actionFilesShowAll)
+         self.filesToolbar.addAction(self.actionFilesShowVideo)
+         self.filesToolbar.addAction(self.actionFilesShowAudio)
+         self.filesToolbar.addAction(self.actionFilesShowImage)
++        self.filesToolbar.addAction(self.actionFilesShowText)
++        self.filesToolbar.addAction(self.actionFilesShowCaptions)
+         self.filesFilter = QLineEdit(self.filesToolbar)
+         self.filesFilter.setObjectName("filesFilter")
+         self.filesFilter.setPlaceholderText(_("Filter"))
+diff --git a/src/windows/models/files_model.py b/src/windows/models/files_model.py
+index 5361d67..2e43a30 100644
+--- a/src/windows/models/files_model.py
++++ b/src/windows/models/files_model.py
+@@ -111,6 +111,11 @@ class SingleColumnProxyModel(QSortFilterProxyModel):
+         return super().data(index, role)
+ 
+ 
++def _checked(window, name):
++    action = getattr(window, name, None)
++    return bool(action is not None and action.isChecked())
++
++
+ class FileFilterProxyModel(QSortFilterProxyModel):
+     """Proxy class used for sorting and filtering model data"""
+ 
+@@ -193,13 +198,42 @@ class FileFilterProxyModel(QSortFilterProxyModel):
+             return ""
+         return super().data(index, role)
+ 
++    _caption_cache = (0.0, frozenset())
++
++    def _asset_kind(self, file_id):
++        """"caption", "text" or None (a media file)."""
++        import time
++        file = File.get(id=file_id) if file_id else None
++        if file is None or not file.data.get("direct_text"):
++            return None
++        stamp, ids = FileFilterProxyModel._caption_cache
++        if time.monotonic() - stamp > 0.5:
++            from classes.direct_text import caption_file_ids
++            ids = frozenset(caption_file_ids())
++            FileFilterProxyModel._caption_cache = (time.monotonic(), ids)
++        return "caption" if file_id in ids else "text"
++
+     def filterAcceptsRow(self, sourceRow, sourceParent):
+         """Filter for text"""
+         from qt_api import isdeleted, get_proxy_filter_regex, regex_is_empty, regex_matches
+-        files_filter = get_app().window.filesFilter
++        window = get_app().window
++        files_filter = window.filesFilter
+         filter_text = "" if isdeleted(files_filter) else files_filter.text()
++        show_text = _checked(window, "actionFilesShowText")
++        show_captions = _checked(window, "actionFilesShowCaptions")
++        if show_text or show_captions or window.actionFilesShowImage.isChecked():
++            id_index = self.sourceModel().index(sourceRow, 5, sourceParent)
++            kind = self._asset_kind(self.sourceModel().data(id_index))
++            # Text and Captions are tabs of their own: they gather those assets from every folder.
++            if show_text or show_captions:
++                if kind != ("caption" if show_captions else "text"):
++                    return False
++                if not filter_text:
++                    return True
++            elif kind is not None:    # the Image tab shows pictures, not text
++                return False
+         # Only the files in the folder being viewed (a text search looks in every folder)
+-        if not filter_text:
++        if not filter_text and not (show_text or show_captions):
+             bar = getattr(get_app().window, "file_folders", None)
+             if bar is not None:
+                 id_index = self.sourceModel().index(sourceRow, 5, sourceParent)
+@@ -225,7 +259,7 @@ class FileFilterProxyModel(QSortFilterProxyModel):
+                 get_app().window.actionFilesShowVideo.isChecked() and media_type != "video",
+                 get_app().window.actionFilesShowAudio.isChecked() and media_type != "audio",
+                 get_app().window.actionFilesShowImage.isChecked() and media_type != "image",
+-            ]):
++            ]) and not (show_text or show_captions):
+                 return False
+ 
+             # Match against regex pattern
+diff --git a/src/windows/shell/panels.py b/src/windows/shell/panels.py
+index ea1ebc2..9b54115 100644
+--- a/src/windows/shell/panels.py
++++ b/src/windows/shell/panels.py
+@@ -4,7 +4,7 @@
+         Favourites (the ★ glyph is missing from the UI font and showed as an empty box).
+ """
+ 
+-from qt_api import Qt, QSize
++from qt_api import Qt, QSize, QtCore, QtWidgets
+ 
+ from classes.app import get_app
+ from classes.logger import log
+@@ -14,6 +14,89 @@ from . import icons
+ icons.PATHS.setdefault("star", ["fill:M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"])
+ 
+ 
++class FlowLayout(QtWidgets.QLayout):
++    """Lays widgets out left to right and wraps onto the next line when the row is full."""
++
++    def __init__(self, parent=None, spacing=4):
++        super().__init__(parent)
++        self._items = []
++        self._spacing = spacing
++        self.setContentsMargins(0, 0, 0, 0)
++
++    def addItem(self, item):
++        self._items.append(item)
++
++    def count(self):
++        return len(self._items)
++
++    def itemAt(self, index):
++        return self._items[index] if 0 <= index < len(self._items) else None
++
++    def takeAt(self, index):
++        return self._items.pop(index) if 0 <= index < len(self._items) else None
++
++    def expandingDirections(self):
++        return Qt.Orientations(0)
++
++    def hasHeightForWidth(self):
++        return True
++
++    def heightForWidth(self, width):
++        return self._place(QtCore.QRect(0, 0, width, 0), apply=False)
++
++    def setGeometry(self, rect):
++        super().setGeometry(rect)
++        self._place(rect, apply=True)
++
++    def sizeHint(self):
++        return self.minimumSize()
++
++    def minimumSize(self):
++        size = QSize()
++        for item in self._items:
++            size = size.expandedTo(item.minimumSize())
++        return size
++
++    def _place(self, rect, apply):
++        x, y, line = rect.x(), rect.y(), 0
++        for item in self._items:
++            if item.widget() is not None and item.widget().isHidden():
++                continue
++            hint = item.sizeHint()
++            if x + hint.width() > rect.right() + 1 and line > 0:
++                x, y, line = rect.x(), y + line + self._spacing, 0
++            if apply:
++                item.setGeometry(QtCore.QRect(QtCore.QPoint(x, y), hint))
++            x += hint.width() + self._spacing
++            line = max(line, hint.height())
++        return y + line - rect.y()
++
++
++def _wrap_chips(window, toolbar_name, layout_name):
++    """Show a panel's filter chips in rows that wrap, instead of a toolbar that hides the last ones behind >>."""
++    toolbar = getattr(window, toolbar_name, None)
++    layout = getattr(window, layout_name, None)
++    if toolbar is None or layout is None:
++        return
++    chips = [a for a in toolbar.actions() if a.text() and a.isCheckable()]
++    if not chips:
++        return
++    row = QtWidgets.QWidget()
++    row.setObjectName("shellChipRow")
++    flow = FlowLayout(row, spacing=4)
++    for action in chips:
++        button = QtWidgets.QToolButton(row)
++        button.setObjectName("shellChip")
++        button.setDefaultAction(action)
++        button.setToolButtonStyle(Qt.ToolButtonTextOnly)
++        button.setCursor(Qt.PointingHandCursor)
++        flow.addWidget(button)
++    row.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Minimum)
++    layout.insertWidget(max(0, layout.indexOf(toolbar)), row)
++    toolbar.hide()
++    setattr(window, toolbar_name + "Chips", row)
++
++
+ def tidy(window):
+     _ = get_app()._tr
+     try:
+@@ -37,6 +120,8 @@ def tidy(window):
+             field.setPlaceholderText(placeholders[filter_name])
+             field.setMinimumHeight(30)
+             field.show()
++        # Media has six filters (All, Video, Audio, Images, Text, Captions): let them wrap
++        _wrap_chips(window, "filesToolbar", "tabFiles")
+         star = icons.icon("star", t("playhead"), t("playhead"), size=12)
+         for toolbar_name in ("effectsToolbar", "transitionsToolbar"):
+             toolbar = getattr(window, toolbar_name, None)
+-- 
+2.36.0.windows.1
+

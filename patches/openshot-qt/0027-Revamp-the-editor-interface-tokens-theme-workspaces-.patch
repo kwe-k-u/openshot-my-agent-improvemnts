@@ -1,0 +1,3193 @@
+From cdc5a25b160c366662109272f5ed976501578067 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Thu, 19 Nov 2026 15:55:35 +0000
+Subject: [PATCH 27/35] Revamp the editor interface: tokens theme, workspaces,
+ library rail, palette
+
+Built from the approved design canvas.
+
+- Theme: one set of colour tokens (themes/cosmic/tokens.py) remaps the old
+  one-off colours, sets the palette and font stack; clips are coloured by
+  kind (video, audio, image, title) with a white selection outline.
+- Shell (windows/shell): one-row top bar (project name, save state, menus,
+  Edit/Colour/Audio/Captions/Thumbnail workspaces, search, Export); library
+  rail switching Media/Effects/Transitions/Titles/Stickers; inspector tabs;
+  reorganised Edit/Clip/Timeline/View/AI menus; command palette
+  (Ctrl+Shift+P); adaptive toolbars for narrow screens.
+- Timeline: V1/A1 track badges with hide/mute switches (one undo step),
+  grouped tool buttons, HH:MM:SS:FF timecode everywhere, in/out range drawn
+  on the ruler.
+- Viewer: header row with quality/safe zones/snap angles, running
+  timecode, In/Out (I/O, Alt+X clears), loop, preview volume and mute.
+- Colour workspace with scopes, controls and a Clips strip (copy/paste
+  grade); Export gets a preset sidebar, export range and size estimate.
+- Media cards show duration and an on-timeline dot; effect names wrap.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/settings/_default.settings                |  14 +
+ src/themes/base.py                            |   2 +
+ src/themes/cosmic/styles.py                   |  25 ++
+ src/themes/cosmic/theme.py                    |  14 +-
+ src/themes/cosmic/tokens.py                   | 352 ++++++++++++++++++
+ src/windows/export.py                         |   3 +
+ src/windows/main_window.py                    |  14 +-
+ src/windows/shell/__init__.py                 | 294 +++++++++++++++
+ src/windows/shell/clip_strip.py               | 226 +++++++++++
+ src/windows/shell/export_panel.py             | 205 ++++++++++
+ src/windows/shell/icons.py                    |  92 +++++
+ src/windows/shell/menus.py                    | 213 +++++++++++
+ src/windows/shell/palette.py                  | 146 ++++++++
+ src/windows/shell/panels.py                   |  63 ++++
+ src/windows/shell/rail.py                     | 130 +++++++
+ src/windows/shell/topbar.py                   | 215 +++++++++++
+ src/windows/shell/tracks.py                   | 107 ++++++
+ src/windows/shell/viewer.py                   | 239 ++++++++++++
+ src/windows/shell/workspaces.py               | 210 +++++++++++
+ src/windows/views/files_listview.py           |  51 ++-
+ .../views/timeline_backend/paint/clip.py      |  27 ++
+ .../views/timeline_backend/paint/ruler.py     |   6 +-
+ .../views/timeline_backend/paint/track.py     |  55 ++-
+ .../views/timeline_backend/qwidget/base.py    |  42 +++
+ .../timeline_backend/qwidget/timecode.py      |   2 +-
+ .../views/timeline_backend/qwidget/track.py   |  22 ++
+ 26 files changed, 2755 insertions(+), 14 deletions(-)
+ create mode 100644 src/themes/cosmic/tokens.py
+ create mode 100644 src/windows/shell/__init__.py
+ create mode 100644 src/windows/shell/clip_strip.py
+ create mode 100644 src/windows/shell/export_panel.py
+ create mode 100644 src/windows/shell/icons.py
+ create mode 100644 src/windows/shell/menus.py
+ create mode 100644 src/windows/shell/palette.py
+ create mode 100644 src/windows/shell/panels.py
+ create mode 100644 src/windows/shell/rail.py
+ create mode 100644 src/windows/shell/topbar.py
+ create mode 100644 src/windows/shell/tracks.py
+ create mode 100644 src/windows/shell/viewer.py
+ create mode 100644 src/windows/shell/workspaces.py
+
+diff --git a/src/settings/_default.settings b/src/settings/_default.settings
+index 27f65ed..204f57b 100644
+--- a/src/settings/_default.settings
++++ b/src/settings/_default.settings
+@@ -271,6 +271,20 @@
+     "category": "Qt",
+     "setting": "active_builtin_view"
+   },
++  {
++    "value": "edit",
++    "title": "",
++    "type": "hidden",
++    "category": "Qt",
++    "setting": "shell-workspace"
++  },
++  {
++    "value": "media",
++    "title": "",
++    "type": "hidden",
++    "category": "Qt",
++    "setting": "shell-library"
++  },
+   {
+     "value": "thumbnail",
+     "title": "",
+diff --git a/src/themes/base.py b/src/themes/base.py
+index 8f84859..8150691 100755
+--- a/src/themes/base.py
++++ b/src/themes/base.py
+@@ -305,6 +305,8 @@ QMessageBox QDialogButtonBox#qt_msgbox_buttonbox QPushButton[dialogRole="cancel"
+         window = self.app.window
+         if toolbar is getattr(window, "toolBar", None) and hasattr(window, "studio_toolbar_settings"):
+             settings = window.studio_toolbar_settings()
++        elif toolbar is getattr(window, "videoToolbar", None) and getattr(window, "shell_viewer", None) is not None:
++            settings = window.shell_viewer.toolbar_settings(list(settings))
+         elif toolbar is getattr(window, "videoToolbar", None) and hasattr(window, "actionExpandVideo"):
+             settings = list(settings) + [{"widget": window.snapAnglesCheck}, {"widget": window.safeZonesButton},
+                                          {"widget": window.previewQualityButton},
+diff --git a/src/themes/cosmic/styles.py b/src/themes/cosmic/styles.py
+index bf1123a..75c432f 100644
+--- a/src/themes/cosmic/styles.py
++++ b/src/themes/cosmic/styles.py
+@@ -102,3 +102,28 @@ class CosmicDuskTimelineTheme(HumanityDarkTimelineTheme):
+ 
+         self.keyframe_toggle_off_icon = self.track_keyframe_panel_disabled_icon
+         self.keyframe_toggle_on_icon  = self.track_keyframe_panel_enabled_icon
++
++        # Design tokens (revamp): navy surfaces and per-kind clip colours
++        from .tokens import TOKENS as T
++        self.background = QColor(T["bg.sunken"])
++        self.ruler_name_background = QColor(T["bg.panel"])
++        self.scrollbar_track = QColor(T["bg.sunken"])
++        self.ruler.background = QColor(T["bg.panel"])
++        self.ruler.border_color = QColor(T["line"])
++        self.ruler.font_color = QColor(T["text.faint"])
++        self.track.background = QColor(T["bg.sunken"])
++        self.track.border_color = QColor("#172030")
++        self.track.name_background = QColor(T["bg.panel"])
++        self.track.name_border_color = QColor(T["track.video"])
++        self.track.name_border_width = 0
++        self.track.name_border_top_color = QColor("#172030")
++        self.track.name_border_bottom_color = QColor("#172030")
++        self.track.font_color = QColor(T["text"])
++        self.clip.background = QColor(T["track.video.fill"])
++        self.clip.border_color = QColor(T["track.video"])
++        self.clip.border_radius = 5
++        self.clip.shadow_blur = 0
++        self.transition.border_radius = 5
++        self.clip_selected = QColor("#FFFFFF")
++        self.kind_colors = {kind: (QColor(T["track.%s" % kind]), QColor(T["track.%s.fill" % kind]))
++                            for kind in ("video", "audio", "image", "title")}
+diff --git a/src/themes/cosmic/theme.py b/src/themes/cosmic/theme.py
+index 1638f74..367e4a5 100644
+--- a/src/themes/cosmic/theme.py
++++ b/src/themes/cosmic/theme.py
+@@ -1088,6 +1088,9 @@ QMessageBox QPushButton[dialogRole="destructive"] {{
+     border: 1px solid #df5361;
+ }}
+         """ + self.style_sheet.replace("{PATH}", f"{path_unix_slashes}/")
++        # Design tokens: swap the old hard-coded colours for token colours, then add the shell rules
++        from . import tokens
++        self.style_sheet = tokens.remap_css(self.style_sheet)
+ 
+     def apply_theme(self):
+         super().apply_theme()
+@@ -1102,13 +1105,12 @@ QMessageBox QPushButton[dialogRole="destructive"] {{
+ 
+         log.info("Setting Fusion dark palette")
+         self.app.setStyle(QStyleFactory.create("Fusion"))
+-        dark_palette = ui_util.make_dark_palette(self.app.palette())
+-        self.app.setPalette(dark_palette)
++        from . import tokens
++        self.app.setPalette(tokens.build_palette(ui_util.make_dark_palette(self.app.palette())))
+ 
+         # Set font for all widgets
+-        font = QFont("Ubuntu")
+-        font.setPointSizeF(8)
+-        self.app.setFont(font)
++        tokens.load_bundled_fonts()
++        self.app.setFont(tokens.ui_font())
+ 
+         # Move tabs to top (all dock areas, since restoreState() does not persist tab positions)
+         for area in (Qt.TopDockWidgetArea, Qt.BottomDockWidgetArea,
+@@ -1120,7 +1122,7 @@ QMessageBox QPushButton[dialogRole="destructive"] {{
+         self.set_dock_margins([0, 0, 0, 0], [0, 10, 0, 0], "dockTimelineContents")
+ 
+         # Apply new stylesheet
+-        self.app.setStyleSheet(self.compose_stylesheet())
++        self.app.setStyleSheet(self.compose_stylesheet() + tokens.extra_qss())
+ 
+         # Create a transparent spacer widget
+         spacer = QWidget(self.app.window)
+diff --git a/src/themes/cosmic/tokens.py b/src/themes/cosmic/tokens.py
+new file mode 100644
+index 0000000..fa00323
+--- /dev/null
++++ b/src/themes/cosmic/tokens.py
+@@ -0,0 +1,352 @@
++"""
++ @file
++ @brief Design tokens for the Cosmic Dusk theme ("Cosmic Dusk 2" revamp).
++
++ Every colour, size and radius the interface uses is named here once. The theme's stylesheet is passed
++ through remap_css(), which swaps the theme's older hard-coded colours for these tokens, and EXTRA_QSS adds
++ the rules for the new shell (top bar, library rail, inspector tabs). Panels that paint themselves read
++ TOKENS directly, so nothing picks its own grey any more.
++"""
++
++import os
++import re
++
++# ---------------------------------------------------------------- colours
++TOKENS = {
++    # surfaces, darkest to lightest
++    "bg.app": "#0B0F16",        # window, top bar, status bar
++    "bg.sunken": "#0E131C",     # viewer, timeline lanes, list backgrounds
++    "bg.panel": "#111722",      # library, inspector, timeline headers
++    "bg.field": "#18202D",      # fields, cards
++    "bg.raised": "#212B3B",     # secondary buttons, hover
++    "bg.selected": "#253145",   # active tab / segment
++    "bg.menu": "#1B2433",       # menus, popups, tooltips
++    "line": "#263144",          # borders and dividers
++    "line.soft": "#1E2738",     # panel edges
++    "line.strong": "#2E3A50",   # popup borders
++    # text
++    "text": "#E8EEF8",
++    "text.muted": "#A9B6C8",
++    "text.faint": "#8794A9",    # 4.5:1 on bg.panel
++    "text.disabled": "#5E6C82",
++    # accent
++    "accent": "#4C94FF",        # selection, focus rings, sliders
++    "accent.soft": "#91C3FF",   # active text on dark
++    "accent.button": "#1F6FE0", # primary button fill (white text passes 4.5:1)
++    "accent.hover": "#2F7BF0",
++    "accent.pressed": "#1A63CC",
++    "accent.tint": "#16233A",   # selected card background
++    "accent.edge": "#2F4A73",   # border of a toggled-on button
++    # signals
++    "playhead": "#FABE0A",
++    "success": "#6FD3A0",
++    "warning": "#F4D58A",
++    "danger": "#E5606E",
++    "danger.fill": "#5A1E26",
++    # track / clip kinds (also differ in lightness)
++    "track.video": "#4C94FF",
++    "track.video.fill": "#1D3A66",
++    "track.title": "#9C7CF4",
++    "track.title.fill": "#3A2C66",
++    "track.image": "#3CC4B4",
++    "track.image.fill": "#173F3C",
++    "track.audio": "#E59B3A",
++    "track.audio.fill": "#3D2A12",
++}
++
++# sizes
++SIZES = {
++    "radius.chip": 4, "radius.field": 6, "radius.panel": 10,
++    "control.height": 30, "control.compact": 26,
++    "font.body": 9, "font.small": 8.25,   # point sizes; 9pt is 12px at 96 dpi
++}
++
++UI_FONTS = ["Inter", "Segoe UI", "Ubuntu", "Noto Sans", "Helvetica Neue", "Arial"]
++MONO_FONTS = ["JetBrains Mono", "Cascadia Mono", "Consolas", "DejaVu Sans Mono", "Menlo", "monospace"]
++
++
++def t(name):
++    """A token's colour."""
++    return TOKENS[name]
++
++
++# ---------------------------------------------------------------- old colour -> token
++# The pre-revamp theme used about 180 hard-coded colours, including neutral greys that fought the navy.
++REMAP = {
++    "#192332": t("bg.panel"),
++    "#141923": t("bg.sunken"),
++    "#283241": t("bg.raised"),
++    "#323c50": "#2A3548",
++    "#202938": t("bg.field"),
++    "#1d2737": t("bg.field"),
++    "#202b3a": t("bg.menu"),
++    "#222c3c": t("line.soft"),
++    "#2a374a": t("line"),
++    "#2f3848": t("line"),
++    "#3a4558": "#34415A",
++    "#3a4456": "#34415A",
++    "#35465c": "#34415A",
++    "#40536c": "#3E4D66",
++    "#91c3ff": "#DCE6F4",
++    "#0078ff": t("accent.button"),
++    "#006ee6": t("accent.pressed"),
++    "#1a86ff": t("accent.hover"),
++    "#0a82ff": t("accent.hover"),
++    "#3d9bff": t("accent.hover"),
++    "#1688ff": t("accent.hover"),
++    "#0875e8": t("accent.pressed"),
++    "#3398ff": t("accent.hover"),
++    "#2996ff": t("accent.hover"),
++    "#1685f4": t("accent.hover"),
++    "#2f8cff": t("accent"),
++    "#5aa2e6": t("accent"),
++    "#53a0ed": t("accent"),
++    "#4f9aff": t("accent"),
++    "#7fb8ff": t("accent.soft"),
++    "#121212": t("bg.app"),
++    "#666666": t("text.disabled"),
++    "#808080": t("text.faint"),
++    "#536984": "#3A4A62",
++    "#69788c": t("text.faint"),
++    "#657386": t("text.faint"),
++    "#6f7b8d": t("text.faint"),
++    "#9aa8bd": t("text.muted"),
++    "#9bb2cc": t("text.muted"),
++    "#c4cedd": "#C8D4E4",
++    "#e6f0ff": t("text"),
++    "#f4f7ff": t("text"),
++    "#1d2a3c": t("bg.field"),
++    "#192536": t("bg.panel"),
++    "#151f2e": t("bg.panel"),
++    "#344b68": "#34415A",
++    "#3b4b61": "#34415A",
++    "#334156": t("line.strong"),
++    "#c43d4b": "#B83A48",
++    "#df5361": t("danger"),
++}
++
++_HEX = re.compile(r"#[0-9a-fA-F]{6}\b")
++
++
++def remap_css(css):
++    """Swap the old theme colours in a stylesheet for token colours."""
++    return _HEX.sub(lambda m: REMAP.get(m.group(0).lower(), m.group(0)), css)
++
++
++def remap_color(name):
++    """Token colour for one old colour name (for code that paints with QColor)."""
++    return REMAP.get(str(name).lower(), name)
++
++
++# ---------------------------------------------------------------- palette and fonts
++def build_palette(palette):
++    """The Fusion palette in token colours (replaces the neutral-grey dark palette)."""
++    from qt_api import QColor, QPalette
++    roles = {
++        QPalette.Window: "bg.panel", QPalette.WindowText: "text", QPalette.Base: "bg.sunken",
++        QPalette.AlternateBase: "bg.field", QPalette.Light: "bg.selected", QPalette.Midlight: "line",
++        QPalette.Mid: "line.soft", QPalette.Dark: "bg.app", QPalette.Shadow: "bg.app",
++        QPalette.Text: "text", QPalette.Button: "bg.raised", QPalette.ButtonText: "text",
++        QPalette.BrightText: "text", QPalette.Highlight: "accent.button", QPalette.HighlightedText: "text",
++        QPalette.ToolTipBase: "bg.menu", QPalette.ToolTipText: "text", QPalette.Link: "accent.soft",
++        QPalette.LinkVisited: "track.title",
++    }
++    for role, token in roles.items():
++        palette.setColor(role, QColor(t(token)))
++    try:
++        palette.setColor(QPalette.PlaceholderText, QColor(t("text.faint")))
++    except AttributeError:
++        pass
++    for role, token in ((QPalette.WindowText, "text.disabled"), (QPalette.Text, "text.disabled"),
++                        (QPalette.ButtonText, "text.disabled"), (QPalette.Button, "bg.field"),
++                        (QPalette.Base, "bg.panel"), (QPalette.Highlight, "line")):
++        palette.setColor(QPalette.Disabled, role, QColor(t(token)))
++    return palette
++
++
++def load_bundled_fonts():
++    """Register Inter / JetBrains Mono if their files were added under images/fonts (optional)."""
++    from qt_api import QFontDatabase
++    from classes import info
++    folder = os.path.join(info.IMAGES_PATH, "fonts")
++    if not os.path.isdir(folder):
++        return
++    for name in os.listdir(folder):
++        low = name.lower()
++        if low.endswith((".ttf", ".otf")) and (low.startswith("inter") or low.startswith("jetbrainsmono")):
++            QFontDatabase.addApplicationFont(os.path.join(folder, name))
++
++
++def ui_font(point_size=None):
++    from qt_api import QFont, QFontDatabase
++    available = set(QFontDatabase().families())
++    family = next((f for f in UI_FONTS if f in available), "Ubuntu")
++    font = QFont(family)
++    font.setPointSizeF(point_size or SIZES["font.body"])
++    return font
++
++
++def mono_family():
++    from qt_api import QFontDatabase
++    available = set(QFontDatabase().families())
++    return next((f for f in MONO_FONTS if f in available), "monospace")
++
++
++def ui_family():
++    from qt_api import QFontDatabase
++    available = set(QFontDatabase().families())
++    return next((f for f in UI_FONTS if f in available), "Ubuntu")
++
++
++# ---------------------------------------------------------------- stylesheet for the new shell
++def extra_qss():
++    c = dict(TOKENS)
++    c["mono"] = mono_family()
++    qss = """
++/* ---------- base surfaces ---------- */
++QMainWindow, QDialog { background-color: %(bg.panel)s; color: %(text)s; }
++QDockWidget { color: %(text)s; }
++QToolTip { color: %(text)s; background-color: %(bg.menu)s; border: 1px solid %(line.strong)s; border-radius: 6px; padding: 4px 6px; }
++QLabel { color: %(text)s; }
++QLabel:disabled { color: %(text.disabled)s; }
++
++/* ---------- menu bar = top bar ---------- */
++QMenuBar { background-color: %(bg.app)s; color: %(text.muted)s; border: none; border-bottom: 1px solid %(line.soft)s; padding: 0 4px; min-height: 44px; }
++QMenuBar::item { padding: 6px 9px; margin: 9px 0; border-radius: 6px; background: transparent; color: %(text.muted)s; }
++QMenuBar::item:selected { background-color: %(bg.raised)s; color: %(text)s; }
++QMenuBar::item:pressed { background-color: %(bg.selected)s; color: %(text)s; }
++QMenu { background-color: %(bg.menu)s; color: %(text)s; border: 1px solid %(line.strong)s; border-radius: 9px; padding: 6px; }
++QMenu::item { padding: 6px 28px 6px 12px; border-radius: 5px; }
++QMenu::item:selected { background-color: %(bg.selected)s; color: %(text)s; }
++QMenu::item:disabled { color: %(text.disabled)s; }
++QMenu::separator { height: 1px; background: %(line.strong)s; margin: 4px 6px; }
++QMenu::section { color: %(text.faint)s; padding: 4px 12px; }
++
++QWidget#shellTopLeft, QWidget#shellTopRight { background: transparent; }
++QLabel#shellProjectName { color: %(text)s; font-weight: 600; padding: 0 2px; }
++QLabel#shellSaveState { color: %(text.faint)s; }
++QLabel#shellSaveState[dirty="true"] { color: %(warning)s; }
++QFrame#shellWorkspaces { background-color: #141B27; border: 1px solid %(line.soft)s; border-radius: 9px; }
++QFrame#shellWorkspaces QToolButton { background: transparent; color: %(text.muted)s; border: none; border-radius: 6px; padding: 5px 14px; font-weight: 500; }
++QFrame#shellWorkspaces QToolButton:hover { color: %(text)s; background-color: %(bg.raised)s; }
++QFrame#shellWorkspaces QToolButton:checked { background-color: %(bg.selected)s; color: %(text)s; font-weight: 600; }
++QFrame#shellWorkspaces[compact="true"] QToolButton { padding: 5px 8px; }
++QToolButton#shellSearch { background-color: #141B27; border: 1px solid %(line.soft)s; color: %(text.faint)s; border-radius: 7px; padding: 5px 10px; text-align: left; }
++QToolButton#shellSearch:hover { border-color: %(line)s; color: %(text.muted)s; }
++QToolButton#shellExport { background-color: %(accent.button)s; color: #FFFFFF; border: none; border-radius: 7px; padding: 6px 14px; font-weight: 600; }
++QToolButton#shellExport:hover { background-color: %(accent.hover)s; }
++QToolButton#shellExport:pressed { background-color: %(accent.pressed)s; }
++QToolButton#shellIconButton { background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 5px; }
++QToolButton#shellIconButton:hover { background-color: %(bg.raised)s; }
++QWidget#shellTopRight QToolButton { color: %(text.muted)s; }
++QWidget#shellTopRight QProgressBar { background-color: %(bg.field)s; border: none; border-radius: 3px; }
++QWidget#shellTopRight QProgressBar::chunk { background-color: %(accent)s; border-radius: 3px; }
++
++/* ---------- library rail ---------- */
++QToolBar#shellRail { background-color: %(bg.app)s; border: none; border-right: 1px solid %(line.soft)s; padding: 8px 6px; spacing: 4px; }
++QToolBar#shellRail QToolButton { width: 46px; min-height: 44px; border: none; border-radius: 9px; color: %(text.faint)s; font-size: 8pt; font-weight: 600; padding: 4px 0 3px 0; }
++QToolBar#shellRail QToolButton:hover { background-color: %(bg.raised)s; color: %(text.muted)s; }
++QToolBar#shellRail QToolButton:checked { background-color: #1B2638; color: %(accent.soft)s; }
++QToolBar#shellRail::separator { height: 1px; background: %(line)s; margin: 6px 10px; }
++
++/* ---------- docks, tabs and titles ---------- */
++QDockWidget QWidget#dockFilesContents, QWidget#dockTransitionsContents, QWidget#dockEmojisContents,
++QWidget#dockEffectsContents, QWidget#dockCaptionContents, QWidget#dockPropertiesContents { background-color: %(bg.panel)s; }
++QDockWidget QWidget#dockVideoContents { background-color: %(bg.sunken)s; }
++QLabel#dock-title-label { color: %(text)s; font-weight: 600; }
++QTabBar::tab { color: %(text.muted)s; }
++QTabBar::tab:selected { color: %(text)s; }
++
++/* ---------- fields ---------- */
++QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {
++    background-color: %(bg.field)s; color: %(text)s; border: 1px solid %(line)s; border-radius: 6px;
++    selection-background-color: %(accent.button)s; selection-color: #FFFFFF; }
++QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus { border: 1px solid %(accent)s; }
++QLineEdit#filesFilter, QLineEdit#effectsFilter, QLineEdit#transitionsFilter, QLineEdit#emojisFilter, QLineEdit#txtPropertyFilter {
++    background-color: %(bg.field)s; border: 1px solid %(line)s; border-radius: 6px; padding: 4px 8px; min-height: 20px; }
++QComboBox QAbstractItemView { background-color: %(bg.menu)s; color: %(text)s; border: 1px solid %(line.strong)s; selection-background-color: %(bg.selected)s; }
++QCheckBox, QRadioButton { color: %(text)s; }
++
++/* ---------- buttons ---------- */
++QPushButton { background-color: %(bg.raised)s; color: %(text)s; border: 1px solid transparent; border-radius: 6px; padding: 6px 14px; }
++QPushButton:hover { background-color: #2A3548; }
++QPushButton:pressed { background-color: %(bg.selected)s; }
++QPushButton:focus { border: 1px solid %(accent)s; }
++QPushButton:disabled { background-color: %(bg.field)s; color: %(text.disabled)s; }
++QPushButton:default, QPushButton[dialogRole="primary"] { background-color: %(accent.button)s; color: #FFFFFF; font-weight: 600; }
++QPushButton:default:hover, QPushButton[dialogRole="primary"]:hover { background-color: %(accent.hover)s; }
++
++/* ---------- lists ---------- */
++QListView, QTreeView, QTableView { background-color: %(bg.panel)s; color: %(text)s; border: none; selection-background-color: %(accent.tint)s; selection-color: %(text)s; }
++QListView::item:selected, QTreeView::item:selected { background-color: %(accent.tint)s; color: %(text)s; border-radius: 6px; }
++QListView::item:hover, QTreeView::item:hover { background-color: %(bg.field)s; border-radius: 6px; }
++QHeaderView::section { background-color: %(bg.panel)s; color: %(text.faint)s; border: none; border-bottom: 1px solid %(line.soft)s; padding: 4px 6px; }
++
++/* ---------- toolbars inside panels ---------- */
++QToolBar#filesToolbar QToolButton, QToolBar#effectsToolbar QToolButton, QToolBar#transitionsToolbar QToolButton {
++    color: %(text.muted)s; background: transparent; border: 1px solid %(line)s; border-radius: 11px; padding: 1px 7px; margin: 1px 1px; }
++QToolBar#filesToolbar QToolButton:checked, QToolBar#effectsToolbar QToolButton:checked, QToolBar#transitionsToolbar QToolButton:checked {
++    color: %(text)s; background-color: %(bg.selected)s; border: 1px solid %(bg.selected)s; font-weight: 600; }
++
++/* ---------- timeline toolbar ---------- */
++QToolBar#timelineToolbar { background-color: %(bg.panel)s; border: none; border-bottom: 1px solid #1A2232; padding: 4px 8px; spacing: 6px; }
++QToolBar#timelineToolbar QToolButton { color: %(text.muted)s; background: transparent; border: 1px solid %(line)s; border-radius: 6px; padding: 3px 8px; }
++QToolBar#timelineToolbar QToolButton:hover { background-color: %(bg.raised)s; color: %(text)s; }
++QToolBar#timelineToolbar QToolButton:checked { background-color: #1B2638; border: 1px solid %(accent.edge)s; color: %(accent.soft)s; }
++QFrame#shellToolGroup { background-color: %(bg.sunken)s; border: 1px solid %(line.soft)s; border-radius: 8px; }
++QFrame#shellToolGroup QToolButton { border: none; border-radius: 6px; padding: 3px 7px; color: %(text.muted)s; background: transparent; }
++QFrame#shellToolGroup QToolButton:checked { background-color: %(bg.selected)s; color: %(text)s; font-weight: 600; }
++
++/* ---------- viewer bar ---------- */
++QToolBar#videoToolbar { background-color: %(bg.sunken)s; border: none; border-top: 1px solid #1A2232; padding: 4px 8px; }
++QToolBar#videoToolbar QToolButton { color: %(text.muted)s; border: none; border-radius: 6px; padding: 4px; background: transparent; }
++QToolBar#videoToolbar QToolButton:hover { background-color: %(bg.raised)s; }
++QToolBar#videoToolbar QToolButton:checked { background-color: #1B2638; color: %(accent.soft)s; }
++QToolBar#videoToolbar QCheckBox { color: %(text.muted)s; }
++QLabel#shellTimecode { color: %(text)s; font-family: "%(mono)s"; font-size: 12pt; font-weight: 600; padding: 0 6px; }
++QLabel#shellDuration { color: %(text.faint)s; font-family: "%(mono)s"; font-size: 9pt; }
++QSlider#shellVolume::groove:horizontal { height: 3px; background: #2A3548; border-radius: 1px; }
++QSlider#shellVolume::sub-page:horizontal { background: %(text.muted)s; border-radius: 1px; }
++QSlider#shellVolume::handle:horizontal { width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; background: %(text)s; }
++
++/* ---------- viewer header ---------- */
++QWidget#shellViewerHeader { background-color: %(bg.sunken)s; border-bottom: 1px solid #1A2232; }
++QLabel#shellViewerTitle { color: %(text)s; font-weight: 600; }
++QWidget#shellViewerHeader QToolButton { color: %(text.muted)s; background: transparent; border: 1px solid %(line)s; border-radius: 6px; padding: 3px 8px; }
++QWidget#shellViewerHeader QToolButton:hover { background-color: %(bg.raised)s; color: %(text)s; }
++QWidget#shellViewerHeader QToolButton:checked { background-color: #1B2638; border-color: %(accent.edge)s; color: %(accent.soft)s; }
++QWidget#shellViewerHeader QToolButton::menu-indicator { image: none; width: 0; }
++QWidget#shellViewerHeader QCheckBox { color: %(text.muted)s; padding: 0 4px; }
++
++/* ---------- library panel rows ---------- */
++QLineEdit#shellLibrarySearch { margin: 2px 10px 6px 10px; }
++
++/* ---------- export sidebar ---------- */
++QFrame#shellExportSidebar { background: transparent; }
++QLabel#shellExportHeading { color: %(text.muted)s; font-weight: 600; padding-top: 4px; }
++QListWidget#shellExportPresets { background-color: %(bg.sunken)s; border: 1px solid %(line.soft)s; border-radius: 8px; padding: 4px; }
++QListWidget#shellExportPresets::item { padding: 4px 8px; border-radius: 6px; color: %(text)s; }
++QListWidget#shellExportPresets::item:selected { background-color: %(accent.tint)s; border: 1px solid %(accent)s; }
++QLabel#shellExportEstimate { background-color: %(bg.field)s; border: 1px solid %(line)s; border-radius: 8px; padding: 8px 10px; color: %(text)s; }
++
++QDialog#exportDialog QPushButton { min-width: 84px; }
++QRadioButton::indicator { width: 14px; height: 14px; border-radius: 8px; border: 1px solid %(text.faint)s; background: %(bg.field)s; }
++QRadioButton::indicator:checked { border: 4px solid %(accent)s; background: %(text)s; }
++
++/* ---------- command palette ---------- */
++QDialog#shellPalette { background-color: %(bg.menu)s; border: 1px solid %(line.strong)s; border-radius: 12px; }
++QDialog#shellPalette QLineEdit { background-color: %(bg.field)s; border: 1px solid %(line)s; border-radius: 8px; padding: 8px 10px; font-size: 11pt; }
++QDialog#shellPalette QListWidget { background: transparent; border: none; outline: none; }
++QDialog#shellPalette QListWidget::item { padding: 7px 10px; border-radius: 6px; color: %(text)s; }
++QDialog#shellPalette QListWidget::item:selected { background-color: %(bg.selected)s; }
++
++/* ---------- scroll bars ---------- */
++QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
++QScrollBar::handle:vertical { background: #2A3548; border-radius: 4px; min-height: 30px; margin: 2px; }
++QScrollBar::handle:vertical:hover { background: #34415A; }
++QScrollBar:horizontal { background: transparent; height: 10px; margin: 0; }
++QScrollBar::handle:horizontal { background: #2A3548; border-radius: 4px; min-width: 30px; margin: 2px; }
++QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
++QScrollBar::add-page, QScrollBar::sub-page { background: none; }
++"""
++    return qss % c
+diff --git a/src/windows/export.py b/src/windows/export.py
+index d1b5db1..27e79ff 100644
+--- a/src/windows/export.py
++++ b/src/windows/export.py
+@@ -278,6 +278,9 @@ class Export(QDialog):
+         self.exportTabs.currentChanged.connect(self._apply_tab_order)
+         self.toolBox.currentChanged.connect(self._apply_tab_order)
+         self._apply_tab_order()
++        # Preset sidebar, export range (in to out / selected clips) and size estimate
++        from windows.shell import export_panel
++        export_panel.install(self)
+         self.txtFileName.setFocus()
+ 
+     def _apply_tab_order(self):
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index 8859e18..3d0bc8c 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -5923,13 +5923,21 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+             else:
+                 required_state = "system"
+ 
++            # The new shell shows tab groups without the extra grip / float / close row
++            if getattr(self, "shell", None) is not None and required_state.startswith("tabbed:"):
++                required_state = "shell-tabbed"
++            if getattr(self, "shell", None) is not None and dock_widget is getattr(self, "dockVideo", None) \
++                    and not dock_widget.isFloating():
++                required_state = "shell-video"
+             if getattr(dock_widget, "_titlebar_state", None) == required_state:
+                 continue
+ 
+             dock_widget._titlebar_state = required_state
+ 
+-            if required_state == "timeline":
++            if required_state in ("timeline", "shell-tabbed"):
+                 dock_widget.setTitleBarWidget(QWidget())
++            elif required_state == "shell-video":
++                dock_widget.setTitleBarWidget(self.shell.viewer.header)
+             elif required_state.startswith("tabbed:"):
+                 dock_widget.setTitleBarWidget(
+                     HiddenTitleBar(dock_widget, "", show_buttons=show_titlebar_buttons))
+@@ -6483,6 +6491,10 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         self.feedback_controller = FeedbackController(self, s, _, preview=info.FEEDBACK_PREVIEW)
+         self.initShortcuts()
+ 
++        # New editor shell: top bar with workspaces, library rail, inspector tabs, command palette
++        from windows import shell as editor_shell
++        editor_shell.install(self)
++
+         # Apply accessibility-friendly tab order after layout settles
+         QTimer.singleShot(
+             0,
+diff --git a/src/windows/shell/__init__.py b/src/windows/shell/__init__.py
+new file mode 100644
+index 0000000..6131ff9
+--- /dev/null
++++ b/src/windows/shell/__init__.py
+@@ -0,0 +1,294 @@
++"""
++ @file
++ @brief The revamped editor shell: one-row top bar with workspaces, a library rail, a docked inspector with
++        tabs, a labelled timeline toolbar, a viewer bar with timecode / in-out / volume, a command palette and
++        reorganised menus. Installed once at the end of MainWindow.__init__ (see install()).
++"""
++
++from qt_api import QAction, QFrame, QHBoxLayout, QKeySequence, QObject, QShortcut, QTimer, QToolButton, Qt, QSize
++
++from classes.app import get_app
++from classes.logger import log
++from themes.cosmic.tokens import t
++from . import icons, menus, panels
++from .palette import CommandPalette
++from .rail import LibraryRail
++from .topbar import TopBar
++from .viewer import ViewerBar
++from .workspaces import Workspaces, saved_workspace, save_workspace
++
++
++class Shell(QObject):
++    def __init__(self, window):
++        super().__init__(window)
++        self.window = window
++        window.shell = self
++        self.palette = None
++        _ = get_app()._tr
++
++        # The old top toolbar is replaced by the top bar; keep it empty and hidden.
++        window.studio_toolbar_settings = lambda: []
++        theme = get_app().theme_manager.get_current_theme() if get_app().theme_manager else None
++        if theme is not None:
++            try:
++                theme.set_toolbar_buttons(window.toolBar, settings=[])
++            except Exception:    # pylint: disable=broad-except
++                log.debug("Could not clear the old toolbar", exc_info=True)
++        window.toolBar.hide()
++        window.toolBar.toggleViewAction().setVisible(False)
++
++        self._rename_docks()
++        panels.tidy(window)
++        self.rail = LibraryRail(window, self)
++        self.viewer = ViewerBar(window, self)
++        window.shell_viewer = self.viewer
++        self.topbar = TopBar(window, self)
++        self.workspaces = Workspaces(window, self)
++        self.timeline_tools = TimelineTools(window, self)
++        window.shell_timeline_tools = self.timeline_tools
++        menus.build(window, self)
++        timeline_menu = getattr(window, "menuTimeline", None)
++        if timeline_menu is not None:
++            timeline_menu.addSeparator()
++            for action in (self.viewer.actionMarkIn, self.viewer.actionMarkOut, self.viewer.actionClearInOut,
++                           self.viewer.actionLoop):
++                timeline_menu.addAction(action)
++
++        self.palette_shortcut = QShortcut(QKeySequence("Ctrl+Shift+P"), window)
++        self.palette_shortcut.setContext(Qt.WindowShortcut)
++        self.palette_shortcut.activated.connect(self.show_palette)
++
++        # Rebuild the viewer and timeline toolbars in the new arrangement
++        if theme is not None:
++            self.rebuild_toolbars(theme)
++        window.ThemeChangedSignal.connect(lambda theme_obj=None: QTimer.singleShot(0, self._after_theme))
++
++        # Startup and "Expand" use the workspaces instead of the old studio layout
++        window._restore_saved_window_state = self._restore_saved_window_state
++        window._apply_studio_layout = self._apply_studio_layout
++        for dock in self.rail.docks():
++            dock.visibilityChanged.connect(lambda *_a: QTimer.singleShot(0, self.rail.sync))
++
++    # ------------------------------------------------------------------ setup helpers
++    def _rename_docks(self):
++        _ = get_app()._tr
++        w = self.window
++        for attr, title in (("dockFiles", _("Media")), ("dockProperties", _("Inspector")),
++                            ("dockEmojis", _("Stickers"))):
++            dock = getattr(w, attr, None)
++            if dock is not None:
++                dock.setWindowTitle(title)
++        templates = w._ensure_templates_dock()
++        templates.setWindowTitle(_("Titles"))
++
++    def rebuild_toolbars(self, theme):
++        w = self.window
++        try:
++            theme.set_toolbar_buttons(w.videoToolbar, icon_size=20, settings=[
++                {"expand": True},
++                {"action": w.actionJumpStart, "icon": "themes/cosmic/images/tool-media-skip-back.svg", "style": Qt.ToolButtonIconOnly},
++                {"action": w.actionRewind, "icon": "themes/cosmic/images/tool-media-rewind.svg", "style": Qt.ToolButtonIconOnly},
++                {"action": w.actionPlay, "icon": "themes/cosmic/images/tool-media-play.svg", "style": Qt.ToolButtonIconOnly},
++                {"action": w.actionFastForward, "icon": "themes/cosmic/images/tool-media-forward.svg", "style": Qt.ToolButtonIconOnly},
++                {"action": w.actionJumpEnd, "icon": "themes/cosmic/images/tool-media-skip-forward.svg", "style": Qt.ToolButtonIconOnly},
++                {"expand": True}])
++            self.timeline_tools.build(theme)
++        except Exception:    # pylint: disable=broad-except
++            log.error("Could not rebuild the viewer / timeline toolbars", exc_info=True)
++
++    def _after_theme(self):
++        theme = get_app().theme_manager.get_current_theme()
++        self.window.toolBar.hide()
++        if theme is not None:
++            self.rebuild_toolbars(theme)
++
++    # ------------------------------------------------------------------ workspaces
++    def set_workspace(self, key, force=False):
++        if key == self.workspaces.current and not force and key != "thumbnail":
++            self.topbar.set_checked(key)
++            return
++        self.window.video_expanded = False
++        if hasattr(self.window, "actionExpandVideo"):
++            self.window.actionExpandVideo.setChecked(False)
++        self.workspaces.apply(key)
++        self.topbar.set_checked(key)
++        save_workspace(key)
++
++    def _restore_saved_window_state(self):
++        if getattr(self.window, "_restored_saved_window", False):
++            return
++        self.window._restored_saved_window = True
++        self.set_workspace(saved_workspace(), force=True)
++        # The window may still be settling (maximise, DPI); size the panels again once it has
++        QTimer.singleShot(1500, lambda: self.workspaces.last_sizes and self.workspaces._resize(self.workspaces.last_sizes))
++
++    def _apply_studio_layout(self, expanded=False):
++        current = self.workspaces.current or "edit"
++        if current == "thumbnail":
++            current = "edit"
++        self.workspaces.apply(current, expanded=expanded)
++        self.topbar.set_checked(current)
++
++    # ------------------------------------------------------------------ helpers used by menus
++    def show_palette(self):
++        if self.palette is None:
++            self.palette = CommandPalette(self.window)
++        self.palette.open()
++
++    def open_library(self, key):
++        if self.workspaces.current not in ("edit", "audio", "captions"):
++            self.set_workspace("edit")
++        self.rail.show(key)
++
++    def focus_inspector(self, section):
++        w = self.window
++        if section == "colour":
++            if self.workspaces.current not in ("edit", "colour"):
++                self.set_workspace("edit")
++            dock = w._ensure_color_dock()
++            dock.show()
++            dock.raise_()
++            return
++        if self.workspaces.current != "edit":
++            self.set_workspace("edit")
++        w.dockProperties.show()
++        w.dockProperties.raise_()
++        panel = getattr(w, "inspectorPanel", None)
++        jump = getattr(panel, "scroll_to_section", None)
++        if callable(jump):
++            jump(section)
++
++
++class TimelineTools(QObject):
++    """Timeline toolbar: Add Track, Undo/Redo, labelled tool modes, Snap / Auto keys, markers, timeline tabs, zoom."""
++
++    def __init__(self, window, shell):
++        super().__init__(window)
++        self.window, self.shell = window, shell
++        _ = get_app()._tr
++        w = window
++        self.actionSelectTool = QAction(icons.icon("select", t("text.muted"), t("text")), _("Select"), w)
++        self.actionSelectTool.setObjectName("actionSelectTool")
++        self.actionSelectTool.setCheckable(True)
++        self.actionSelectTool.setToolTip(_("Select and move clips (Esc)"))
++        self.actionSelectTool.triggered.connect(self.select_tool)
++        w.actionSelectTool = self.actionSelectTool
++        self.group = QFrame(w)
++        self.group.setObjectName("shellToolGroup")
++        row = QHBoxLayout(self.group)
++        row.setContentsMargins(2, 2, 2, 2)
++        row.setSpacing(2)
++        self.tool_buttons = []
++        specs = ((self.actionSelectTool, _("Select"), "select"),
++                 (w.actionRazorTool, _("Razor"), "razor"),
++                 (w.actionTimingTool, _("Timing"), "timing"),
++                 (getattr(w, "actionDirectText", None), _("Text"), "text"))
++        for action, label, icon_name in specs:
++            if action is None:
++                continue
++            action.setIcon(icons.icon(icon_name, t("text.muted"), t("text")))
++            action.setIconText(label)
++            button = QToolButton(self.group)
++            button.setDefaultAction(action)
++            button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
++            button.setIconSize(QSize(14, 14))
++            row.addWidget(button)
++            self.tool_buttons.append(button)
++        for action in (w.actionRazorTool, w.actionTimingTool):
++            action.toggled.connect(lambda *_a: self.sync())
++        self.sync()
++        self._compact = None
++        w.timelineToolbar.installEventFilter(self)
++
++    def eventFilter(self, obj, event):
++        from qt_api import QEvent
++        if event.type() in (QEvent.Resize, QEvent.Show):
++            self.adapt(obj.width())
++        return False
++
++    def adapt(self, width):
++        """Labels where there is room; icons only on narrow windows, so Fit and zoom stay reachable."""
++        w = self.window
++        level = 0 if width >= 1500 else (1 if width >= 1200 else 2)
++        if level == self._compact:
++            return
++        self._compact = level
++        beside, only = Qt.ToolButtonTextBesideIcon, Qt.ToolButtonIconOnly
++        for action in (w.actionSnappingTool, w.actionAutoKeyframes, w.actionAddMarker, w.actionAddTrack,
++                       getattr(w, "actionFitToClips", None)):
++            if action is None:
++                continue
++            button = w.timelineToolbar.widgetForAction(action)
++            if button is not None:
++                button.setToolButtonStyle(beside if level == 0 else only)
++        for button in self.tool_buttons:
++            button.setToolButtonStyle(beside if level < 2 else only)
++
++    def select_tool(self, checked=True):
++        w = self.window
++        for action in (w.actionRazorTool, w.actionTimingTool):
++            if action.isChecked():
++                action.trigger()
++        self.sync()
++
++    def sync(self):
++        w = self.window
++        busy = w.actionRazorTool.isChecked() or w.actionTimingTool.isChecked()
++        self.actionSelectTool.setChecked(not busy)
++
++    def build(self, theme):
++        w = self.window
++        icon = lambda name: icons.icon(name, t("text.muted"), t("accent.soft"))
++        w.actionSnappingTool.setIcon(icon("snap"))
++        w.actionSnappingTool.setIconText(get_app()._tr("Snap"))
++        w.actionAutoKeyframes.setIcon(icon("keys"))
++        w.actionAutoKeyframes.setIconText(get_app()._tr("Auto keys"))
++        w.actionAddMarker.setIcon(icon("marker"))
++        w.actionAddMarker.setIconText(get_app()._tr("Marker"))
++        w.actionPreviousMarker.setIcon(icon("prev"))
++        w.actionNextMarker.setIcon(icon("next"))
++        w.actionAddTrack.setIcon(icon("add_track"))
++        w.actionAddTrack.setIconText(get_app()._tr("Track"))
++        w.actionUndo.setIcon(icon("undo"))
++        w.actionRedo.setIcon(icon("redo"))
++        w.actionCenterOnPlayhead.setIcon(icon("center"))
++        w.actionTimelineZoomIn.setIcon(icon("zoom_in"))
++        w.actionTimelineZoomOut.setIcon(icon("zoom_out"))
++        if hasattr(w, "actionFitToClips"):
++            w.actionFitToClips.setIcon(icon("fit"))
++        beside, only = Qt.ToolButtonTextBesideIcon, Qt.ToolButtonIconOnly
++        settings = [
++            {"action": w.actionAddTrack, "style": beside},
++            {"divide": True},
++            {"widget": self.group},
++            {"divide": True},
++            {"action": w.actionSnappingTool, "style": beside},
++            {"action": w.actionAutoKeyframes, "style": beside},
++            {"divide": True},
++            {"action": w.actionAddMarker, "style": beside},
++            {"action": w.actionPreviousMarker, "style": only},
++            {"action": w.actionNextMarker, "style": only},
++        ]
++        tabs = getattr(w, "timeline_tabs", None)
++        if tabs is not None:
++            settings.append({"widget": tabs})
++        settings.append({"expand": True})
++        settings += [{"action": w.actionTimelineZoomOut, "style": only},
++                     {"widget": w.sliderZoomWidget},
++                     {"action": w.actionTimelineZoomIn, "style": only}]
++        if hasattr(w, "actionFitToClips"):
++            settings.append({"action": w.actionFitToClips, "style": beside})
++        theme.set_toolbar_buttons(w.timelineToolbar, icon_size=14, settings=settings)
++        self._compact = None
++        self.adapt(w.timelineToolbar.width())
++        w.sliderZoomWidget.setMinimumWidth(120)
++        w.sliderZoomWidget.setMaximumWidth(200)
++        self.sync()
++
++
++def install(window):
++    try:
++        return Shell(window)
++    except Exception:    # pylint: disable=broad-except
++        log.error("Could not install the new editor shell", exc_info=True)
++        return None
+diff --git a/src/windows/shell/clip_strip.py b/src/windows/shell/clip_strip.py
+new file mode 100644
+index 0000000..5722d2b
+--- /dev/null
++++ b/src/windows/shell/clip_strip.py
+@@ -0,0 +1,226 @@
++"""
++ @file
++ @brief Clip strip for the Colour workspace: every picture clip in timeline order, with a "Graded" badge.
++        Click a clip to select it and jump to it; copy a grade from one clip and paste it onto others.
++"""
++
++import json
++
++from qt_api import (QDockWidget, QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem, QPushButton,
++                    QSize, QTimer, QVBoxLayout, QWidget, Qt, QIcon, QPixmap, QPainter, QColor, QFont, QRectF)
++
++from classes.app import get_app
++from classes.logger import log
++from classes.query import Clip
++from themes.cosmic.tokens import t
++
++GRADE_CLASSES = ("ColorGrade", "Hue", "Sharpen", "FilmGrain", "HslAdjust", "Vignette")
++
++
++def _grade_effects(data):
++    return [e for e in data.get("effects") or [] if isinstance(e, dict) and (
++        e.get("class_name") in GRADE_CLASSES or e.get("ui-menu") in ("color-mask", "mask-preview"))]
++
++
++def is_graded(data):
++    return bool(_grade_effects(data) or data.get("color_mask"))
++
++
++class ClipStrip(QWidget):
++    def __init__(self, window, parent=None):
++        super().__init__(parent)
++        self.window = window
++        self.copied = None
++        self._signature = None
++        _ = get_app()._tr
++        layout = QVBoxLayout(self)
++        layout.setContentsMargins(12, 6, 12, 8)
++        layout.setSpacing(6)
++        head = QHBoxLayout()
++        self.summary = QLabel(self)
++        self.summary.setStyleSheet("color: %s;" % t("text.faint"))
++        head.addWidget(self.summary)
++        head.addStretch(1)
++        self.copy_button = QPushButton(_("Copy grade"), self)
++        self.copy_button.setToolTip(_("Copy the selected clip's colour adjustments"))
++        self.copy_button.clicked.connect(self.copy_grade)
++        self.paste_button = QPushButton(_("Paste grade"), self)
++        self.paste_button.setToolTip(_("Apply the copied adjustments to the selected clips"))
++        self.paste_button.clicked.connect(self.paste_grade)
++        self.paste_button.setEnabled(False)
++        for button in (self.copy_button, self.paste_button):
++            head.addWidget(button)
++        layout.addLayout(head)
++        self.list = QListWidget(self)
++        self.list.setViewMode(QListView.IconMode)
++        self.list.setFlow(QListView.LeftToRight)
++        self.list.setWrapping(False)
++        self.list.setMovement(QListView.Static)
++        self.list.setIconSize(QSize(144, 81))
++        self.list.setGridSize(QSize(160, 112))
++        self.list.setSelectionMode(QListWidget.ExtendedSelection)
++        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
++        self.list.itemClicked.connect(self._clicked)
++        self.list.itemSelectionChanged.connect(self._selection_changed)
++        layout.addWidget(self.list, 1)
++        self.timer = QTimer(self)
++        self.timer.setInterval(1200)
++        self.timer.timeout.connect(self.refresh)
++
++    def showEvent(self, event):
++        super().showEvent(event)
++        self.refresh(force=True)
++        self.timer.start()
++
++    def hideEvent(self, event):
++        super().hideEvent(event)
++        self.timer.stop()
++
++    # ---- data
++    def _clips(self):
++        timeline = getattr(self.window, "timeline", None)
++        clips = []
++        for clip in Clip.filter():
++            try:
++                if timeline is not None and not timeline._clip_has_visual(clip):
++                    continue
++            except Exception:    # pylint: disable=broad-except
++                pass
++            clips.append(clip)
++        clips.sort(key=lambda c: (float(c.data.get("position", 0.0)), -int(c.data.get("layer", 0))))
++        return clips
++
++    def _icon(self, clip, graded):
++        size = QSize(144, 81)
++        pixmap = QPixmap(size)
++        pixmap.fill(QColor(t("bg.field")))
++        model = getattr(getattr(self.window, "files_model", None), "model", None)
++        ids = getattr(getattr(self.window, "files_model", None), "model_ids", {})
++        file_id = clip.data.get("file_id")
++        if file_id not in ids:
++            path = str((clip.data.get("reader") or {}).get("path") or "")
++            try:
++                from classes.query import File
++                match = next((f for f in File.filter() if f.data.get("path") == path), None)
++                file_id = match.id if match else file_id
++            except Exception:    # pylint: disable=broad-except
++                pass
++        source = None
++        if model is not None and file_id in ids and ids[file_id].isValid():
++            icon = model.index(ids[file_id].row(), 0).data(Qt.DecorationRole)
++            if isinstance(icon, QIcon) and not icon.isNull():
++                source = icon.pixmap(size)
++        painter = QPainter(pixmap)
++        painter.setRenderHint(QPainter.Antialiasing)
++        if source is not None and not source.isNull():
++            scaled = source.scaled(size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
++            painter.drawPixmap((size.width() - scaled.width()) // 2, (size.height() - scaled.height()) // 2, scaled)
++        if graded:
++            badge = QRectF(size.width() - 52, 5, 46, 16)
++            painter.setPen(Qt.NoPen)
++            painter.setBrush(QColor("#F2A65A"))
++            painter.drawRoundedRect(badge, 3, 3)
++            font = QFont(painter.font())
++            font.setBold(True)
++            font.setPointSizeF(7)
++            painter.setFont(font)
++            painter.setPen(QColor(t("bg.app")))
++            painter.drawText(badge, Qt.AlignCenter, get_app()._tr("Graded"))
++        painter.end()
++        return QIcon(pixmap)
++
++    def refresh(self, force=False):
++        clips = self._clips()
++        signature = tuple((c.id, round(float(c.data.get("position", 0.0)), 3), is_graded(c.data)) for c in clips)
++        selected = set(getattr(self.window, "selected_clips", []) or [])
++        if signature == self._signature and not force:
++            self._sync_selection(selected)
++            return
++        self._signature = signature
++        self.list.blockSignals(True)
++        self.list.clear()
++        graded = 0
++        for number, clip in enumerate(clips, start=1):
++            is_g = is_graded(clip.data)
++            graded += 1 if is_g else 0
++            title = clip.data.get("title") or (clip.data.get("reader") or {}).get("path", "").replace("\\", "/").split("/")[-1]
++            item = QListWidgetItem(self._icon(clip, is_g), "%d  %s" % (number, title))
++            item.setData(Qt.UserRole, clip.id)
++            item.setToolTip(title)
++            self.list.addItem(item)
++        self.list.blockSignals(False)
++        _ = get_app()._tr
++        self.summary.setText(_("%(count)d on the timeline · %(graded)d graded") % {"count": len(clips), "graded": graded})
++        self._sync_selection(selected)
++
++    def _sync_selection(self, selected):
++        self.list.blockSignals(True)
++        for row in range(self.list.count()):
++            item = self.list.item(row)
++            item.setSelected(item.data(Qt.UserRole) in selected)
++        self.list.blockSignals(False)
++
++    # ---- interaction
++    def _clicked(self, item):
++        clip = Clip.get(id=item.data(Qt.UserRole))
++        if clip is None:
++            return
++        try:
++            fps = get_app().project.get("fps")
++            frame = int(round(float(clip.data.get("position", 0.0)) * float(fps["num"]) / float(fps["den"]))) + 1
++            self.window.SeekSignal.emit(frame, True)
++        except Exception:    # pylint: disable=broad-except
++            log.debug("Seek to clip failed", exc_info=True)
++
++    def _selection_changed(self):
++        ids = [item.data(Qt.UserRole) for item in self.list.selectedItems()]
++        if not ids:
++            return
++        self.window.addSelection(ids[0], "clip", True)
++        for clip_id in ids[1:]:
++            self.window.addSelection(clip_id, "clip", False)
++
++    def copy_grade(self):
++        _ = get_app()._tr
++        ids = list(getattr(self.window, "selected_clips", []) or [])
++        clip = Clip.get(id=ids[0]) if ids else None
++        if clip is None:
++            self.summary.setText(_("Select a clip to copy its grade."))
++            return
++        if not is_graded(clip.data):
++            self.summary.setText(_("That clip has no colour changes yet."))
++            return
++        self.copied = {"effects": json.loads(json.dumps(_grade_effects(clip.data))),
++                      "color_mask": dict(clip.data.get("color_mask") or {})}
++        self.paste_button.setEnabled(True)
++        self.summary.setText(_("Grade copied. Select clips and press Paste grade."))
++
++    def paste_grade(self):
++        if not self.copied:
++            return
++        from windows.color_panel import ColorPanel
++        for clip_id in list(getattr(self.window, "selected_clips", []) or []):
++            clip = Clip.get(id=clip_id)
++            if clip is None:
++                continue
++            before = json.loads(json.dumps(clip.data))
++            effects = [e for e in clip.data.get("effects") or [] if e not in _grade_effects(clip.data)]
++            for effect in self.copied["effects"]:
++                copy = json.loads(json.dumps(effect))
++                copy["id"] = get_app().project.generate_id()
++                effects.append(copy)
++            clip.data["effects"] = effects
++            clip.data["color_mask"] = dict(self.copied["color_mask"])
++            ColorPanel._send(clip, True, before)
++        self.refresh(force=True)
++
++
++def ensure_dock(window):
++    dock = getattr(window, "dockClipStrip", None)
++    if dock is None:
++        dock = QDockWidget(get_app()._tr("Clips"), window)
++        dock.setObjectName("dockClipStrip")
++        dock.setWidget(ClipStrip(window, dock))
++        dock.hide()
++        window.dockClipStrip = dock
++    return dock
+diff --git a/src/windows/shell/export_panel.py b/src/windows/shell/export_panel.py
+new file mode 100644
+index 0000000..d1c2eb2
+--- /dev/null
++++ b/src/windows/shell/export_panel.py
+@@ -0,0 +1,205 @@
++"""
++ @file
++ @brief Export dialog additions: a preset sidebar (social, web, archive, audio), a "What to export" range
++        (whole project, in to out, selected clips) and a live length / size estimate. The sidebar only drives the
++        dialog's existing controls, so everything the dialog already does (validation, queue, advanced) still works.
++"""
++
++from qt_api import (QButtonGroup, QFrame, QLabel, QListWidget, QListWidgetItem, QRadioButton, QTimer,
++                    QVBoxLayout, QWidget, Qt, QSize)
++
++from classes.app import get_app
++from classes.logger import log
++from themes.cosmic.tokens import t
++
++# (group, label, preset title in the Target list, note)
++PRESETS = (
++    ("Social", "Instagram Reels", "Instagram Reels", "MP4 · 9:16 vertical"),
++    ("Social", "TikTok", "TikTok", "MP4 · 9:16 vertical"),
++    ("Social", "YouTube Shorts", "YouTube Shorts", "MP4 · 9:16 vertical"),
++    ("Social", "Instagram post", "Instagram", "MP4"),
++    ("Social", "X / Twitter", "Twitter / X", "MP4 · 16:9"),
++    ("Web", "YouTube HD", "YouTube", "MP4 · 16:9"),
++    ("Web", "YouTube 4K", "YouTube (4K)", "MP4 · 3840 × 2160"),
++    ("Web", "Vimeo", "Vimeo", "MP4 · 16:9"),
++    ("General", "MP4 (H.264)", "MP4 (h.264)", "Plays everywhere"),
++    ("Archive", "Master (ProRes)", "MOV (ProRes 422)", "Large, best for re-editing"),
++    ("Audio", "Audio only (MP3)", "MP3 (audio only)", "Sound track only"),
++)
++
++
++class ExportSidebar(QFrame):
++    def __init__(self, dialog):
++        super().__init__(dialog)
++        self.dialog = dialog
++        _ = get_app()._tr
++        self.setObjectName("shellExportSidebar")
++        self.setMinimumWidth(240)
++        self.setMaximumWidth(280)
++        layout = QVBoxLayout(self)
++        layout.setContentsMargins(0, 0, 12, 0)
++        layout.setSpacing(8)
++
++        heading = QLabel(_("Presets"), self)
++        heading.setObjectName("shellExportHeading")
++        layout.addWidget(heading)
++        self.list = QListWidget(self)
++        self.list.setObjectName("shellExportPresets")
++        self.list.setIconSize(QSize(1, 1))
++        self.list.setSpacing(1)
++        current_group = None
++        for group, label, target, note in PRESETS:
++            if group != current_group:
++                current_group = group
++                header = QListWidgetItem(_(group).upper())
++                header.setFlags(Qt.NoItemFlags)
++                header.setForeground(Qt.gray)
++                self.list.addItem(header)
++            item = QListWidgetItem("%s\n%s" % (_(label), _(note)))
++            item.setData(Qt.UserRole, target)
++            item.setSizeHint(QSize(220, 44))
++            self.list.addItem(item)
++        self.list.itemClicked.connect(self._picked)
++        layout.addWidget(self.list, 1)
++
++        range_heading = QLabel(_("What to export"), self)
++        range_heading.setObjectName("shellExportHeading")
++        layout.addWidget(range_heading)
++        self.range_group = QButtonGroup(self)
++        self.range_buttons = {}
++        for key, label in (("all", _("Whole project")), ("inout", _("In to out")), ("selected", _("Selected clips"))):
++            button = QRadioButton(label, self)
++            self.range_group.addButton(button)
++            self.range_buttons[key] = button
++            button.toggled.connect(lambda on, k=key: on and self.apply_range(k))
++            layout.addWidget(button)
++        window = get_app().window
++        viewer = getattr(getattr(window, "shell", None), "viewer", None)
++        has_range = bool(viewer and viewer.range_seconds())
++        self.range_buttons["inout"].setEnabled(has_range)
++        if not has_range:
++            self.range_buttons["inout"].setToolTip(_("Mark in (I) and out (O) in the viewer first"))
++        self.range_buttons["selected"].setEnabled(bool(getattr(window, "selected_clips", [])))
++
++        self.estimate = QLabel(self)
++        self.estimate.setObjectName("shellExportEstimate")
++        self.estimate.setWordWrap(True)
++        layout.addWidget(self.estimate)
++
++        self.range_key = "all"
++        for spin in (dialog.txtFrameRateNum, dialog.txtFrameRateDen):
++            spin.valueChanged.connect(lambda *_a: QTimer.singleShot(0, self.reapply_range))
++        self.timer = QTimer(self)
++        self.timer.setInterval(700)
++        self.timer.timeout.connect(self.update_estimate)
++        self.timer.start()
++        self.update_estimate()
++        if has_range:
++            QTimer.singleShot(0, lambda: self.range_buttons["inout"].setChecked(True))
++
++    # ---- presets
++    def _picked(self, item):
++        target = item.data(Qt.UserRole)
++        if not target:
++            return
++        d = self.dialog
++        try:
++            _ = get_app()._tr
++            names = (_(target), target)
++            # Targets are grouped by project type ("All Formats", "Web", "Device"...): look in each
++            order = [d.cboSimpleProjectType.currentIndex()] + [i for i in range(d.cboSimpleProjectType.count())
++                                                               if i != d.cboSimpleProjectType.currentIndex()]
++            for type_index in order:
++                if d.cboSimpleProjectType.currentIndex() != type_index:
++                    d.cboSimpleProjectType.setCurrentIndex(type_index)
++                index = next((d.cboSimpleTarget.findText(n) for n in names if d.cboSimpleTarget.findText(n) >= 0), -1)
++                if index >= 0:
++                    d.cboSimpleTarget.setCurrentIndex(index)
++                    break
++            else:
++                log.info("Export preset %s is not available here", target)
++            QTimer.singleShot(0, self.reapply_range)
++            self.update_estimate()
++        except Exception:    # pylint: disable=broad-except
++            log.error("Could not apply the export preset", exc_info=True)
++
++    # ---- range
++    def _export_frame(self, project_seconds):
++        d = self.dialog
++        fps = float(d.txtFrameRateNum.value()) / float(d.txtFrameRateDen.value() or 1)
++        return int(round(project_seconds * fps)) + 1
++
++    def reapply_range(self):
++        if self.range_key != "all":
++            self.apply_range(self.range_key)
++
++    def apply_range(self, key):
++        self.range_key = key
++        d = self.dialog
++        window = get_app().window
++        try:
++            if key == "all":
++                d.updateFrameRate()
++            elif key == "inout":
++                rng = window.shell.viewer.range_seconds()
++                if rng:
++                    d.txtStartFrame.setValue(self._export_frame(rng[0]))
++                    d.txtEndFrame.setValue(self._export_frame(rng[1]))
++            elif key == "selected":
++                from classes.query import Clip
++                spans = []
++                for clip_id in getattr(window, "selected_clips", []) or []:
++                    clip = Clip.get(id=clip_id)
++                    if clip:
++                        start = float(clip.data.get("position", 0.0))
++                        spans.append((start, start + float(clip.data.get("end", 0.0)) - float(clip.data.get("start", 0.0))))
++                if spans:
++                    d.txtStartFrame.setValue(self._export_frame(min(s for s, _e in spans)))
++                    d.txtEndFrame.setValue(self._export_frame(max(e for _s, e in spans)))
++        except Exception:    # pylint: disable=broad-except
++            log.error("Could not set the export range", exc_info=True)
++        self.update_estimate()
++
++    # ---- estimate
++    def update_estimate(self):
++        d = self.dialog
++        _ = get_app()._tr
++        try:
++            fps = float(d.txtFrameRateNum.value()) / float(d.txtFrameRateDen.value() or 1)
++            frames = max(0, int(d.txtEndFrame.value()) - int(d.txtStartFrame.value()) + 1)
++            seconds = frames / fps if fps else 0.0
++            video_bits = float(d.convert_to_bytes(d.txtVideoBitRate.text()) or 0)
++            audio_bits = float(d.convert_to_bytes(d.txtAudioBitrate.text()) or 0)
++            size_mb = (video_bits + audio_bits) * seconds / 8.0 / 1000000.0
++            size = ("%.0f MB" % size_mb) if size_mb >= 10 else ("%.1f MB" % size_mb)
++            rate_text = d.txtVideoBitRate.text().lower()
++            if any(word in rate_text for word in ("crf", "qp", "cqp")):
++                size = None
++            text = _("%(len)s · %(w)d × %(h)d · %(fps)g fps\nAbout %(size)s (estimate)") % {
++                "len": "%d:%02d" % (int(seconds) // 60, int(seconds) % 60), "w": d.txtWidth.value(),
++                "h": d.txtHeight.value(), "fps": round(fps, 3), "size": size}
++        except Exception:    # pylint: disable=broad-except
++            text = ""
++        if self.estimate.text() != text:
++            self.estimate.setText(text)
++
++
++def install(dialog):
++    """Put the sidebar in a new first column of the dialog's grid."""
++    try:
++        layout = dialog.layout()
++        items = []
++        for index in reversed(range(layout.count())):
++            position = layout.getItemPosition(index)
++            items.append((layout.takeAt(index), position))
++        rows = 1
++        for item, (row, col, row_span, col_span) in reversed(items):
++            layout.addItem(item, row, col + 1, row_span, col_span)
++            rows = max(rows, row + row_span)
++        dialog.shell_sidebar = ExportSidebar(dialog)
++        layout.addWidget(dialog.shell_sidebar, 0, 0, rows, 1)
++        layout.setColumnStretch(0, 0)
++        layout.setColumnStretch(1, 1)
++        dialog.resize(max(dialog.width(), 1040), max(dialog.height(), 720))
++    except Exception:    # pylint: disable=broad-except
++        log.error("Could not add the export sidebar", exc_info=True)
+diff --git a/src/windows/shell/icons.py b/src/windows/shell/icons.py
+new file mode 100644
+index 0000000..0e9158a
+--- /dev/null
++++ b/src/windows/shell/icons.py
+@@ -0,0 +1,92 @@
++"""
++ @file
++ @brief One line-icon set for the new shell (24 px grid, 1.8 px strokes), drawn in any token colour.
++"""
++
++from qt_api import QByteArray, QIcon, QPainter, QPixmap, Qt, QApplication, QSize
++from qt_api import QSvgRenderer
++
++# Path data on a 24x24 grid. "fill:" prefix = filled shape instead of a stroke.
++PATHS = {
++    "media": ["M3 7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M7 5v14M17 5v14M3 9.5h4M17 9.5h4M3 14.5h4M17 14.5h4"],
++    "effects": ["M5 19L15 9", "M14 4v3M18.5 5.5l-2 2M20 10h-3M9 4l.8 2M4 9l2 .8"],
++    "transitions": ["M5 6h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z", "M14 6h5a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-5"],
++    "titles": ["M5 6h14M12 6v13M9 19h6"],
++    "templates": ["M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", "M3 9h18M10 9v11"],
++    "stickers": ["M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17z", "M8.5 14.5c1.8 2 5.2 2 7 0", "M9.3 10h.01M14.7 10h.01"],
++    "generate": ["M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z", "M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"],
++    "search": ["M11 4.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z", "M16 16l4 4"],
++    "save": ["M5 4h11l3 3v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1z", "M8 4v5h7V4M8 20v-6h8v6"],
++    "export": ["M12 15V4M7 9l5-5 5 5M5 15v4h14v-4"],
++    "check": ["M5 13l4 4L19 7"],
++    "select": ["fill:M5 3l14 8-6 1.5L10 19z"],
++    "razor": ["M6 15a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM18 15a3 3 0 1 1 0 6 3 3 0 0 1 0-6z", "M8 16L18 3M16 16L6 3"],
++    "timing": ["M12 5.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15z", "M12 9v4l3 2M10 3h4"],
++    "text": ["M5 6h14M12 6v13"],
++    "snap": ["M6 4v8a6 6 0 0 0 12 0V4M6 8h4M14 8h4"],
++    "keys": ["M12 4l8 8-8 8-8-8z", "M12 10.4a1.6 1.6 0 1 1 0 3.2 1.6 1.6 0 0 1 0-3.2z"],
++    "marker": ["M6 3h12v13l-6 5-6-5z"],
++    "prev": ["M15 5l-7 7 7 7"],
++    "next": ["M9 5l7 7-7 7"],
++    "zoom_in": ["M5 12h14M12 5v14"],
++    "zoom_out": ["M5 12h14"],
++    "fit": ["M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4M8 12h8"],
++    "center": ["M12 3v18M7 8l5-5 5 5", "M4 21h16"],
++    "add_track": ["M12 5v14M5 12h14"],
++    "undo": ["M9 14L4 9l5-5", "M4 9h10a6 6 0 0 1 0 12h-3"],
++    "redo": ["M15 14l5-5-5-5", "M20 9H10a6 6 0 0 0 0 12h3"],
++    "mark_in": ["M10 5H6v14h4"],
++    "mark_out": ["M14 5h4v14h-4"],
++    "loop": ["M4 12a6 6 0 0 1 6-6h9M16 3l3 3-3 3M20 12a6 6 0 0 1-6 6H5M8 21l-3-3 3-3"],
++    "volume": ["fill:M4 9v6h4l5 4V5L8 9z", "M16 9a4 4 0 0 1 0 6"],
++    "fullscreen": ["M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"],
++    "eye": ["M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z", "M12 9.2a2.8 2.8 0 1 1 0 5.6 2.8 2.8 0 0 1 0-5.6z"],
++    "eye_off": ["M3 3l18 18", "M10.6 6.1A10 10 0 0 1 12 6c6.4 0 10 6 10 6a17 17 0 0 1-3 3.6M6.6 6.6C3.8 8.4 2 12 2 12s3.6 6.5 10 6.5c1.7 0 3.2-.4 4.4-1"],
++    "speaker": ["fill:M4 9v6h4l5 4V5L8 9z", "M16 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11"],
++    "mute": ["fill:M4 9v6h4l5 4V5L8 9z", "M16 9l5 6M21 9l-5 6"],
++    "lock": ["M7 11h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2z", "M8 11V8a4 4 0 0 1 8 0v3"],
++    "colour": ["M12 3.5a8.5 8.5 0 1 0 0 17c1.2 0 1.8-.8 1.8-1.7 0-1.4-1.3-1.6-1.3-2.8 0-.9.8-1.5 1.7-1.5H17a3.5 3.5 0 0 0 3.5-3.5c0-4.2-3.8-7.5-8.5-7.5z",
++               "M7.5 11h.01M10 7.5h.01M14.5 7.5h.01"],
++    "audio": ["M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4"],
++    "captions": ["M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z", "M7 13h4M13 13h4M7 16h10"],
++    "thumbnail": ["M4 5h16v14H4z", "M4 15l5-4 4 3 3-2 4 3"],
++    "inspector": ["M4 6h16M4 12h16M4 18h16", "M8 4v4M16 10v4M11 16v4"],
++    "folder": ["M3 7h7l2 2h9v10H3z"],
++    "command": ["M8 4a2 2 0 1 0 0 4h8a2 2 0 1 0 0-4 2 2 0 0 0-2 2v12a2 2 0 0 0 2 2 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"],
++}
++
++
++def svg(name, color, stroke=1.8):
++    parts = []
++    for d in PATHS[name]:
++        if d.startswith("fill:"):
++            parts.append('<path d="%s" fill="%s"/>' % (d[5:], color))
++        else:
++            parts.append('<path d="%s" fill="none" stroke="%s" stroke-width="%s" stroke-linecap="round" '
++                         'stroke-linejoin="round"/>' % (d, color, stroke))
++    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">%s</svg>' % "".join(parts)
++
++
++def pixmap(name, color, size=18, stroke=1.8):
++    app = QApplication.instance()
++    ratio = app.devicePixelRatio() if app else 1.0
++    px = QPixmap(int(size * ratio), int(size * ratio))
++    px.fill(Qt.transparent)
++    renderer = QSvgRenderer(QByteArray(svg(name, color, stroke).encode("utf-8")))
++    painter = QPainter(px)
++    painter.setRenderHint(QPainter.Antialiasing)
++    renderer.render(painter)
++    painter.end()
++    px.setDevicePixelRatio(ratio)
++    return px
++
++
++def icon(name, color="#A9B6C8", active="#91C3FF", size=18, stroke=1.8, disabled="#5E6C82"):
++    """QIcon with normal / checked-or-active / disabled colours."""
++    ic = QIcon()
++    ic.addPixmap(pixmap(name, color, size, stroke), QIcon.Normal, QIcon.Off)
++    ic.addPixmap(pixmap(name, active, size, stroke), QIcon.Normal, QIcon.On)
++    ic.addPixmap(pixmap(name, active, size, stroke), QIcon.Active, QIcon.On)
++    ic.addPixmap(pixmap(name, color, size, stroke), QIcon.Active, QIcon.Off)
++    ic.addPixmap(pixmap(name, disabled, size, stroke), QIcon.Disabled, QIcon.Off)
++    return ic
+diff --git a/src/windows/shell/menus.py b/src/windows/shell/menus.py
+new file mode 100644
+index 0000000..c543f85
+--- /dev/null
++++ b/src/windows/shell/menus.py
+@@ -0,0 +1,213 @@
++"""
++ @file
++ @brief Menu layout: File, Edit, Clip, Timeline, View, AI, Help.
++
++ Edit gains Cut / Copy / Paste / Delete / Select All (they already existed as keyboard shortcuts),
++ Clip and Timeline gather the clip and timeline commands, and the AI items move out of File.
++"""
++
++from qt_api import QAction, QMenu
++
++from classes.app import get_app
++from classes.logger import log
++
++
++def _shortcut_label(window, name):
++    try:
++        keys = window.getShortcutByName(name)
++    except Exception:    # pylint: disable=broad-except
++        keys = None
++    if isinstance(keys, (list, tuple)):
++        keys = next((k for k in keys if k and not k.isEmpty()), None)
++    if keys is None:
++        return ""
++    return keys.toString() if hasattr(keys, "toString") else str(keys)
++
++
++def _method_action(window, parent, text, method, tip=""):
++    """Menu entry that calls a window method that is already bound to a keyboard shortcut. The key is shown in the
++    menu but not registered again (that would make the shortcut ambiguous)."""
++    label = _shortcut_label(window, method)
++    action = QAction(text + ("\t" + label if label else ""), parent)
++    action.setObjectName("shellMenu_" + method)
++    if tip:
++        action.setToolTip(tip)
++
++    def run(checked=False):
++        target = getattr(window, method, None)
++        if callable(target):
++            try:
++                target()
++            except TypeError:
++                target(True)
++    action.triggered.connect(run)
++    return action
++
++
++def _tidy(menu):
++    """Remove leading, trailing and doubled separators."""
++    previous_separator = True
++    actions = menu.actions()
++    for action in actions:
++        if action.isSeparator():
++            if previous_separator:
++                menu.removeAction(action)
++                continue
++            previous_separator = True
++        elif action.isVisible():
++            previous_separator = False
++    actions = menu.actions()
++    while actions and actions[-1].isSeparator():
++        menu.removeAction(actions[-1])
++        actions = menu.actions()
++
++
++def _move(window, names, source, target):
++    moved = []
++    for name in names:
++        action = getattr(window, name, None)
++        if action is None:
++            continue
++        if source is not None:
++            source.removeAction(action)
++        target.addAction(action)
++        moved.append(action)
++    return moved
++
++
++def _add(menu, window, names):
++    for name in names:
++        if name is None:
++            menu.addSeparator()
++            continue
++        action = getattr(window, name, None)
++        if action is not None:
++            menu.addAction(action)
++
++
++def build(window, shell):
++    _ = get_app()._tr
++    menubar = window.menuBar()
++    try:
++        # ---------------- Edit
++        edit = getattr(window, "menuEdit", None) or window.menu_Edit
++        anchor = getattr(window, "actionPreferences", None)
++        entries = [
++            None,
++            _method_action(window, edit, _("Cut"), "cutAll"),
++            _method_action(window, edit, _("Copy"), "copyAll"),
++            _method_action(window, edit, _("Paste"), "pasteAll"),
++            None,
++            _method_action(window, edit, _("Delete"), "deleteItem"),
++            _method_action(window, edit, _("Select All"), "selectAll"),
++            _method_action(window, edit, _("Deselect"), "selectNone"),
++            None,
++        ]
++        find = QAction(_("Find Action...") + "\tCtrl+Shift+P", edit)
++        find.setObjectName("actionFindAction")
++        find.triggered.connect(lambda checked=False: shell.show_palette())
++        entries.append(find)
++        entries.append(None)
++        for entry in entries:
++            if entry is None:
++                sep = QAction(edit)
++                sep.setSeparator(True)
++                entry = sep
++            if anchor is not None:
++                edit.insertAction(anchor, entry)
++            else:
++                edit.addAction(entry)
++        _tidy(edit)
++
++        # ---------------- Clip
++        clip = QMenu(_("&Clip"), menubar)
++        clip.setObjectName("menuClip")
++        clip.addAction(_method_action(window, clip, _("Split at Playhead"), "sliceSelectedKeepBothSides"))
++        clip.addAction(_method_action(window, clip, _("Split, Keep Left"), "sliceSelectedKeepLeftSide"))
++        clip.addAction(_method_action(window, clip, _("Split, Keep Right"), "sliceSelectedKeepRightSide"))
++        clip.addSeparator()
++        _add(clip, window, ["actionDuplicate", "actionProperties"])
++        add_effect = QAction(_("Add Effect..."), clip)
++        add_effect.triggered.connect(lambda checked=False: shell.open_library("effects"))
++        clip.addAction(add_effect)
++        add_mask = QAction(_("Add Mask..."), clip)
++        add_mask.setToolTip(_("Open the Mask section of the inspector for the selected clip"))
++        add_mask.triggered.connect(lambda checked=False: shell.focus_inspector("mask"))
++        clip.addAction(add_mask)
++        colour = QAction(_("Colour..."), clip)
++        colour.triggered.connect(lambda checked=False: shell.focus_inspector("colour"))
++        clip.addAction(colour)
++        clip.addSeparator()
++        clip.addAction(_method_action(window, clip, _("Insert Keyframe"), "actionInsertKeyframe"))
++        clip.addAction(_method_action(window, clip, _("Ripple Delete"), "actionRippleDelete"))
++        clip.addAction(_method_action(window, clip, _("Delete"), "deleteItem"))
++        _tidy(clip)
++
++        # ---------------- Timeline (absorbs the Title menu)
++        timeline = QMenu(_("&Timeline"), menubar)
++        timeline.setObjectName("menuTimeline")
++        _add(timeline, window, ["actionAddTrack", None, "actionText", "actionTitle", "actionAnimatedTitle", None,
++                                "actionAddMarker", "actionPreviousMarker", "actionNextMarker", None,
++                                "actionSnappingTool", "actionAutoKeyframes", "actionRazorTool", "actionTimingTool", None,
++                                "actionFitToClips", "actionTimelineZoomIn", "actionTimelineZoomOut",
++                                "actionCenterOnPlayhead", None, "actionRemoveAllGaps", "actionSaveFrame"])
++        _tidy(timeline)
++        title_menu = getattr(window, "menuTitle", None)
++        if title_menu is not None:
++            title_menu.menuAction().setVisible(False)
++
++        # ---------------- AI
++        ai = QMenu(_("&AI"), menubar)
++        ai.setObjectName("menuAI")
++        _move(window, ["actionGenerate"], None, ai)
++        ai.addSeparator()
++        _move(window, ["actionAIChanges", "actionAIAgents", "actionTasks"], window.menuFile, ai)
++        status = getattr(window, "studio_status", None)
++        if status is not None:
++            follow = QAction(_("Follow Agent"), ai)
++            follow.setCheckable(True)
++            follow.toggled.connect(status.follow.setChecked)
++            status.follow.toggled.connect(follow.setChecked)
++            ai.addAction(follow)
++        ai.addSeparator()
++        _move(window, ["actionBrandGuide", "actionAutoOptimize"], window.menuFile, ai)
++        _tidy(ai)
++        _tidy(window.menuFile)
++
++        # ---------------- View: workspaces first; the older fixed views are replaced by them
++        view = window.menuView
++        first = view.actions()[0] if view.actions() else None
++        workspaces = QMenu(_("Workspaces"), view)
++        for key, action in shell.topbar.workspace_actions.items():
++            workspaces.addAction(action)
++        reset = QAction(_("Reset Layout"), view)
++        reset.triggered.connect(lambda checked=False: shell.set_workspace(shell.workspaces.current or "edit", force=True))
++        palette = QAction(_("Command Palette...") + "\tCtrl+Shift+P", view)
++        palette.triggered.connect(lambda checked=False: shell.show_palette())
++        if first is not None:
++            view.insertMenu(first, workspaces)
++            view.insertAction(first, reset)
++            view.insertAction(first, palette)
++            view.insertSeparator(first)
++        else:
++            view.addMenu(workspaces)
++            view.addAction(reset)
++            view.addAction(palette)
++        for name in ("actionSimple_View", "actionColor_Grade_View", "actionAudio_Recording_View"):
++            action = getattr(window, name, None)
++            if action is not None:
++                action.setVisible(False)
++        _tidy(view)
++
++        # ---------------- order: File, Edit, Clip, Timeline, View, AI, Help
++        help_action = window.menuHelp.menuAction() if hasattr(window, "menuHelp") else None
++        view_action = view.menuAction()
++        menubar.insertMenu(view_action, clip)
++        menubar.insertMenu(view_action, timeline)
++        if help_action is not None:
++            menubar.insertMenu(help_action, ai)
++        else:
++            menubar.addMenu(ai)
++        window.menuClip, window.menuTimeline, window.menuAI = clip, timeline, ai
++    except Exception:    # pylint: disable=broad-except
++        log.error("Menu reorganisation failed", exc_info=True)
+diff --git a/src/windows/shell/palette.py b/src/windows/shell/palette.py
+new file mode 100644
+index 0000000..1aae3ff
+--- /dev/null
++++ b/src/windows/shell/palette.py
+@@ -0,0 +1,146 @@
++"""
++ @file
++ @brief Command palette (Ctrl+Shift+P): type part of an action's name, press Enter to run it.
++"""
++
++from qt_api import (QAction, QDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, Qt,
++                    QVBoxLayout, QEvent)
++
++from classes.app import get_app
++
++
++def _clean(text):
++    return text.replace("&", "").replace("...", "").replace("…", "").split("\t")[0].strip()
++
++
++def collect_actions(window):
++    """Every enabled menu action, with the menu path it lives in, plus a few shell actions."""
++    found, seen = [], set()
++
++    def walk(menu, path):
++        for action in menu.actions():
++            if action.isSeparator() or not action.isVisible():
++                continue
++            sub = action.menu()
++            name = _clean(action.text())
++            if sub is not None:
++                walk(sub, path + [name])
++                continue
++            if not name or id(action) in seen:
++                continue
++            seen.add(id(action))
++            found.append((name, " › ".join(path), action))
++
++    for top in window.menuBar().actions():
++        if top.menu() is not None:
++            walk(top.menu(), [_clean(top.text())])
++    for extra in getattr(window, "shell_palette_extras", []):
++        if id(extra[2]) not in seen:
++            found.append(extra)
++    return found
++
++
++def _score(query, name, path):
++    q = query.lower().strip()
++    if not q:
++        return 1
++    hay = name.lower()
++    if hay.startswith(q):
++        return 100 - len(hay)
++    if q in hay:
++        return 60 - hay.index(q)
++    words = q.split()
++    if all(w in hay or w in path.lower() for w in words):
++        return 30
++    # letters in order
++    pos = 0
++    for ch in q:
++        pos = hay.find(ch, pos)
++        if pos < 0:
++            return 0
++        pos += 1
++    return 10
++
++
++class CommandPalette(QDialog):
++    def __init__(self, window):
++        super().__init__(window, Qt.Popup | Qt.FramelessWindowHint)
++        self.window = window
++        self.setObjectName("shellPalette")
++        self.setAttribute(Qt.WA_StyledBackground, True)
++        _ = get_app()._tr
++        layout = QVBoxLayout(self)
++        layout.setContentsMargins(10, 10, 10, 10)
++        layout.setSpacing(8)
++        self.edit = QLineEdit(self)
++        self.edit.setPlaceholderText(_("Type an action, e.g. split, export, add track"))
++        self.edit.textChanged.connect(self.refresh)
++        self.edit.installEventFilter(self)
++        layout.addWidget(self.edit)
++        self.list = QListWidget(self)
++        self.list.itemActivated.connect(self.run)
++        layout.addWidget(self.list)
++        self.hint = QLabel(_("Enter to run · Esc to close"), self)
++        self.hint.setStyleSheet("color: #8794A9;")
++        layout.addWidget(self.hint)
++        self.resize(560, 420)
++        self.actions = []
++        self.row_actions = []
++
++    def open(self):
++        self.actions = collect_actions(self.window)
++        self.edit.clear()
++        self.refresh()
++        geo = self.window.geometry()
++        self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 70)
++        self.show()
++        self.raise_()
++        self.activateWindow()
++        self.edit.setFocus()
++
++    def refresh(self):
++        query = self.edit.text()
++        ranked = []
++        for name, path, action in self.actions:
++            score = _score(query, name, path)
++            if score > 0:
++                ranked.append((-score, name, path, action))
++        ranked.sort(key=lambda r: (r[0], r[1]))
++        self.list.clear()
++        self.row_actions = []
++        for _score_value, name, path, action in ranked[:60]:
++            shortcut = action.shortcut().toString() if isinstance(action, QAction) else ""
++            text = name + ("    —  " + path if path else "") + ("    " + shortcut if shortcut else "")
++            item = QListWidgetItem(text)
++            self.row_actions.append(action)
++            if not action.isEnabled():
++                item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
++            self.list.addItem(item)
++        for row in range(self.list.count()):
++            if self.list.item(row).flags() & Qt.ItemIsEnabled:
++                self.list.setCurrentRow(row)
++                break
++
++    def eventFilter(self, obj, event):
++        if obj is self.edit and event.type() == QEvent.KeyPress:
++            key = event.key()
++            if key in (Qt.Key_Down, Qt.Key_Up):
++                row = self.list.currentRow() + (1 if key == Qt.Key_Down else -1)
++                self.list.setCurrentRow(max(0, min(self.list.count() - 1, row)))
++                return True
++            if key in (Qt.Key_Return, Qt.Key_Enter):
++                self.run(self.list.currentItem())
++                return True
++            if key == Qt.Key_Escape:
++                self.close()
++                return True
++        return super().eventFilter(obj, event)
++
++    def run(self, item):
++        if item is None:
++            return
++        row = self.list.row(item)
++        action = self.row_actions[row] if 0 <= row < len(self.row_actions) else None
++        self.close()
++        if action is not None and action.isEnabled():
++            action.trigger()
+diff --git a/src/windows/shell/panels.py b/src/windows/shell/panels.py
+new file mode 100644
+index 0000000..ea1ebc2
+--- /dev/null
++++ b/src/windows/shell/panels.py
+@@ -0,0 +1,63 @@
++"""
++ @file
++ @brief Library panel tidy-up: search field on its own row, short filter chips ("All"), and a drawn star for
++        Favourites (the ★ glyph is missing from the UI font and showed as an empty box).
++"""
++
++from qt_api import Qt, QSize
++
++from classes.app import get_app
++from classes.logger import log
++from themes.cosmic.tokens import t
++from . import icons
++
++icons.PATHS.setdefault("star", ["fill:M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"])
++
++
++def tidy(window):
++    _ = get_app()._tr
++    try:
++        for name, text in (("actionFilesShowAll", _("All")), ("actionFilesShowImage", _("Images")),
++                           ("actionEffectsShowAll", _("All")), ("actionTransitionsShowAll", _("All"))):
++            action = getattr(window, name, None)
++            if action is not None:
++                action.setText(text)
++        placeholders = {"filesFilter": _("Search media"), "effectsFilter": _("Search effects"),
++                        "transitionsFilter": _("Search transitions")}
++        for toolbar_name, filter_name, layout_name in (("filesToolbar", "filesFilter", "tabFiles"),
++                                                       ("effectsToolbar", "effectsFilter", "tabEffects"),
++                                                       ("transitionsToolbar", "transitionsFilter", "tabTransitions")):
++            toolbar = getattr(window, toolbar_name, None)
++            field = getattr(window, filter_name, None)
++            layout = getattr(window, layout_name, None)
++            if toolbar is None or field is None or layout is None:
++                continue
++            index = layout.indexOf(toolbar)
++            layout.insertWidget(max(0, index), field)
++            field.setPlaceholderText(placeholders[filter_name])
++            field.setMinimumHeight(30)
++            field.show()
++        star = icons.icon("star", t("playhead"), t("playhead"), size=12)
++        for toolbar_name in ("effectsToolbar", "transitionsToolbar"):
++            toolbar = getattr(window, toolbar_name, None)
++            if toolbar is None:
++                continue
++            for action in toolbar.actions():
++                text = action.text()
++                if "Favour" in text or "Favor" in text:
++                    action.setText(_("Favourites"))
++                    action.setIcon(star)
++            toolbar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
++            toolbar.setIconSize(QSize(12, 12))
++        # Effect and transition names wrap onto two lines instead of being cut off
++        for name in ("effectsListView", "transitionsListView"):
++            view = getattr(window, name, None)
++            if view is not None:
++                view.setUniformItemSizes(False)
++                view.setWordWrap(True)
++                view.setTextElideMode(Qt.ElideNone)
++                view.setIconSize(QSize(88, 56))
++                view.setGridSize(QSize(98, 108))
++                view.setSpacing(2)
++    except Exception:    # pylint: disable=broad-except
++        log.error("Library panel tidy-up failed", exc_info=True)
+diff --git a/src/windows/shell/rail.py b/src/windows/shell/rail.py
+new file mode 100644
+index 0000000..65a07d9
+--- /dev/null
++++ b/src/windows/shell/rail.py
+@@ -0,0 +1,130 @@
++"""
++ @file
++ @brief The library rail: a column of icons on the left that switches the one library panel
++        (Media, Effects, Transitions, Titles, Stickers) and opens AI generation.
++"""
++
++from qt_api import QAction, QActionGroup, QObject, QToolBar, Qt, QSize
++
++from classes.app import get_app
++from themes.cosmic.tokens import t
++from . import icons
++
++# key, label, icon, dock attribute (or callable name on the window)
++ENTRIES = (
++    ("media", "Media", "media", "dockFiles"),
++    ("effects", "Effects", "effects", "dockEffects"),
++    ("transitions", "Trans.", "transitions", "dockTransitions"),
++    ("titles", "Titles", "templates", "_ensure_templates_dock"),
++    ("stickers", "Stickers", "stickers", "dockEmojis"),
++)
++TOOLTIPS = {"media": "Media: your imported files (Shift+1)", "effects": "Effects (Shift+8)",
++            "transitions": "Transitions (Shift+7)", "titles": "Title templates and text styles",
++            "stickers": "Stickers and emoji (Shift+9)"}
++
++
++class LibraryRail(QObject):
++    def __init__(self, window, shell):
++        super().__init__(window)
++        self.window, self.shell = window, shell
++        _ = get_app()._tr
++        self.bar = QToolBar(_("Library"), window)
++        self.bar.setObjectName("shellRail")
++        self.bar.setOrientation(Qt.Vertical)
++        self.bar.setMovable(False)
++        self.bar.setFloatable(False)
++        self.bar.setIconSize(QSize(20, 20))
++        self.bar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
++        self.bar.toggleViewAction().setVisible(False)
++        self.group = QActionGroup(self)
++        self.group.setExclusive(False)   # clicking the open panel again collapses it
++        self.actions = {}
++        for key, label, icon_name, _dock in ENTRIES:
++            action = QAction(icons.icon(icon_name, t("text.faint"), t("accent.soft"), size=20), _(label), self)
++            action.setObjectName("actionRail" + key.title())
++            action.setCheckable(True)
++            action.setToolTip(_(TOOLTIPS[key]))
++            action.triggered.connect(lambda checked=False, k=key: self.toggle(k))
++            self.group.addAction(action)
++            self.bar.addAction(action)
++            self.actions[key] = action
++        generate = getattr(window, "actionGenerate", None) or getattr(window, "actionAIGenerate", None)
++        if generate is not None:
++            self.bar.addSeparator()
++            proxy = QAction(icons.icon("generate", t("text.faint"), t("accent.soft"), size=20), _("Generate"), self)
++            proxy.setToolTip(generate.toolTip() or _("Generate media with AI"))
++            proxy.triggered.connect(lambda checked=False: generate.trigger())
++            self.bar.addAction(proxy)
++        window.addToolBar(Qt.LeftToolBarArea, self.bar)
++        self.current = self._setting() or "media"
++
++    # ---- docks
++    def dock(self, key):
++        for k, _label, _icon, attr in ENTRIES:
++            if k == key:
++                value = getattr(self.window, attr, None)
++                return value() if callable(value) else value
++        return None
++
++    def docks(self):
++        return [d for d in (self.dock(k) for k, *_rest in ENTRIES) if d is not None]
++
++    def key_for(self, dock):
++        for key, *_rest in ENTRIES:
++            if self.dock(key) is dock:
++                return key
++        return None
++
++    # ---- switching
++    def toggle(self, key):
++        dock = self.dock(key)
++        if dock is None:
++            return
++        if key == self.current and dock.isVisible():
++            self.collapse()
++            return
++        self.show(key)
++
++    def show(self, key):
++        dock = self.dock(key)
++        if dock is None:
++            return
++        self.current = key
++        self._save(key)
++        window = self.window
++        area = Qt.LeftDockWidgetArea
++        if window.dockWidgetArea(dock) == Qt.NoDockWidgetArea:
++            window.addDockWidget(area, dock)
++        for other in self.docks():
++            if other is not dock and other.isVisible() and window.dockWidgetArea(other) == window.dockWidgetArea(dock):
++                other.hide()
++        dock.show()
++        dock.raise_()
++        self.sync()
++
++    def collapse(self):
++        for dock in self.docks():
++            if dock.isVisible():
++                dock.hide()
++        self.sync()
++
++    def sync(self):
++        for key, action in self.actions.items():
++            dock = self.dock(key)
++            action.setChecked(bool(dock is not None and dock.isVisible()))
++
++    def setVisible(self, visible):
++        self.bar.setVisible(visible)
++
++    # ---- settings
++    def _setting(self):
++        try:
++            return get_app().get_settings().get("shell-library")
++        except Exception:    # pylint: disable=broad-except
++            return None
++
++    def _save(self, key):
++        try:
++            get_app().get_settings().set("shell-library", key)
++        except Exception:    # pylint: disable=broad-except
++            pass
+diff --git a/src/windows/shell/topbar.py b/src/windows/shell/topbar.py
+new file mode 100644
+index 0000000..52d027f
+--- /dev/null
++++ b/src/windows/shell/topbar.py
+@@ -0,0 +1,215 @@
++"""
++ @file
++ @brief The top bar: project name and save state, the menus, the workspace switch, action search,
++        the AI / task status, Save and Export - all in one 44 px row (built into the menu bar's corners).
++"""
++
++import os
++
++from qt_api import (QAction, QActionGroup, QEvent, QFrame, QHBoxLayout, QLabel, QObject, QSizePolicy,
++                    QTimer, QToolButton, QWidget, Qt, QSize)
++
++from classes.app import get_app
++from themes.cosmic.tokens import t
++from . import icons
++
++WORKSPACES = (("edit", "Edit"), ("colour", "Colour"), ("audio", "Audio"), ("captions", "Captions"),
++              ("thumbnail", "Thumbnail"))
++
++
++class _RightCorner(QWidget):
++    """Right corner widget that takes all the width the menus leave, so the workspace switch can sit centred."""
++
++    def __init__(self, menubar, left):
++        super().__init__(menubar)
++        self.menubar, self.left = menubar, left
++
++    def _menus_width(self):
++        # Measured from the text (actionGeometry() would ask the menu bar to lay out again, which asks us again)
++        metrics = self.menubar.fontMetrics()
++        width = 0
++        for action in self.menubar.actions():
++            if action.isVisible():
++                text = action.text().replace("&", "")
++                width += metrics.horizontalAdvance(text) + 30
++        return width
++
++    def sizeHint(self):
++        natural = super().sizeHint()
++        free = self.menubar.width() - self.left.sizeHint().width() - self._menus_width() - 60
++        return QSize(max(natural.width(), free), max(natural.height(), 44))
++
++    def minimumSizeHint(self):
++        return super().sizeHint()
++
++
++class TopBar(QObject):
++    def __init__(self, window, shell):
++        super().__init__(window)
++        self.window, self.shell = window, shell
++        _ = get_app()._tr
++        menubar = window.menuBar()
++
++        # ---- left corner: logo, project name, save state
++        self.left = QWidget(menubar)
++        self.left.setObjectName("shellTopLeft")
++        row = QHBoxLayout(self.left)
++        row.setContentsMargins(10, 0, 8, 0)
++        row.setSpacing(8)
++        logo = QLabel(self.left)
++        logo.setPixmap(self._logo())
++        row.addWidget(logo)
++        self.project_name = QLabel(_("Untitled Project"), self.left)
++        self.project_name.setObjectName("shellProjectName")
++        row.addWidget(self.project_name)
++        self.save_state = QLabel(self.left)
++        self.save_state.setObjectName("shellSaveState")
++        row.addWidget(self.save_state)
++        menubar.setCornerWidget(self.left, Qt.TopLeftCorner)
++
++        # ---- right corner
++        self.right = _RightCorner(menubar, self.left)
++        self.right.setObjectName("shellTopRight")
++        row = QHBoxLayout(self.right)
++        row.setContentsMargins(8, 0, 10, 0)
++        row.setSpacing(8)
++        row.addStretch(1)
++
++        self.workspaces = QFrame(self.right)
++        self.workspaces.setObjectName("shellWorkspaces")
++        ws_row = QHBoxLayout(self.workspaces)
++        ws_row.setContentsMargins(3, 3, 3, 3)
++        ws_row.setSpacing(2)
++        self.workspace_group = QActionGroup(self)
++        self.workspace_group.setExclusive(True)
++        self.workspace_actions = {}
++        for key, label in WORKSPACES:
++            action = QAction(_(label), self)
++            action.setObjectName("actionWorkspace" + label)
++            action.setCheckable(True)
++            action.setToolTip(_("%s workspace") % _(label))
++            action.triggered.connect(lambda checked=False, k=key: shell.set_workspace(k))
++            self.workspace_group.addAction(action)
++            self.workspace_actions[key] = action
++            button = QToolButton(self.workspaces)
++            button.setDefaultAction(action)
++            button.setToolButtonStyle(Qt.ToolButtonTextOnly)
++            button.setFocusPolicy(Qt.TabFocus)
++            ws_row.addWidget(button)
++        row.addWidget(self.workspaces)
++        row.addStretch(1)
++
++        self.search = QToolButton(self.right)
++        self.search.setObjectName("shellSearch")
++        self.search.setIcon(icons.icon("search", t("text.faint")))
++        self.search.setText("  " + _("Search actions") + "      Ctrl+Shift+P")
++        self.search.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
++        self.search.setToolTip(_("Find any action by name (Ctrl+Shift+P)"))
++        self.search.clicked.connect(shell.show_palette)
++        row.addWidget(self.search)
++
++        # AI agent and background-task status (moved out of the old toolbar)
++        status = getattr(window, "studio_status", None)
++        self.status_widgets = list(getattr(status, "toolbar_widgets", []))
++        for widget in self.status_widgets:
++            if status is not None and widget is getattr(status, "follow", None):
++                continue    # "Follow agent" lives in the AI menu now
++            row.addWidget(widget)
++        if status is not None:
++            status.agent_widgets = [w for w in status.agent_widgets if w is not status.follow]
++            status.follow.hide()
++        if status is not None:
++            status.apply_visibility()
++            status.task_bar.setVisible(bool(status.hub.active()))
++
++        self.save_button = QToolButton(self.right)
++        self.save_button.setObjectName("shellIconButton")
++        self.save_button.setIcon(icons.icon("save", t("text.muted"), size=18))
++        self.save_button.setIconSize(QSize(18, 18))
++        self.save_button.setToolTip(_("Save project (Ctrl+S)"))
++        self.save_button.clicked.connect(lambda: window.actionSave.trigger())
++        row.addWidget(self.save_button)
++
++        self.export_button = QToolButton(self.right)
++        self.export_button.setObjectName("shellExport")
++        self.export_button.setIcon(icons.icon("export", "#FFFFFF", "#FFFFFF", size=16, stroke=2))
++        self.export_button.setText(_("Export"))
++        self.export_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
++        self.export_button.setToolTip(_("Export videos and pictures (Ctrl+E)"))
++        self.export_button.clicked.connect(lambda: window.actionExportVideo.trigger())
++        row.addWidget(self.export_button)
++        menubar.setCornerWidget(self.right, Qt.TopRightCorner)
++
++        menubar.installEventFilter(self)
++        window.windowTitleChanged.connect(lambda *_a: self.refresh_project())
++        self.timer = QTimer(self)
++        self.timer.setInterval(1500)
++        self.timer.timeout.connect(self.refresh_project)
++        self.timer.start()
++        self.refresh_project()
++
++    def eventFilter(self, obj, event):
++        if event.type() in (QEvent.Resize, QEvent.Show):
++            self._adapt(obj.width())
++        if event.type() in (QEvent.Resize, QEvent.Show, QEvent.LayoutRequest):
++            self.right.updateGeometry()
++        return False
++
++    def _adapt(self, width):
++        """Narrow windows: the search box becomes an icon and the workspace buttons tighten, so the menus fit."""
++        _ = get_app()._tr
++        wide = width >= 1720
++        text = ("  " + _("Search actions") + "      Ctrl+Shift+P") if wide else ""
++        if self.search.text() != text:
++            self.search.setText(text)
++            self.search.setToolButtonStyle(Qt.ToolButtonTextBesideIcon if wide else Qt.ToolButtonIconOnly)
++        compact = width < 1500
++        if self.workspaces.property("compact") != compact:
++            self.workspaces.setProperty("compact", compact)
++            self.workspaces.style().unpolish(self.workspaces)
++            self.workspaces.style().polish(self.workspaces)
++            for button in self.workspaces.findChildren(QToolButton):
++                button.style().unpolish(button)
++                button.style().polish(button)
++
++    def _logo(self):
++        from qt_api import QPixmap, QPainter, QPen, QColor, QPolygonF, QPointF
++        ratio = get_app().devicePixelRatio()
++        px = QPixmap(int(22 * ratio), int(22 * ratio))
++        px.fill(Qt.transparent)
++        px.setDevicePixelRatio(ratio)
++        p = QPainter(px)
++        p.setRenderHint(QPainter.Antialiasing)
++        p.setPen(QPen(QColor(t("accent")), 2))
++        p.drawEllipse(QPointF(11, 11), 9, 9)
++        p.setPen(Qt.NoPen)
++        p.setBrush(QColor(t("accent")))
++        p.drawPolygon(QPolygonF([QPointF(9, 7.5), QPointF(9, 14.5), QPointF(15, 11)]))
++        p.end()
++        return px
++
++    def refresh_project(self):
++        app = get_app()
++        _ = app._tr
++        project = getattr(app, "project", None)
++        path = getattr(project, "current_filepath", None) if project else None
++        name = os.path.splitext(os.path.basename(path))[0] if path else _("Untitled Project")
++        if self.project_name.text() != name:
++            self.project_name.setText(name)
++            self.project_name.setToolTip(path or _("Not saved yet"))
++        try:
++            dirty = bool(self.window.project_needs_save())
++        except Exception:    # pylint: disable=broad-except
++            dirty = False
++        text = _("Unsaved") if dirty else (_("Saved") if path else _("Not saved"))
++        if self.save_state.text() != text:
++            self.save_state.setText(text)
++            self.save_state.setProperty("dirty", "true" if dirty else "false")
++            self.save_state.style().unpolish(self.save_state)
++            self.save_state.style().polish(self.save_state)
++        self.save_button.setEnabled(dirty or not path)
++
++    def set_checked(self, key):
++        action = self.workspace_actions.get(key)
++        if action is not None:
++            action.setChecked(True)
+diff --git a/src/windows/shell/tracks.py b/src/windows/shell/tracks.py
+new file mode 100644
+index 0000000..d985ad4
+--- /dev/null
++++ b/src/windows/shell/tracks.py
+@@ -0,0 +1,107 @@
++"""
++ @file
++ @brief Track kinds and the per-track hide / mute switch.
++
++ A track is an audio track when every clip on it is audio-only; otherwise it is a video track. Video tracks
++ are numbered V1, V2... and audio tracks A1, A2... from the bottom up (the bottom track is the first layer).
++ Hiding a video track turns its clips' video off; muting an audio track turns its clips' audio off. The
++ clips' previous settings are kept so showing / unmuting puts them back. One undo step each.
++"""
++
++import copy
++import uuid
++
++from classes.app import get_app
++from classes.logger import log
++
++AUDIO_EXTS = (".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav", ".wma")
++
++
++def _clip_is_audio(clip):
++    reader = clip.get("reader") if isinstance(clip.get("reader"), dict) else {}
++    path = str(reader.get("path") or "").lower()
++    if path.endswith(AUDIO_EXTS) or str(reader.get("media_type") or "").lower() == "audio":
++        return True
++    has_video = reader.get("has_video")
++    has_audio = reader.get("has_audio")
++    return bool(has_audio) and has_video is False
++
++
++def _saved_key(kind):
++    return "shell_saved_" + ("has_audio" if kind == "audio" else "has_video")
++
++
++def _prop(kind):
++    return "has_audio" if kind == "audio" else "has_video"
++
++
++def _is_off(value):
++    """True when a has_video / has_audio keyframe is switched off for the whole clip."""
++    points = value.get("Points") if isinstance(value, dict) else None
++    if not points:
++        return False
++    try:
++        return all(float(p["co"]["Y"]) == 0.0 for p in points)
++    except (KeyError, TypeError, ValueError):
++        return False
++
++
++def track_kinds():
++    """{layer number: ("video"|"audio", "V1"|"A1", off)} - off = the track is hidden (video) or muted (audio).
++    The state lives on the clips themselves, so undo / redo always keep it right."""
++    project = get_app().project
++    layers = sorted(project.get("layers") or [], key=lambda layer: layer.get("number", 0))
++    by_layer = {}
++    for clip in project.get("clips") or []:
++        by_layer.setdefault(clip.get("layer"), []).append(clip)
++    result, counts = {}, {"video": 0, "audio": 0}
++    for layer in layers:
++        number = layer.get("number")
++        clips = by_layer.get(number, [])
++        kind = "audio" if clips and all(_clip_is_audio(c) for c in clips) else "video"
++        counts[kind] += 1
++        off = bool(clips) and all(_is_off(c.get(_prop(kind))) for c in clips)
++        result[number] = (kind, ("A%d" if kind == "audio" else "V%d") % counts[kind], off)
++    return result
++
++
++def _off_keyframe():
++    return {"Points": [{"co": {"X": 1.0, "Y": 0.0}, "interpolation": 2}]}
++
++
++def _auto_keyframe():
++    return {"Points": [{"co": {"X": 1.0, "Y": -1.0}, "interpolation": 2}]}
++
++
++def toggle(track_id, kind):
++    """Hide / show (video) or mute / unmute (audio) every clip on a track, as one undo step."""
++    from classes.query import Clip, Track
++    track = Track.get(id=track_id)
++    if track is None:
++        return
++    prop = "has_audio" if kind == "audio" else "has_video"
++    saved_key = _saved_key(kind)
++    clips = Clip.filter(layer=track.data.get("number"))
++    if not clips:
++        return
++    turning_off = not all(_is_off(clip.data.get(prop)) for clip in clips)
++    updates = get_app().updates
++    previous = updates.transaction_id
++    updates.transaction_id = str(uuid.uuid4())
++    try:
++        for clip in clips:
++            if turning_off:
++                if _is_off(clip.data.get(prop)):
++                    continue
++                clip.data[saved_key] = copy.deepcopy(clip.data.get(prop))
++                clip.data[prop] = _off_keyframe()
++            else:
++                original = clip.data.pop(saved_key, None)
++                if original is None or _is_off(original):
++                    original = _auto_keyframe()
++                clip.data[prop] = original
++            clip.save()
++    except Exception:    # pylint: disable=broad-except
++        log.error("Could not toggle the track", exc_info=True)
++    finally:
++        updates.transaction_id = previous
+diff --git a/src/windows/shell/viewer.py b/src/windows/shell/viewer.py
+new file mode 100644
+index 0000000..cfbe7b7
+--- /dev/null
++++ b/src/windows/shell/viewer.py
+@@ -0,0 +1,239 @@
++"""
++ @file
++ @brief Viewer bar: running timecode and length on the left, mark in / out around the transport,
++        loop, volume and the viewer options on the right. In / out also limits loop playback and
++        offers an "In to out" range in Export.
++"""
++
++from qt_api import (QAction, QHBoxLayout, QLabel, QObject, QShortcut, QKeySequence, QSlider, QTimer,
++                    QToolButton, QWidget, Qt, QSize)
++
++from classes.app import get_app
++from classes.logger import log
++from classes.time_parts import secondsToTime
++from themes.cosmic.tokens import t
++from . import icons
++
++
++class ViewerBar(QObject):
++    def __init__(self, window, shell):
++        super().__init__(window)
++        self.window, self.shell = window, shell
++        _ = get_app()._tr
++        self.in_frame = None
++        self.out_frame = None
++        window.shell_play_range = None
++
++        # ---- timecode
++        self.clock = QWidget(window)
++        row = QHBoxLayout(self.clock)
++        row.setContentsMargins(4, 0, 0, 0)
++        row.setSpacing(6)
++        self.timecode = QLabel("00:00:00:00", self.clock)
++        self.timecode.setObjectName("shellTimecode")
++        self.timecode.setToolTip(_("Playhead position (hours:minutes:seconds:frames)"))
++        self.duration = QLabel("/ 00:00:00:00", self.clock)
++        self.duration.setObjectName("shellDuration")
++        row.addWidget(self.timecode)
++        row.addWidget(self.duration)
++
++        # ---- actions
++        def make(name, text, tip, icon_name, slot, checkable=False):
++            action = QAction(icons.icon(icon_name, t("text.muted"), t("accent.soft"), size=18), text, window)
++            action.setObjectName(name)
++            action.setToolTip(tip)
++            action.setCheckable(checkable)
++            action.triggered.connect(slot)
++            setattr(window, name, action)
++            return action
++
++        self.actionMarkIn = make("actionMarkIn", _("Mark In"), _("Mark in at the playhead (I)"), "mark_in",
++                                 lambda checked=False: self.mark_in())
++        self.actionMarkOut = make("actionMarkOut", _("Mark Out"), _("Mark out at the playhead (O)"), "mark_out",
++                                  lambda checked=False: self.mark_out())
++        self.actionClearInOut = QAction(_("Clear In and Out"), window)
++        self.actionClearInOut.setObjectName("actionClearInOut")
++        self.actionClearInOut.setToolTip(_("Remove the in and out marks (Alt+X)"))
++        self.actionClearInOut.triggered.connect(lambda checked=False: self.clear())
++        window.actionClearInOut = self.actionClearInOut
++        self.actionLoop = make("actionLoopPlayback", _("Loop"), _("Loop playback between in and out (or the whole project)"),
++                               "loop", lambda checked=False: None, checkable=True)
++        self.shortcuts = []
++        for key, slot in (("I", self.mark_in), ("O", self.mark_out), ("Alt+X", self.clear)):
++            shortcut = QShortcut(QKeySequence(key), window)
++            shortcut.setContext(Qt.WindowShortcut)
++            shortcut.activated.connect(slot)
++            self.shortcuts.append(shortcut)
++
++        # ---- volume
++        self.volume = QWidget(window)
++        row = QHBoxLayout(self.volume)
++        row.setContentsMargins(6, 0, 6, 0)
++        row.setSpacing(4)
++        self.mute_button = QToolButton(self.volume)
++        self.mute_button.setCheckable(True)
++        self.mute_button.setAutoRaise(True)
++        self.mute_button.setIcon(icons.icon("volume", t("text.muted"), t("text.muted"), size=16))
++        self.mute_button.setToolTip(_("Mute the preview (export is not affected)"))
++        self.mute_button.toggled.connect(self._mute_toggled)
++        self.slider = QSlider(Qt.Horizontal, self.volume)
++        self.slider.setObjectName("shellVolume")
++        self.slider.setRange(0, 150)
++        self.slider.setValue(100)
++        self.slider.setFixedWidth(76)
++        self.slider.setToolTip(_("Preview volume"))
++        self.slider.valueChanged.connect(self._apply_volume)
++        row.addWidget(self.mute_button)
++        row.addWidget(self.slider)
++
++        # ---- header row (replaces the dock title): viewer options live here, the bar below keeps the transport
++        window.videoToolbar.clear()   # release the option widgets before they move into the header
++        self.header = QWidget()
++        self.header.setObjectName("shellViewerHeader")
++        self.header.setAttribute(Qt.WA_StyledBackground, True)
++        head = QHBoxLayout(self.header)
++        head.setContentsMargins(12, 4, 8, 4)
++        head.setSpacing(6)
++        title = QLabel(_("Viewer"), self.header)
++        title.setObjectName("shellViewerTitle")
++        head.addWidget(title)
++        head.addStretch(1)
++        for name in ("previewQualityButton", "safeZonesButton", "snapAnglesCheck"):
++            widget = getattr(window, name, None)
++            if widget is not None:
++                head.addWidget(widget)
++                widget.setVisible(True)
++        expand = getattr(window, "actionExpandVideo", None)
++        if expand is not None:
++            self.expand_button = QToolButton(self.header)
++            self.expand_button.setObjectName("shellViewerExpand")
++            self.expand_button.setDefaultAction(expand)
++            self.expand_button.setIcon(icons.icon("fullscreen", t("text.muted"), t("accent.soft"), size=15))
++            self.expand_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
++            head.addWidget(self.expand_button)
++
++        self._last_frame = None
++        self.timer = QTimer(self)
++        self.timer.setInterval(500)
++        self.timer.timeout.connect(self.refresh_duration)
++        self.timer.start()
++
++        # follow the playhead (wrap the window's callback so loop playback can jump back)
++        original = window.movePlayhead
++
++        def move_playhead(position_frames, _original=original):
++            _original(position_frames)
++            self.on_frame(position_frames)
++        window.movePlayhead = move_playhead
++        window.SeekSignal.connect(lambda frame, *_a: self.on_frame(frame, seeking=True))
++
++    # ---- toolbar layout (used by the theme when it builds the viewer toolbar)
++    def toolbar_settings(self, transport):
++        window = self.window
++        mid = [s for s in transport if not s.get("expand")]
++        settings = [{"widget": self.clock}, {"expand": True}, {"action": self.actionMarkIn, "style": Qt.ToolButtonIconOnly}]
++        settings += mid
++        settings += [{"action": self.actionMarkOut, "style": Qt.ToolButtonIconOnly}, {"expand": True},
++                     {"action": self.actionLoop, "style": Qt.ToolButtonIconOnly}, {"widget": self.volume}]
++        return settings
++
++    # ---- playhead
++    def _fps(self):
++        try:
++            fps = get_app().project.get("fps")
++            return int(fps["num"]), int(fps["den"] or 1)
++        except Exception:    # pylint: disable=broad-except
++            return 30, 1
++
++    def _format(self, frame):
++        num, den = self._fps()
++        fps = float(num) / float(den)
++        tt = secondsToTime(max(0.0, (max(1, int(frame)) - 1) / fps), num, den)
++        return "%s:%s:%s:%s" % (tt["hour"], tt["min"], tt["sec"], tt["frame"])
++
++    def current_frame(self):
++        thread = getattr(self.window, "preview_thread", None)
++        return int(getattr(thread, "current_frame", 1) or 1)
++
++    def on_frame(self, frame, seeking=False):
++        frame = int(frame or 1)
++        if frame != self._last_frame:
++            self._last_frame = frame
++            self.timecode.setText(self._format(frame))
++        if seeking or not self.actionLoop.isChecked():
++            return
++        out_frame = self.out_frame or self._last_project_frame()
++        if out_frame and frame >= out_frame:
++            QTimer.singleShot(0, lambda: self.window.SeekSignal.emit(self.in_frame or 1, True))
++
++    def _last_project_frame(self):
++        try:
++            num, den = self._fps()
++            return int(float(get_app().project.get("duration") or 0) * num / den)
++        except Exception:    # pylint: disable=broad-except
++            return None
++
++    def refresh_duration(self):
++        last = self._last_project_frame() or 1
++        text = "/ " + self._format(last + 1)
++        if self.duration.text() != text:
++            self.duration.setText(text)
++
++    # ---- in / out
++    def mark_in(self):
++        self.in_frame = self.current_frame()
++        if self.out_frame and self.out_frame <= self.in_frame:
++            self.out_frame = None
++        self._publish()
++
++    def mark_out(self):
++        self.out_frame = self.current_frame()
++        if self.in_frame and self.in_frame >= self.out_frame:
++            self.in_frame = None
++        self._publish()
++
++    def clear(self):
++        self.in_frame = self.out_frame = None
++        self._publish()
++
++    def range_seconds(self):
++        """(start, end) of the in / out range in seconds, or None."""
++        if not (self.in_frame or self.out_frame):
++            return None
++        num, den = self._fps()
++        fps = float(num) / float(den)
++        start = ((self.in_frame or 1) - 1) / fps
++        end = ((self.out_frame or (self._last_project_frame() or 1)) - 1) / fps
++        return start, end
++
++    def _publish(self):
++        rng = (self.in_frame, self.out_frame) if (self.in_frame or self.out_frame) else None
++        self.window.shell_play_range = rng
++        _ = get_app()._tr
++        if rng:
++            text = _("In %s · Out %s") % (self._format(self.in_frame) if self.in_frame else "—",
++                                         self._format(self.out_frame) if self.out_frame else "—")
++            self.window.statusBar.showMessage(text, 3000)
++        timeline = getattr(self.window, "timeline", None)
++        if timeline is not None:
++            timeline.update()
++
++    # ---- volume
++    def _player(self):
++        thread = getattr(self.window, "preview_thread", None)
++        return getattr(thread, "player", None)
++
++    def _apply_volume(self, value):
++        player = self._player()
++        if player is None:
++            return
++        try:
++            player.Volume(0.0 if self.mute_button.isChecked() else value / 100.0)
++        except Exception:    # pylint: disable=broad-except
++            log.debug("Preview volume not supported", exc_info=True)
++
++    def _mute_toggled(self, muted):
++        self.mute_button.setIcon(icons.icon("mute" if muted else "volume",
++                                            t("warning") if muted else t("text.muted"),
++                                            t("warning") if muted else t("text.muted"), size=16))
++        self._apply_volume(self.slider.value())
+diff --git a/src/windows/shell/workspaces.py b/src/windows/shell/workspaces.py
+new file mode 100644
+index 0000000..124d361
+--- /dev/null
++++ b/src/windows/shell/workspaces.py
+@@ -0,0 +1,210 @@
++"""
++ @file
++ @brief Workspaces: Edit, Colour, Audio, Captions and Thumbnail. Each arranges the same panels for one job.
++
++ Edit:     library (rail) left | viewer centre | inspector tabs (Inspector, Colour, Audio) right | timeline below
++ Colour:   scopes left | viewer | colour panel + wheels right | timeline below
++ Audio:    library left | viewer | audio tools + levels right | timeline below
++ Captions: library left | viewer | caption editor + audio tools right | timeline below
++"""
++
++from qt_api import QCoreApplication, QTabWidget, QTimer, Qt
++
++from classes.app import get_app
++from classes.logger import log
++
++ORDER = ("edit", "colour", "audio", "captions", "thumbnail")
++
++
++def _inspector_group(window):
++    return [window.dockProperties, window._ensure_color_dock(), window._ensure_audio_dock()]
++
++
++def _set_corners(window):
++    """Side panels stop above the timeline; the timeline spans the full width."""
++    window.setCorner(Qt.TopLeftCorner, Qt.LeftDockWidgetArea)
++    window.setCorner(Qt.TopRightCorner, Qt.RightDockWidgetArea)
++    window.setCorner(Qt.BottomLeftCorner, Qt.BottomDockWidgetArea)
++    window.setCorner(Qt.BottomRightCorner, Qt.BottomDockWidgetArea)
++
++
++def _tab_group(window, area, docks):
++    for dock in docks:
++        window.addDockWidget(area, dock)
++    for dock in docks[1:]:
++        window.tabifyDockWidget(docks[0], dock)
++
++
++def _hide_everything_else(window, keep):
++    for dock in window.getDocks():
++        if dock not in keep and window.dockWidgetArea(dock) != Qt.NoDockWidgetArea and dock.isVisible():
++            dock.hide()
++
++
++class Workspaces:
++    def __init__(self, window, shell):
++        self.window, self.shell = window, shell
++        self.current = None
++        self.last_sizes = None
++
++    # ------------------------------------------------------------------ public
++    def apply(self, key, expanded=False):
++        window = self.window
++        if key == "thumbnail":
++            self.current = key
++            window.set_ui_mode("thumbnail")
++            return
++        if getattr(window, "ui_mode", "video") == "thumbnail":
++            window.set_ui_mode("video")
++        builder = getattr(self, "_build_" + key, None)
++        if builder is None:
++            key, builder = "edit", self._build_edit
++        self.current = key
++        window._studio_applying = True
++        try:
++            window.removeDocks()
++            window.floatDocks(False)
++            _set_corners(window)
++            keep, sizes = builder(expanded)
++            _hide_everything_else(window, keep)
++            for area in (Qt.LeftDockWidgetArea, Qt.RightDockWidgetArea, Qt.TopDockWidgetArea, Qt.BottomDockWidgetArea):
++                window.setTabPosition(area, QTabWidget.North)
++        except Exception:    # pylint: disable=broad-except
++            log.error("Could not apply the %s workspace", key, exc_info=True)
++            sizes = None
++        finally:
++            window._studio_applying = False
++        window.toolBar.hide()
++        QCoreApplication.processEvents()
++        window.style_dock_widgets()
++        self.last_sizes = sizes
++        if sizes:
++            QTimer.singleShot(0, lambda: self._resize(sizes))
++            QTimer.singleShot(350, lambda: self._resize(sizes))
++        self.shell.rail.sync()
++
++    # ------------------------------------------------------------------ layouts
++    def _common(self, right_docks, left_docks=None, rail=True, expanded=False):
++        window = self.window
++        rail_obj = self.shell.rail
++        rail_obj.setVisible(rail)
++        keep = []
++        if left_docks is None and rail:
++            left_docks = rail_obj.docks()
++        if left_docks:
++            _tab_group(window, Qt.LeftDockWidgetArea, left_docks)
++        window.addDockWidget(Qt.TopDockWidgetArea, window.dockVideo)
++        if right_docks:
++            _tab_group(window, Qt.RightDockWidgetArea, right_docks)
++        window.addDockWidget(Qt.BottomDockWidgetArea, window.dockTimeline)
++        shown = [window.dockVideo, window.dockTimeline] + list(right_docks or [])
++        window.showDocks(shown)
++        keep += shown
++        if rail and left_docks:
++            library = rail_obj.dock(rail_obj.current) or left_docks[0]
++            if expanded:
++                for dock in left_docks:
++                    dock.hide()
++            else:
++                window.showDocks([library])
++                for dock in left_docks:
++                    if dock is not library:
++                        dock.hide()
++                keep.append(library)
++        elif left_docks:
++            window.showDocks(left_docks)
++            keep += left_docks
++        if right_docks:
++            right_docks[0].raise_()
++        return keep
++
++    def _build_edit(self, expanded=False):
++        window = self.window
++        group = _inspector_group(window)
++        keep = self._common(group, expanded=expanded)
++        window.dockProperties.raise_()
++        if expanded:
++            for dock in group:
++                dock.hide()
++        return keep, {"left": 356, "right": 352, "timeline": 0.38}
++
++    def _build_colour(self, expanded=False):
++        window = self.window
++        scopes = [window.dockLumaWaveform, window.dockVectorscope, window.dockHistogram]
++        right = [window._ensure_color_dock()]
++        wheels = getattr(getattr(window, "propertyTableView", None), "color_grade_wheels_dock", None)
++        window.addDockWidget(Qt.LeftDockWidgetArea, scopes[0])
++        for previous, dock in zip(scopes, scopes[1:]):
++            window.addDockWidget(Qt.LeftDockWidgetArea, dock)
++            window.splitDockWidget(previous, dock, Qt.Vertical)
++        window.showDocks(scopes)
++        keep = self._common(right, left_docks=[], rail=False)
++        if wheels is not None:
++            window.addDockWidget(Qt.RightDockWidgetArea, wheels)
++            window.tabifyDockWidget(right[0], wheels)
++            window.showDocks([wheels])
++            keep.append(wheels)
++        from .clip_strip import ensure_dock
++        strip = ensure_dock(window)
++        window.addDockWidget(Qt.BottomDockWidgetArea, strip)
++        window.tabifyDockWidget(window.dockTimeline, strip)
++        window.showDocks([strip])
++        strip.raise_()
++        keep.append(strip)
++        right[0].raise_()
++        window.setCorner(Qt.BottomLeftCorner, Qt.LeftDockWidgetArea)   # scopes run the full height
++        window.setCorner(Qt.BottomRightCorner, Qt.RightDockWidgetArea)  # and so do the colour controls
++        return keep + scopes, {"left": 330, "right": 380, "timeline": 0.22}
++
++    def _build_audio(self, expanded=False):
++        window = self.window
++        tools = window._ensure_audio_dock()
++        keep = self._common([tools])
++        window.addDockWidget(Qt.RightDockWidgetArea, window.dockAudio)
++        window.splitDockWidget(tools, window.dockAudio, Qt.Vertical)
++        window.showDocks([window.dockAudio])
++        tools.raise_()
++        return keep + [window.dockAudio], {"left": 356, "right": 360, "timeline": 0.42}
++
++    def _build_captions(self, expanded=False):
++        window = self.window
++        right = [window.dockCaptionEditor, window._ensure_audio_dock()]
++        keep = self._common(right)
++        window.dockCaptionEditor.raise_()
++        return keep, {"left": 356, "right": 380, "timeline": 0.36}
++
++    # ------------------------------------------------------------------ sizes
++    def _resize(self, sizes):
++        window = self.window
++        try:
++            width, height = max(window.width(), 1), max(window.height(), 1)
++            horizontal_docks, horizontal_sizes = [], []
++            for side, area in (("left", Qt.LeftDockWidgetArea), ("right", Qt.RightDockWidgetArea)):
++                dock = next((d for d in window.getDocks() if d.isVisible() and not d.isFloating()
++                             and window.dockWidgetArea(d) == area), None)
++                if dock is not None and sizes.get(side):
++                    horizontal_docks.append(dock)
++                    horizontal_sizes.append(int(sizes[side]))
++            if horizontal_docks:
++                window.resizeDocks(horizontal_docks, horizontal_sizes, Qt.Horizontal)
++            if sizes.get("timeline"):
++                window.resizeDocks([window.dockTimeline], [int(height * sizes["timeline"])], Qt.Vertical)
++        except Exception:    # pylint: disable=broad-except
++            log.debug("Workspace resize skipped", exc_info=True)
++
++
++def saved_workspace():
++    try:
++        value = get_app().get_settings().get("shell-workspace")
++    except Exception:    # pylint: disable=broad-except
++        value = None
++    return value if value in ORDER and value != "thumbnail" else "edit"
++
++
++def save_workspace(key):
++    if key == "thumbnail":
++        return
++    try:
++        get_app().get_settings().set("shell-workspace", key)
++    except Exception:    # pylint: disable=broad-except
++        pass
+diff --git a/src/windows/views/files_listview.py b/src/windows/views/files_listview.py
+index 6972332..cd4f890 100644
+--- a/src/windows/views/files_listview.py
++++ b/src/windows/views/files_listview.py
+@@ -32,7 +32,7 @@ import uuid
+ from qt_api import QSize, Qt, QPoint
+ from qt_api import clear_override_cursor
+ from qt_api import modifiers_has
+-from qt_api import QDrag, QCursor, QPixmap, QPainter, QIcon, QColor, QFontMetrics
++from qt_api import QDrag, QCursor, QPixmap, QPainter, QIcon, QColor, QFontMetrics, QFont, QPen, QRectF
+ from qt_api import (
+     QListView, QAbstractItemView, QItemSelectionModel,
+     QStyledItemDelegate, QStyleOptionViewItem, QStyle,
+@@ -89,6 +89,7 @@ class FilesListProgressDelegate(QStyledItemDelegate):
+         paint_media_overlay(painter, deco_rect, media_type)
+ 
+         file_id = source_index.sibling(source_index.row(), 5).data(Qt.DisplayRole)
++        self._paint_card_info(painter, deco_rect, file_id, media_type)
+         queue = getattr(self.view.win, "generation_queue", None)
+         generation_badge = None
+         if file_id and queue:
+@@ -115,6 +116,54 @@ class FilesListProgressDelegate(QStyledItemDelegate):
+         self._paint_progress_bar(painter, deco_rect, generation_badge, QColor("#53A0ED"), 0)
+         self._paint_progress_bar(painter, deco_rect, proxy_badge, QColor("#3AA1FF"), 1)
+ 
++    def _used_file_ids(self):
++        """File ids that have a clip on the timeline (refreshed at most once a second)."""
++        import time
++        now = time.monotonic()
++        cache = getattr(self, "_used_cache", None)
++        if cache is None or now - cache[0] > 1.0:
++            try:
++                from classes.app import get_app
++                ids = {clip.get("file_id") for clip in (get_app().project.get("clips") or [])}
++            except Exception:
++                ids = set()
++            cache = (now, ids)
++            self._used_cache = cache
++        return cache[1]
++
++    def _paint_card_info(self, painter, deco_rect, file_id, media_type):
++        """Duration badge (bottom right) and a green dot when the file is already on the timeline."""
++        if not file_id or _is_generation_placeholder(file_id):
++            return
++        file_obj = File.get(id=file_id)
++        data = file_obj.data if file_obj else {}
++        painter.save()
++        painter.setRenderHint(QPainter.Antialiasing, True)
++        if str(media_type) in ("video", "audio"):
++            try:
++                seconds = float(data.get("duration") or 0.0)
++            except (TypeError, ValueError):
++                seconds = 0.0
++            if seconds > 0:
++                text = "%d:%02d" % (int(seconds) // 60, int(seconds) % 60) if seconds < 3600 else                     "%d:%02d:%02d" % (int(seconds) // 3600, (int(seconds) // 60) % 60, int(seconds) % 60)
++                font = QFont(painter.font())
++                font.setPointSizeF(max(6.5, font.pointSizeF() - 1.5))
++                painter.setFont(font)
++                fm = QFontMetrics(font)
++                w = font_metrics_horizontal_advance(fm, text) + 8
++                h = fm.height() + 2
++                badge = QRectF(deco_rect.right() - w - 3, deco_rect.bottom() - h - 3, w, h)
++                painter.setPen(Qt.NoPen)
++                painter.setBrush(QColor(8, 11, 17, 210))
++                painter.drawRoundedRect(badge, 4, 4)
++                painter.setPen(QColor("#E8EEF8"))
++                painter.drawText(badge, Qt.AlignCenter, text)
++        if file_id in self._used_file_ids():
++            painter.setPen(QPen(QColor(8, 11, 17, 180), 2))
++            painter.setBrush(QColor("#6FD3A0"))
++            painter.drawEllipse(QRectF(deco_rect.left() + 5, deco_rect.top() + 5, 8, 8))
++        painter.restore()
++
+     def _paint_progress_bar(self, painter, deco_rect, badge, fill_color, stack_index):
+         if not badge:
+             return
+diff --git a/src/windows/views/timeline_backend/paint/clip.py b/src/windows/views/timeline_backend/paint/clip.py
+index bb351b8..a34da53 100644
+--- a/src/windows/views/timeline_backend/paint/clip.py
++++ b/src/windows/views/timeline_backend/paint/clip.py
+@@ -564,6 +564,21 @@ class ClipPainter(ItemHeaderMixin, BasePainter):
+             return True
+         return False
+ 
++    def clip_kind(self, clip):
++        """"video", "audio", "image" or "title" - picks the clip's colour in the timeline."""
++        if not clip:
++            return "video"
++        data = clip.data if isinstance(clip.data, dict) else {}
++        reader = data.get("reader") if isinstance(data.get("reader"), dict) else {}
++        path = str(reader.get("path") or data.get("path") or "").lower()
++        if isinstance(data.get("direct_text"), dict) or path.endswith(".svg") or "title" in str(reader.get("type", "")).lower():
++            return "title"
++        if self._clip_is_audio_media(clip) or self._clip_is_audio_only(clip):
++            return "audio"
++        if self._has_static_image(clip):
++            return "image"
++        return "video"
++
+     def _clip_is_audio_media(self, clip):
+         """Best-effort audio media detection resilient to reader metadata quirks."""
+         if not clip:
+@@ -944,7 +959,9 @@ class ClipPainter(ItemHeaderMixin, BasePainter):
+         text_entry = None
+         pending_thumbs = False
+         if not tiny:
++            self._fill_kind = self.clip_kind(clip)
+             self._fill_clip_background(painter, inner_rect, segment_info)
++            self._fill_kind = None
+             icon_entries, pending_thumbs, text_entry = self._draw_clip_contents(
+                 painter, clip, inner_rect, segment_info
+             )
+@@ -1057,6 +1074,10 @@ class ClipPainter(ItemHeaderMixin, BasePainter):
+ 
+         bg = self.w.theme.clip.background
+         bg2 = self.w.theme.clip.background2
++        kind_colors = getattr(self.w.theme, "kind_colors", None)
++        kind = getattr(self, "_fill_kind", None)
++        if kind_colors and kind in kind_colors:
++            bg, bg2 = QColor(kind_colors[kind][1]), QColor()
+         if getattr(self.w, "thumbnail_style", "entire") == "entire":
+             override = getattr(self.w.theme.clip, "full_thumbnail_background", QColor())
+             if override.isValid():
+@@ -2099,6 +2120,12 @@ class ClipPainter(ItemHeaderMixin, BasePainter):
+         includes_end = (full_rect.right() - segment_rect.right()) <= 0.5
+ 
+         border_pen = pen if isinstance(pen, QPen) else (self.sel_pen if selected else self.clip_pen)
++        kind_colors = getattr(self.w.theme, "kind_colors", None)
++        if kind_colors and not selected and not isinstance(pen, QPen):
++            kind = self.clip_kind(clip)
++            if kind in kind_colors:
++                border_pen = QPen(self.clip_pen)
++                border_pen.setColor(QColor(kind_colors[kind][0]))
+         self._stroke_visible_border(
+             painter,
+             segment_rect,
+diff --git a/src/windows/views/timeline_backend/paint/ruler.py b/src/windows/views/timeline_backend/paint/ruler.py
+index acbc972..23aea32 100644
+--- a/src/windows/views/timeline_backend/paint/ruler.py
++++ b/src/windows/views/timeline_backend/paint/ruler.py
+@@ -92,7 +92,7 @@ class RulerPainter(BasePainter):
+             fps_info["num"],
+             fps_info["den"],
+         )
+-        return f"{tt['hour']}:{tt['min']}:{tt['sec']},{tt['frame']}"
++        return f"{tt['hour']}:{tt['min']}:{tt['sec']}:{tt['frame']}"
+ 
+     def _draw_time_panel(self, painter: QPainter, label: str = None):
+         left_rect = QRectF(0, 0, self.w.track_name_width, self.w.ruler_height)
+@@ -213,7 +213,7 @@ class RulerPainter(BasePainter):
+             ):
+                 tt = secondsToTime(t, fps_info["num"], fps_info["den"])
+                 if frame == 0:
+-                    lbl = f"{int(tt['min'])}:{tt['sec']}"
++                    lbl = f"{tt['hour']}:{tt['min']}:{tt['sec']}"
+                     text_w = _text_width(tick_metrics, lbl)
+                     text_rect = QRectF(
+                         x + 2,
+@@ -225,7 +225,7 @@ class RulerPainter(BasePainter):
+                 else:
+                     lbl = f"{tt['hour']}:{tt['min']}:{tt['sec']}"
+                     if fpt < round(fps_float):
+-                        lbl += f",{tt['frame']}"
++                        lbl += f":{tt['frame']}"
+                     text_w = _text_width(tick_metrics, lbl)
+                     text_rect = QRectF(
+                         x - text_w / 2,
+diff --git a/src/windows/views/timeline_backend/paint/track.py b/src/windows/views/timeline_backend/paint/track.py
+index 276e338..7bef28c 100644
+--- a/src/windows/views/timeline_backend/paint/track.py
++++ b/src/windows/views/timeline_backend/paint/track.py
+@@ -90,6 +90,7 @@ class TrackPainter(BasePainter):
+         self.toggle_margin = self.w.theme.menu_margin
+ 
+         self.toolbar_order = (
++            "visibility-toggle",
+             "lock-toggle",
+             "keyframe-panel",
+         )
+@@ -150,6 +151,25 @@ class TrackPainter(BasePainter):
+                 },
+             }
+ 
++        # Hide (video) / mute (audio) switch, drawn from the shell icon set at the lock icon's size
++        try:
++            from windows.shell import icons as shell_icons
++            reference = lock_unlocked_disabled or lock_locked_disabled or keyframe_disabled
++            size = 14
++            if reference is not None:
++                size = int(round(max(self.logical_size(reference))))
++            def _pix(name, colour):
++                return shell_icons.pixmap(name, colour, max(10, size - 2))
++            on_video, off_video = _pix("eye", "#8794A9"), _pix("eye_off", "#F4D58A")
++            on_audio, off_audio = _pix("speaker", "#8794A9"), _pix("mute", "#F4D58A")
++            toolbar["visibility-toggle"] = {
++                "disabled": on_video, "enabled": _pix("eye", "#E8EEF8"),
++                "video": {"on": on_video, "on_hover": _pix("eye", "#E8EEF8"), "off": off_video},
++                "audio": {"on": on_audio, "on_hover": _pix("speaker", "#E8EEF8"), "off": off_audio},
++            }
++        except Exception:
++            pass
++
+         self.toolbar_pixmaps = toolbar
+ 
+     def track_title_geometry(self, name_rect, track=None, *, painter=None):
+@@ -168,7 +188,8 @@ class TrackPainter(BasePainter):
+         border_left = float(self.name_border_width or 0.0)
+         border_top = float(self.name_border_top_width or 0.0)
+         border_bottom = float(self.name_border_bottom_width or 0.0)
+-        available_w = max(0.0, name_rect.width() - border_left)
++        badge_w = 30.0 if getattr(self.w.theme, "kind_colors", None) else 0.0
++        available_w = max(0.0, name_rect.width() - border_left - badge_w)
+         if compact and track is not None:
+             buttons = self.w._track_toolbar_buttons(track, name_rect)
+             if buttons:
+@@ -194,7 +215,7 @@ class TrackPainter(BasePainter):
+         container_w = min(pad_x + text_advance + icon_gap + icon_size + pad_x, available_w)
+         container_w = max(container_h, container_w)
+         container_rect = QRectF(
+-            name_rect.x() + border_left,
++            name_rect.x() + border_left + badge_w,
+             (name_rect.y() + (name_rect.height() - container_h) / 2.0
+              if compact else name_rect.y() + border_top),
+             container_w,
+@@ -425,6 +446,14 @@ class TrackPainter(BasePainter):
+                 else:
+                     track_font.setPointSizeF(max(1.0, track_font.pointSizeF() * factor))
+         painter.setFont(track_font)
++        kinds = {}
++        kind_colors = getattr(self.w.theme, "kind_colors", None)
++        if kind_colors:
++            try:
++                from windows.shell.tracks import track_kinds
++                kinds = track_kinds()
++            except Exception:
++                kinds = {}
+         for _track_rect, track, name_rect in self.w.geometry.iter_tracks():
+             target_font = QFont(track_font)
+             if track.data['number'] == getattr(self.w, '_asset_target_layer', None):
+@@ -547,6 +576,28 @@ class TrackPainter(BasePainter):
+                 track,
+                 painter=painter,
+             )
++            kind_info = kinds.get(track.data.get("number")) if kinds else None
++            if kind_info and kind_colors:
++                kind, badge_text = kind_info[0], kind_info[1]
++                badge_colour = QColor(kind_colors.get(kind, kind_colors["video"])[0]).lighter(125)
++                if locked:
++                    badge_colour = self.dimmed_color(badge_colour)
++                centre_y = (title_rect.center().y() if not title_rect.isNull()
++                            else name_rect.y() + self.menu_margin + 10.0)
++                badge = QRectF(name_rect.x() + float(self.name_border_width or 0.0) + 6.0, centre_y - 9.0, 24.0, 18.0)
++                painter.save()
++                painter.setRenderHint(QPainter.Antialiasing, True)
++                painter.setPen(Qt.NoPen)
++                painter.setBrush(badge_colour)
++                painter.drawRoundedRect(badge, 4.0, 4.0)
++                badge_font = QFont(painter.font())
++                badge_font.setBold(True)
++                if badge_font.pointSizeF() > 0:
++                    badge_font.setPointSizeF(max(6.0, badge_font.pointSizeF() - 2.0))
++                painter.setFont(badge_font)
++                painter.setPen(QColor("#0B0F16"))
++                painter.drawText(badge, Qt.AlignCenter, badge_text)
++                painter.restore()
+             title_w = title_rect.width() if not title_rect.isNull() else 0.0
+             if not title_rect.isNull():
+                 if title_elided:
+diff --git a/src/windows/views/timeline_backend/qwidget/base.py b/src/windows/views/timeline_backend/qwidget/base.py
+index 47fcf3c..38b5e67 100644
+--- a/src/windows/views/timeline_backend/qwidget/base.py
++++ b/src/windows/views/timeline_backend/qwidget/base.py
+@@ -42,6 +42,8 @@ from qt_api import (
+     QIcon,
+     QToolTip,
+     QPixmap,
++    QColor,
++    QPen,
+ )
+ from qt_api import QSizePolicy, QWidget
+ 
+@@ -1092,6 +1094,7 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+                 self._paint_static_layers(painter, event.rect())
+ 
+             self.playback_cache_painter.paint(painter)
++            self._paint_play_range(painter)
+             self.marker_painter.paint(painter)
+             self.playhead_painter.paint(painter)
+             self.ruler_painter.paint_overlay(painter)
+@@ -1105,6 +1108,45 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+                 self._repaint_after_paint = False
+                 QTimer.singleShot(0, self.update)
+ 
++    def _paint_play_range(self, painter):
++        """In / out range set from the viewer (I and O keys): shaded on the ruler, edges down the tracks."""
++        window = get_app().window
++        rng = getattr(window, "shell_play_range", None)
++        if not rng or getattr(self, "snapshot_mode", False):
++            return
++        try:
++            fps = get_app().project.get("fps")
++            fps_float = float(fps["num"]) / float(fps["den"] or 1)
++        except Exception:
++            return
++        pps = float(getattr(self, "pixels_per_second", 0) or 0)
++        if pps <= 0 or fps_float <= 0:
++            return
++        offset = float(getattr(self, "h_scroll_offset", 0.0) or 0.0)
++        left_edge = float(self.track_name_width)
++        def x_for(frame):
++            return left_edge + ((max(1, int(frame)) - 1) / fps_float) * pps - offset
++        in_frame, out_frame = rng
++        x1 = x_for(in_frame) if in_frame else left_edge
++        x2 = x_for(out_frame) if out_frame else float(self.width())
++        if x2 < left_edge or x1 > self.width():
++            return
++        x1c, x2c = max(left_edge, x1), min(float(self.width()), x2)
++        painter.save()
++        painter.setRenderHint(QPainter.Antialiasing, False)
++        accent = QColor("#4C94FF")
++        band = QColor(accent)
++        band.setAlpha(80)
++        painter.fillRect(QRectF(x1c, 0, max(0.0, x2c - x1c), self.ruler_height), band)
++        edge = QColor(accent)
++        edge.setAlpha(150)
++        painter.setPen(QPen(edge, 1))
++        for x, shown in ((x1, bool(in_frame)), (x2, bool(out_frame))):
++            if shown and left_edge <= x <= self.width():
++                painter.drawLine(QPointF(x, 0), QPointF(x, self.height()))
++                painter.fillRect(QRectF(x - 1, 0, 2, self.ruler_height), accent)
++        painter.restore()
++
+     def _paint_static_layers(self, painter, rect):
+         """Everything that doesn't move with the playhead."""
+         self.bg_painter.paint(painter, rect)
+diff --git a/src/windows/views/timeline_backend/qwidget/timecode.py b/src/windows/views/timeline_backend/qwidget/timecode.py
+index 567fc8a..47fe3a2 100644
+--- a/src/windows/views/timeline_backend/qwidget/timecode.py
++++ b/src/windows/views/timeline_backend/qwidget/timecode.py
+@@ -106,7 +106,7 @@ class TimecodeLineEdit(QLineEdit):
+         if fps:
+             seconds = max(0.0, (max(1, int(frame)) - 1) / fps)
+         tt = secondsToTime(seconds, self._fps_num, self._fps_den)
+-        return "%s:%s:%s,%s" % (tt["hour"], tt["min"], tt["sec"], tt["frame"])
++        return "%s:%s:%s:%s" % (tt["hour"], tt["min"], tt["sec"], tt["frame"])
+ 
+     def parse_text(self, text=None):
+         raw = (self.text() if text is None else text).strip()
+diff --git a/src/windows/views/timeline_backend/qwidget/track.py b/src/windows/views/timeline_backend/qwidget/track.py
+index 6d4491f..8a75c48 100644
+--- a/src/windows/views/timeline_backend/qwidget/track.py
++++ b/src/windows/views/timeline_backend/qwidget/track.py
+@@ -236,6 +236,17 @@ class TrackInteractionMixin:
+             pix = variant.get(state) or variant.get("enabled") or variant.get("disabled")
+             return pix
+ 
++        if key == "visibility-toggle":
++            try:
++                from windows.shell.tracks import track_kinds
++                kind, _label, off = track_kinds().get(getattr(track, "data", {}).get("number"), ("video", "", False))
++            except Exception:
++                kind, off = "video", False
++            variant = pixmaps.get(kind) or {}
++            if off:
++                return variant.get("off") or pixmaps.get("disabled")
++            return (variant.get("on_hover") if (hovered or pressed) else variant.get("on")) or pixmaps.get("disabled")
++
+         if key == "keyframe-panel":
+             track_num = button.get("track_num")
+             enabled = bool(self._track_panel_enabled.get(track_num, False))
+@@ -288,6 +299,17 @@ class TrackInteractionMixin:
+         if not self.win:
+             return
+ 
++        if key == "visibility-toggle" and track_id:
++            try:
++                from windows.shell.tracks import track_kinds, toggle
++                kind = track_kinds().get(getattr(track, "data", {}).get("number"), ("video", "", False))[0]
++                toggle(track_id, kind)
++            except Exception:
++                pass
++            self.geometry.mark_dirty()
++            self.update()
++            return
++
+         if key == "lock-toggle" and track_id:
+             self._select_track_for_action(track_id)
+             locked = bool(getattr(track, "data", {}).get("lock")) if track else False
+-- 
+2.36.0.windows.1
+

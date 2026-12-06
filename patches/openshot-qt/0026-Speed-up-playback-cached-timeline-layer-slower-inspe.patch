@@ -1,0 +1,429 @@
+From 10952b468b4c8109c87fd204dcf645a0bb5af643 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Thu, 19 Nov 2026 15:55:14 +0000
+Subject: [PATCH 26/35] Speed up playback: cached timeline layer, slower
+ inspector refresh, Auto preview
+
+- Timeline caches everything except the playhead, cache bar, markers and
+  timecode in a pixmap; playhead moves repaint only that overlay
+  (update_playhead_only).
+- Properties follow the playhead about 10 times a second while playing
+  instead of every frame; the colour wheels only re-evaluate while their
+  dock is visible.
+- Mask editor caches the clip's placement until a new frame is shown.
+- Preview quality gets an "Auto" level: full picture while paused, and a
+  smaller preview while playing whenever frames arrive slower than the
+  project frame rate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/windows/main_window.py                    |  4 +-
+ src/windows/mask_editor.py                    | 12 +++
+ src/windows/preview_quality.py                | 77 ++++++++++++++++++-
+ src/windows/video_widget.py                   |  2 +
+ src/windows/views/properties_tableview.py     | 39 ++++++++--
+ .../views/timeline_backend/qwidget/base.py    | 74 ++++++++++++++----
+ .../timeline_backend/qwidget/playhead.py      |  4 +-
+ 7 files changed, 189 insertions(+), 23 deletions(-)
+
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index dd7c478..8859e18 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -3767,12 +3767,14 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         self.previewQualityButton.setMenu(preview_quality.build_menu(self.previewQualityButton, self))
+ 
+         def _preview_quality_changed():
+-            self.previewQualityButton.setText(_("Preview: %s") % preview_quality.label().split()[0])
++            text = preview_quality.label()
++            self.previewQualityButton.setText(_("Preview: %s") % (text if text.startswith("Auto") else text.split()[0]))
+             if getattr(self, "initialized", False):
+                 self.MaxSizeChanged.emit(self.videoPreview.size())
+         preview_quality.add_listener(_preview_quality_changed)
+         self.previewQualityButton.setText(_("Preview: %s") % preview_quality.label().split()[0])
+         self.auto_optimize = preview_quality.AutoOptimize(self)
++        self.auto_quality = preview_quality.AutoQuality(self)
+ 
+         # Snap clip rotation to 0 / 90 / 180 / 270 degrees (shared with the picture editor)
+         from windows import angle_snap
+diff --git a/src/windows/mask_editor.py b/src/windows/mask_editor.py
+index ed93e21..9848b72 100644
+--- a/src/windows/mask_editor.py
++++ b/src/windows/mask_editor.py
+@@ -65,6 +65,7 @@ class MaskEditor(QObject):
+         self.mask = ops.get_mask(clip_id, effect_id) or ops.empty_mask()
+         self.sel = len(self.mask["shapes"]) - 1 if self.mask["shapes"] else -1
+         self.active = True
++        self._geom_key = None
+         self._cancel_gesture()
+         self.tool = tool
+         self._install_filter(True)
+@@ -116,6 +117,7 @@ class MaskEditor(QObject):
+ 
+     def commit(self):
+         """Save the mask to the project."""
++        self._geom_key = None
+         try:
+             ops.apply_mask(self.clip_id, self.effect_id, self.mask)
+         except Exception:
+@@ -138,8 +140,17 @@ class MaskEditor(QObject):
+             self.vw.unsetCursor()
+ 
+     # ------------------------------------------------------------------ geometry
++    def invalidate(self):
++        """Forget the cached clip placement (a new frame was shown, or the clip changed)."""
++        self._geom_key = None
++
+     def _geometry(self):
+         vw = self.vw
++        # Placement only changes with a new frame (VideoWidget.present invalidates), the widget size or pan/zoom
++        key = (self.clip_id, vw.width(), vw.height(), getattr(vw, "zoom", 1.0),
++               getattr(vw, "pan_x", 0.0), getattr(vw, "pan_y", 0.0))
++        if key == getattr(self, "_geom_key", None) and self.transform is not None:
++            return True
+         try:
+             clip = Clip.get(id=self.clip_id)
+             obj = get_app().window.timeline_sync.timeline.GetClip(self.clip_id)
+@@ -156,6 +167,7 @@ class MaskEditor(QObject):
+                 return False
+             self.transform, self.inverse = transform, inverse
+             self.size = (max(rect.width(), 1e-6), max(rect.height(), 1e-6))
++            self._geom_key = key
+             return True
+         except Exception:
+             log.debug("Mask editor geometry failed", exc_info=True)
+diff --git a/src/windows/preview_quality.py b/src/windows/preview_quality.py
+index 22c2f2c..a8793e7 100644
+--- a/src/windows/preview_quality.py
++++ b/src/windows/preview_quality.py
+@@ -18,6 +18,8 @@ from classes.logger import log
+ 
+ # (menu text, short side of the preview in pixels or 0 for "as large as the preview window", tooltip)
+ LEVELS = (("Full (window size)", 0, "Sharpest picture, slowest on heavy clips"),
++          ("Auto (smooth playback)", -1, "Full picture while paused; while playing the preview gets smaller "
++                                         "by itself when it can't keep up"),
+           ("1080p", 1080, "1920 x 1080 for a landscape project"),
+           ("720p", 720, "1280 x 720 for a landscape project"),
+           ("540p", 540, "960 x 540 for a landscape project"),
+@@ -27,8 +29,12 @@ LEVELS = (("Full (window size)", 0, "Sharpest picture, slowest on heavy clips"),
+           ("144p", 144, "256 x 144: draft quality"))
+ MIN_SIDE = 96    # never render the preview smaller than this
+ 
+-state = {"height": 0, "auto_optimize": False}
++AUTO = -1                               # LEVELS value of the automatic mode
++AUTO_STEPS = (0, 1080, 720, 540, 360)   # sizes Auto tries while playing, best first
++
++state = {"height": 0, "auto_optimize": False, "auto_step": 0}
+ _listeners = []
++_playing = {"on": False}
+ 
+ 
+ def _path():
+@@ -45,6 +51,8 @@ def load():
+             state["height"] = 540 if saved["factor"] == 0.5 else 270
+             state["height"] = min((level[1] for level in LEVELS if level[1]), key=lambda v: abs(v - state["height"]))
+         state["auto_optimize"] = bool(saved.get("auto_optimize", False))
++        if isinstance(saved.get("auto_step"), int) and 0 <= saved["auto_step"] < len(AUTO_STEPS):
++            state["auto_step"] = saved["auto_step"]
+     except (OSError, ValueError, AttributeError):
+         pass
+ 
+@@ -59,6 +67,9 @@ def save():
+ 
+ 
+ def target_height():
++    """The short side the preview renders at right now (0 = as large as the preview window)."""
++    if state["height"] == AUTO:
++        return AUTO_STEPS[state["auto_step"]] if _playing["on"] else 0
+     return state["height"]
+ 
+ 
+@@ -67,7 +78,7 @@ def scaled(width, height):
+ 
+     A level such as 720p fixes the short side of the picture (the height of a landscape project, the width of a
+     portrait one). It never renders more pixels than the preview widget has."""
+-    target = state["height"]
++    target = target_height()
+     smallest = min(width, height) or 1
+     if target <= 0 or target >= smallest:
+         return width, height
+@@ -93,7 +104,69 @@ def add_listener(listener):
+     _listeners.append(listener)
+ 
+ 
++def _notify():
++    for listener in list(_listeners):
++        listener()
++
++
++class AutoQuality:
++    """Auto mode: full picture while paused; while playing, a smaller preview whenever frames arrive slower than
++    the project frame rate. Each play starts one size better than the last one that kept up."""
++
++    CHECK_MS = 1000
++    SLOW = 0.85          # fraction of the project fps below which the preview counts as not keeping up
++
++    def __init__(self, window):
++        self.window = window
++        self.timer = QtCore.QTimer(window)
++        self.timer.setInterval(self.CHECK_MS)
++        self.timer.timeout.connect(self.check)
++        self.grace = 0
++        window.PlaySignal.connect(self.started)
++        window.PauseSignal.connect(self.stopped)
++
++    def _fps(self):
++        from classes.app import get_app
++        fps = get_app().project.get("fps") or {}
++        return float(fps.get("num", 30)) / float(fps.get("den", 1) or 1)
++
++    def started(self):
++        _playing["on"] = True
++        if state["height"] != AUTO:
++            return
++        state["auto_step"] = max(0, state["auto_step"] - 1)
++        self.grace = 2          # the first seconds include filling the playback cache
++        self.timer.start()
++        _notify()
++
++    def stopped(self):
++        was_playing = _playing["on"]
++        _playing["on"] = False
++        self.timer.stop()
++        if state["height"] == AUTO and was_playing:
++            _notify()           # paused: render the full picture again
++
++    def check(self):
++        if state["height"] != AUTO or not _playing["on"]:
++            self.timer.stop()
++            return
++        if self.grace > 0:
++            self.grace -= 1
++            return
++        preview = getattr(self.window, "videoPreview", None)
++        shown = float(getattr(preview, "present_fps", 0) or 0)
++        if shown and shown < self._fps() * self.SLOW and state["auto_step"] < len(AUTO_STEPS) - 1:
++            state["auto_step"] += 1
++            self.grace = 2      # give the new size time to fill the cache
++            log.info("Preview quality auto: %.1f fps shown, rendering at %sp", shown, AUTO_STEPS[state["auto_step"]])
++            save()
++            _notify()
++
++
+ def label():
++    if state["height"] == AUTO:
++        step = AUTO_STEPS[state["auto_step"]] if _playing["on"] else 0
++        return "Auto" if not step else "Auto (%sp)" % step
+     for name, value, _tip in LEVELS:
+         if value == state["height"]:
+             return name
+diff --git a/src/windows/video_widget.py b/src/windows/video_widget.py
+index 7699bc1..5d6f413 100644
+--- a/src/windows/video_widget.py
++++ b/src/windows/video_widget.py
+@@ -964,6 +964,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
+     @pyqtSlot(QImage)
+     def present(self, image, *args):
+         """ Present the current frame """
++        if self.mask_editor.active:
++            self.mask_editor.invalidate()    # the clip may sit somewhere else on this frame
+ 
+         # Calculate "render" / "present" FPS
+         current_sec = time.localtime(time.time()).tm_sec
+diff --git a/src/windows/views/properties_tableview.py b/src/windows/views/properties_tableview.py
+index e18c970..ebb4e1d 100644
+--- a/src/windows/views/properties_tableview.py
++++ b/src/windows/views/properties_tableview.py
+@@ -756,7 +756,12 @@ class PropertiesTableView(QTableView):
+         if not hasattr(self, "color_grade_wheels_panel"):
+             return
+         model = self.clip_properties_model.model
+-        self.color_grade_wheels_panel.set_frame_number(self.clip_properties_model.frame_number)
++        # The wheels panel re-evaluates every wheel when its frame changes; only do that
++        # while someone can see it (it catches up when the dock is shown again).
++        session = self.live_property_session or {}
++        if (self.color_grade_wheels_dock.isVisible()
++                or session.get("property_type") == "colorgrade_wheels"):
++            self.color_grade_wheels_panel.set_frame_number(self.clip_properties_model.frame_number)
+ 
+         for row in range(model.rowCount()):
+             label_item = model.item(row, 0)
+@@ -1488,12 +1493,29 @@ class PropertiesTableView(QTableView):
+         self.clip_properties_model.update_item(selection)
+         QTimer.singleShot(125, self._auto_connect_color_grade_wheels_dock)
+ 
+-    def select_frame(self, frame_number):
+-        """ Update the values of the selected clip, based on the current frame """
++    SELECT_FRAME_PLAYBACK_INTERVAL_MS = 100
+ 
+-        # Update item
++    def select_frame(self, frame_number):
++        """ Update the values of the selected clip, based on the current frame.
++
++        While playing, the panel follows the playhead about 10 times a second instead of on
++        every frame (the values can't be read that fast anyway); paused it updates at once.
++        update_frame() already refreshes the color grade editors through property_model_refreshed().
++        """
++        if self._is_playing():
++            self._pending_select_frame = frame_number
++            if not self._select_frame_timer.isActive():
++                self._select_frame_timer.start()
++            return
++        self._select_frame_timer.stop()
++        self._pending_select_frame = None
+         self.clip_properties_model.update_frame(frame_number)
+-        self._sync_color_grade_editors_to_current_frame()
++
++    def _flush_select_frame(self):
++        frame_number = self._pending_select_frame
++        self._pending_select_frame = None
++        if frame_number is not None:
++            self.clip_properties_model.update_frame(frame_number)
+ 
+     def filter_changed(self, value=None):
+         """ Filter the list of properties """
+@@ -2089,6 +2111,11 @@ class PropertiesTableView(QTableView):
+         self.live_property_cache_paused = False
+         self.live_property_playback_cache_state = None
+         self.color_grade_curve_dialogs = set()
++        self._pending_select_frame = None
++        self._select_frame_timer = QTimer(self)
++        self._select_frame_timer.setSingleShot(True)
++        self._select_frame_timer.setInterval(self.SELECT_FRAME_PLAYBACK_INTERVAL_MS)
++        self._select_frame_timer.timeout.connect(self._flush_select_frame)
+ 
+         # Context menu icons
+         self.bezier_icon = QIcon(QPixmap(os.path.join(info.IMAGES_PATH, "keyframe-%s.png" % openshot.BEZIER)))
+@@ -2175,6 +2202,8 @@ class PropertiesTableView(QTableView):
+ 
+     def _color_grade_wheels_visibility_changed(self, visible):
+         if visible:
++            # Frame changes are skipped while the dock is hidden; catch up now.
++            self.color_grade_wheels_panel.set_frame_number(self.clip_properties_model.frame_number)
+             if self.win.dockWidgetArea(self.color_grade_wheels_dock) == Qt.NoDockWidgetArea:
+                 self.win.addDocks([self.color_grade_wheels_dock], Qt.RightDockWidgetArea)
+                 # If scope docks are already at bottom-right, split so Wheels sits above them
+diff --git a/src/windows/views/timeline_backend/qwidget/base.py b/src/windows/views/timeline_backend/qwidget/base.py
+index 8091668..47fcf3c 100644
+--- a/src/windows/views/timeline_backend/qwidget/base.py
++++ b/src/windows/views/timeline_backend/qwidget/base.py
+@@ -26,6 +26,7 @@
+ """
+ 
+ import json
++import math
+ import os
+ import uuid
+ from functools import partial
+@@ -249,6 +250,11 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+         # Guard against re-entrant paintEvent calls
+         self._in_paint_event = False
+         self._repaint_after_paint = False
++        # Everything except the playhead, cache bar, markers and timecode is cached in a pixmap,
++        # so moving the playhead during playback doesn't repaint clips, tracks and thumbnails.
++        self._base_layer = None
++        self._base_layer_sig = None
++        self._base_layer_dirty = True
+ 
+         # Strong references to dynamically created state transitions
+         self._transitions = []
+@@ -1059,19 +1065,32 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+             self._apply_panel_drag_marker_override()
+             self._apply_keyframe_drag_panel_override()
+ 
+-            self.bg_painter.paint(painter, event.rect())
+-            self.track_painter.paint_background(painter)
+-            self.keyframe_panel_painter.paint(painter, mode="underlay")
+-            self.clip_painter.paint(painter)
+-            self.transition_painter.paint(painter)
+-            self._paint_drag_preview(painter)
+-            self.keyframe_painter.paint(painter)
+-            self.track_painter.paint_names(painter)
+-            self.keyframe_panel_painter.paint(painter, mode="overlay")
+-            self.hover_feedback.paint(painter)
+-            self.track_painter.paint_divider(painter)
+-            self.selection_painter.paint(painter)
+-            self.ruler_painter.paint(painter)
++            dpr = float(self.devicePixelRatioF() or 1.0)
++            signature = (self.width(), self.height(), dpr, self.hasFocus(), bool(self.isActiveWindow()))
++            cacheable = not getattr(self, "snapshot_mode", False)
++            if (cacheable and self._base_layer is not None and not self._base_layer_dirty
++                    and self._base_layer_sig == signature):
++                # Only the playhead moved: reuse the cached picture of everything else
++                painter.drawPixmap(0, 0, self._base_layer)
++                self.ruler_painter._last_playhead_label = self.ruler_painter._current_playhead_label()
++            elif cacheable and self.width() > 0 and self.height() > 0:
++                # Clear first: an update() requested while painting must make the next paint redo this
++                self._base_layer_dirty = False
++                layer = QPixmap(int(math.ceil(self.width() * dpr)), int(math.ceil(self.height() * dpr)))
++                layer.setDevicePixelRatio(dpr)
++                layer.fill(Qt.transparent)
++                layer_painter = QPainter(layer)
++                try:
++                    layer_painter.setRenderHints(painter.renderHints(), True)
++                    self._paint_static_layers(layer_painter, QRectF(self.rect()).toRect())
++                finally:
++                    layer_painter.end()
++                painter.drawPixmap(0, 0, layer)
++                self._base_layer = layer
++                self._base_layer_sig = signature
++            else:
++                self._paint_static_layers(painter, event.rect())
++
+             self.playback_cache_painter.paint(painter)
+             self.marker_painter.paint(painter)
+             self.playhead_painter.paint(painter)
+@@ -1086,6 +1105,35 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+                 self._repaint_after_paint = False
+                 QTimer.singleShot(0, self.update)
+ 
++    def _paint_static_layers(self, painter, rect):
++        """Everything that doesn't move with the playhead."""
++        self.bg_painter.paint(painter, rect)
++        self.track_painter.paint_background(painter)
++        self.keyframe_panel_painter.paint(painter, mode="underlay")
++        self.clip_painter.paint(painter)
++        self.transition_painter.paint(painter)
++        self._paint_drag_preview(painter)
++        self.keyframe_painter.paint(painter)
++        self.track_painter.paint_names(painter)
++        self.keyframe_panel_painter.paint(painter, mode="overlay")
++        self.hover_feedback.paint(painter)
++        self.track_painter.paint_divider(painter)
++        self.selection_painter.paint(painter)
++        self.ruler_painter.paint(painter)
++
++    def update(self, *args):
++        """Any ordinary repaint request also refreshes the cached static layer."""
++        self._base_layer_dirty = True
++        QWidget.update(self, *args)
++
++    def repaint(self, *args):
++        self._base_layer_dirty = True
++        QWidget.repaint(self, *args)
++
++    def update_playhead_only(self):
++        """Repaint for a playhead move: the cached static layer stays valid."""
++        QWidget.update(self)
++
+     def _paint_drag_preview(self, painter):
+         """Paint transient drag previews without inserting real timeline items."""
+         if not self._drag_preview_items:
+diff --git a/src/windows/views/timeline_backend/qwidget/playhead.py b/src/windows/views/timeline_backend/qwidget/playhead.py
+index cf28799..15c2259 100644
+--- a/src/windows/views/timeline_backend/qwidget/playhead.py
++++ b/src/windows/views/timeline_backend/qwidget/playhead.py
+@@ -99,8 +99,8 @@ class PlayheadMixin:
+             self._keyboard_playhead_cycle = None
+         self.current_frame = currentFrame
+ 
+-        # Schedule repaint
+-        self.update()
++        # Schedule repaint (only the playhead layer changed)
++        self.update_playhead_only()
+ 
+     def handle_play(self):
+         """Callback when play button is clicked"""
+-- 
+2.36.0.windows.1
+

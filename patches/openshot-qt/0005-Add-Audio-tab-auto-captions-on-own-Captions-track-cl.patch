@@ -1,0 +1,1143 @@
+From a884fd1f652499eba70257c2661a2f04c1e2681a Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Fri, 30 Oct 2026 16:21:59 +0000
+Subject: [PATCH 05/35] Add Audio tab (auto captions on own Captions track,
+ clean-up, beat-sync, silence cut, ducking) and save-timeline-as-template
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/classes/audio_tools.py      | 226 +++++++++++++
+ src/windows/audio_panel.py      | 580 ++++++++++++++++++++++++++++++++
+ src/windows/main_window.py      |  15 +-
+ src/windows/thumbnail_editor.py |   2 +-
+ src/windows/video_templates.py  | 198 ++++++++++-
+ 5 files changed, 1009 insertions(+), 12 deletions(-)
+ create mode 100644 src/classes/audio_tools.py
+ create mode 100644 src/windows/audio_panel.py
+
+diff --git a/src/classes/audio_tools.py b/src/classes/audio_tools.py
+new file mode 100644
+index 0000000..202c948
+--- /dev/null
++++ b/src/classes/audio_tools.py
+@@ -0,0 +1,226 @@
++"""
++ @file
++ @brief Audio helpers built on ffmpeg: clean-up, loudness, silence and beat detection, speech to text
++
++ Everything here works on a media file and a time range, runs ffmpeg as a separate process and needs no Qt,
++ so it can run in a background thread. Callers turn the results (new audio files, time ranges, beat times,
++ caption phrases) into timeline edits.
++"""
++
++import array
++import math
++import os
++import re
++import subprocess
++import tempfile
++
++from classes.fast_thumbs import find_ffmpeg
++from classes.logger import log
++
++NOISE_FILTER = "highpass=f=70,afftdn=nr=14:nf=-28,anlmdn=s=7:p=0.002:r=0.002"
++VOICE_FILTER = ("highpass=f=80,afftdn=nr=10:nf=-30,deesser=i=0.2,"
++                "acompressor=threshold=-21dB:ratio=3:attack=15:release=250:makeup=3,speechnorm=e=6:r=0.0005:l=1")
++LOUDNESS_FILTER = "loudnorm=I=-14:TP=-1.5:LRA=11"
++
++_SILENCE_START = re.compile(r"silence_start:\s*(-?[\d.]+)")
++_SILENCE_END = re.compile(r"silence_end:\s*(-?[\d.]+)")
++
++
++def available():
++    return bool(find_ffmpeg())
++
++
++def _run(args, timeout=1800):
++    flags = 0x08000000 if os.name == "nt" else 0
++    return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=flags)
++
++
++def _range_args(start, length):
++    args = []
++    if start and start > 0:
++        args += ["-ss", "%.3f" % start]
++    if length and length > 0:
++        args += ["-t", "%.3f" % length]
++    return args
++
++
++def filter_audio(source, output, audio_filter, start=0.0, length=0.0):
++    """Write the audio of `source` (a time range) through an ffmpeg audio filter to `output` (.wav / .m4a)."""
++    ffmpeg = find_ffmpeg()
++    if not ffmpeg:
++        return False
++    os.makedirs(os.path.dirname(output), exist_ok=True)
++    codec = ["-c:a", "aac", "-b:a", "192k"] if output.lower().endswith(".m4a") else ["-c:a", "pcm_s16le"]
++    args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + _range_args(start, length) + [
++        "-i", source, "-vn", "-af", audio_filter, "-ar", "48000"] + codec + [output]
++    result = _run(args)
++    if result.returncode != 0 or not os.path.isfile(output):
++        log.warning("Audio filter failed: %s", result.stderr.decode("utf-8", "replace")[-300:])
++        return False
++    return True
++
++
++def silences(source, start=0.0, length=0.0, noise_db=-35.0, min_length=0.4):
++    """[(start, end)] of the silent parts, in seconds from the start of the range."""
++    ffmpeg = find_ffmpeg()
++    if not ffmpeg:
++        return []
++    args = [ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-y"] + _range_args(start, length) + [
++        "-i", source, "-vn", "-af", "silencedetect=noise=%.0fdB:d=%.2f" % (noise_db, min_length), "-f", "null", "-"]
++    text = _run(args).stderr.decode("utf-8", "replace")
++    starts = [float(m.group(1)) for m in _SILENCE_START.finditer(text)]
++    ends = [float(m.group(1)) for m in _SILENCE_END.finditer(text)]
++    if len(starts) > len(ends):    # silent until the end of the range
++        ends.append(length if length > 0 else float("inf"))
++    return [(max(0.0, s), e) for s, e in zip(starts, ends)]
++
++
++def speech_ranges(source, total, start=0.0, noise_db=-35.0, min_silence=0.4):
++    """[(start, end)] of the parts with sound, from the silence list, for a range of `total` seconds."""
++    quiet = silences(source, start, total, noise_db, min_silence)
++    ranges, cursor = [], 0.0
++    for s, e in quiet:
++        if s - cursor > 0.05:
++            ranges.append((cursor, s))
++        cursor = max(cursor, e)
++    if total - cursor > 0.05:
++        ranges.append((cursor, total))
++    return ranges
++
++
++def detect_beats(source, start=0.0, length=0.0):
++    """(bpm, [beat times in seconds from the start of the range]) by onset energy and tempo autocorrelation.
++    Written without numpy: audio is decoded to 8 kHz mono and measured in short hops."""
++    ffmpeg = find_ffmpeg()
++    if not ffmpeg:
++        return 0.0, []
++    rate, hop = 8000, 256
++    args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"] + _range_args(start, length) + [
++        "-i", source, "-vn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"]
++    raw = _run(args).stdout
++    samples = array.array("h")
++    samples.frombytes(raw[:len(raw) - len(raw) % 2])
++    frames = len(samples) // hop
++    if frames < 64:
++        return 0.0, []
++    energy = [math.sqrt(sum(v * v for v in samples[i * hop:(i + 1) * hop]) / hop) for i in range(frames)]
++    # onset strength: rise of (log) energy, smoothed against a moving average
++    logs = [math.log1p(e) for e in energy]
++    onset = [max(0.0, logs[i] - logs[i - 1]) for i in range(1, frames)]
++    onset.insert(0, 0.0)
++    window = 16
++    flux = []
++    for i, value in enumerate(onset):
++        lo, hi = max(0, i - window), min(frames, i + window + 1)
++        flux.append(max(0.0, value - sum(onset[lo:hi]) / (hi - lo)))
++    frame_rate = rate / hop
++    low, high = int(frame_rate * 60 / 180), int(frame_rate * 60 / 70)    # 70-180 bpm
++    best_lag, best_score = low, -1.0
++    for lag in range(low, high + 1):
++        score = sum(flux[i] * flux[i + lag] for i in range(0, frames - lag)) / (frames - lag)
++        if score > best_score:
++            best_lag, best_score = lag, score
++    period = best_lag
++    # beat phase: the offset whose grid collects the most onset strength
++    best_phase, best_total = 0, -1.0
++    for phase in range(period):
++        total = sum(flux[i] for i in range(phase, frames, period))
++        if total > best_total:
++            best_phase, best_total = phase, total
++    beats = [(best_phase + k * period) / frame_rate for k in range(int((frames - best_phase) / period) + 1)]
++    return 60.0 * frame_rate / period, [b for b in beats if b < frames / frame_rate]
++
++
++MODEL_FOLDER = os.path.join(os.path.expanduser("~"), ".openshot_qt", "models")
++
++
++def whisper_models():
++    """Speech model files (ggml-*.bin) that are available."""
++    try:
++        return sorted(n for n in os.listdir(MODEL_FOLDER) if n.startswith("ggml-") and n.endswith(".bin"))
++    except OSError:
++        return []
++
++
++def _srt_time(text):
++    h, m, rest = text.split(":")
++    s, ms = rest.replace(",", ".").split(".")
++    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms.ljust(3, "0")[:3]) / 1000.0
++
++
++def parse_srt(text):
++    """[(start, end, text)] from SRT text."""
++    cues = []
++    for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n").strip()):
++        lines = [l for l in block.split("\n") if l.strip()]
++        for i, line in enumerate(lines):
++            if "-->" in line:
++                try:
++                    a, b = [part.strip() for part in line.split("-->")]
++                    words = " ".join(lines[i + 1:]).strip()
++                    if words:
++                        cues.append((_srt_time(a), _srt_time(b), words))
++                except ValueError:
++                    pass
++                break
++    return cues
++
++
++def transcribe(source, model="ggml-base.bin", language="auto", start=0.0, length=0.0):
++    """[(start, end, text)] spoken in a time range of `source` (times from the start of the range), by the
++    whisper filter of ffmpeg. Returns None when ffmpeg or the speech model is missing."""
++    ffmpeg = find_ffmpeg()
++    model_path = os.path.join(MODEL_FOLDER, model)
++    if not ffmpeg or not os.path.isfile(model_path):
++        return None
++    work = tempfile.mkdtemp(prefix="openshot-caption-")
++    try:
++        # Filter options use ":" as a separator, so the drive letter is escaped and the output name kept relative
++        destination = os.path.join(work, "out.srt")
++        flags = 0x08000000 if os.name == "nt" else 0
++        escaped_model = model_path.replace(chr(92), "/").replace(":", chr(92) + ":")
++        arg_filter = "whisper=model='%s':language=%s:queue=10:destination=out.srt:format=srt" % (escaped_model, language)
++        args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + _range_args(start, length) + [
++            "-i", source, "-vn", "-ac", "1", "-ar", "16000", "-af", arg_filter, "-f", "null", "-"]
++        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=3600,
++                                cwd=work, creationflags=flags)
++        if not os.path.isfile(destination):
++            log.warning("Captions failed: %s", result.stderr.decode("utf-8", "replace")[-400:])
++            return None
++        with open(destination, encoding="utf-8", errors="replace") as handle:
++            return parse_srt(handle.read())
++    finally:
++        for name in os.listdir(work):
++            try:
++                os.remove(os.path.join(work, name))
++            except OSError:
++                pass
++        try:
++            os.rmdir(work)
++        except OSError:
++            pass
++
++
++def split_caption(cue, max_words=5, max_chars=34):
++    """Break one cue into shorter on-screen phrases, sharing its time by word count: [(start, end, text)]."""
++    start, end, text = cue
++    words = text.split()
++    groups, current = [], []
++    for word in words:
++        if current and (len(current) >= max_words or len(" ".join(current + [word])) > max_chars):
++            groups.append(current)
++            current = []
++        current.append(word)
++    if current:
++        groups.append(current)
++    if len(groups) > 1 and len(groups[-1]) == 1:    # no one-word leftover line
++        leftover = groups.pop()
++        groups[-1] = groups[-1] + leftover
++    if len(groups) <= 1:
++        return [(start, end, text.strip())]
++    total, spent, out = len(words), 0, []
++    for group in groups:
++        a = start + (end - start) * spent / total
++        spent += len(group)
++        out.append((a, start + (end - start) * spent / total, " ".join(group)))
++    return out
+diff --git a/src/windows/audio_panel.py b/src/windows/audio_panel.py
+new file mode 100644
+index 0000000..aef6ada
+--- /dev/null
++++ b/src/windows/audio_panel.py
+@@ -0,0 +1,580 @@
++"""
++ @file
++ @brief "Audio" tab of the video side panel: auto captions, audio clean-up, silence cutting, beat-sync, ducking
++
++ Every tool works on the clips of one timeline track (chosen in the "Source track" list) or on the clips
++ selected on the timeline. Slow work (speech to text, filtering, beat detection) runs in a background
++ thread; the timeline edits are made on the UI thread afterwards, each as one undo step.
++
++ Captions are native text clips on their own "Captions" track, so they stay editable like any other text.
++"""
++
++import copy
++import os
++import threading
++import uuid
++
++import openshot
++from qt_api import QtCore, QtGui, QtWidgets, QPointF, pyqtSignal
++
++from classes import audio_tools, info
++from classes.app import get_app
++from classes.direct_text import default_text, new_text_clip, save_text_asset
++from classes.logger import log
++from classes.query import Clip, File, Marker, Track
++from windows.thumbnail_editor import TEXT_PRESETS, TemplateStore, load_brand_fonts
++
++Qt = QtCore.Qt
++CAPTIONS_LABEL = "Captions"
++CLEANED_LABEL = "Cleaned audio"
++LANGUAGES = [("Auto-detect", "auto"), ("English", "en"), ("French", "fr"), ("Spanish", "es"), ("Portuguese", "pt"),
++             ("German", "de"), ("Italian", "it"), ("Arabic", "ar"), ("Swahili", "sw"), ("Yoruba", "yo"), ("Hausa", "ha")]
++
++
++def native_caption_style(preset_style, width, height, words=""):
++    """A native text-clip style (see classes/direct_text.py) from one of our text styles."""
++    scale = min(width, height) / 1080.0
++    style = default_text(width, height)
++    style.update(
++        text=words or "Caption", font_family=preset_style.get("family") or style["font_family"],
++        font_bold=bool(preset_style.get("bold")), font_italic=bool(preset_style.get("italic")),
++        font_size=max(16, round(min(width, height) * 0.07)), alignment="center", color=preset_style.get("color", "#ffffff"),
++        stroke_width=min(12, round(preset_style.get("outline_width", 0) * scale * 0.6)),
++        stroke=preset_style.get("outline_color", "#000000"),
++        background=preset_style.get("box_color", "#00000000") if preset_style.get("box") else "#00000000",
++        background_padding=12, background_corner=round(preset_style.get("box_radius", 0) * scale),
++        width=round(width * 0.86), height=max(64, round(height / 8)))
++    return style
++
++
++def clip_path(data):
++    file = File.get(id=data.get("file_id"))
++    return file.absolute_path() if file and not (file.data.get("direct_text") or file.data.get("type") == "QtTextReader") else None
++
++
++def clip_has_audio(data):
++    reader = data.get("reader") or {}
++    return bool(reader.get("has_audio")) and not data.get("direct_text")
++
++
++def track_number_label(layer):
++    numbers = sorted(t.data["number"] for t in Track.filter())
++    if layer in numbers:
++        track = Track.get(number=layer)
++        label = (track.data.get("label") if track else "") or ""
++        return "%s (Track %d)" % (label, numbers.index(layer) + 1) if label else "Track %d" % (numbers.index(layer) + 1)
++    return "Track"
++
++
++class _Job(QtCore.QObject):
++    done = pyqtSignal(object, object)
++
++
++class AudioPanel(QtWidgets.QWidget):
++    def __init__(self, window, parent=None):
++        super().__init__(parent)
++        load_brand_fonts()
++        self.window = window
++        self.templates = TemplateStore()
++        self._jobs = set()
++        outer = QtWidgets.QVBoxLayout(self)
++        outer.setContentsMargins(6, 6, 6, 6)
++        form = QtWidgets.QFormLayout()
++        self.source = QtWidgets.QComboBox()
++        self.source.setToolTip("The audio the tools below work on: all clips of one track, or the clips selected on the timeline")
++        refresh = QtWidgets.QPushButton("Refresh")
++        refresh.clicked.connect(self.refresh_sources)
++        row = QtWidgets.QHBoxLayout()
++        row.addWidget(self.source, 1)
++        row.addWidget(refresh)
++        form.addRow("Source track", row)
++        outer.addLayout(form)
++        self.status = QtWidgets.QLabel("")
++        self.status.setWordWrap(True)
++        self.tabs = QtWidgets.QTabWidget()
++        outer.addWidget(self.tabs, 1)
++        outer.addWidget(self.status)
++        self.tabs.addTab(self._captions_page(), "Captions")
++        self.tabs.addTab(self._clean_page(), "Clean-up")
++        self.tabs.addTab(self._rhythm_page(), "Beat && silence")
++
++    # ---------------------------------------------------------------- pages
++    def _captions_page(self):
++        page = QtWidgets.QWidget()
++        form = QtWidgets.QFormLayout(page)
++        self.model_combo = QtWidgets.QComboBox()
++        self.language_combo = QtWidgets.QComboBox()
++        for name, code in LANGUAGES:
++            self.language_combo.addItem(name, code)
++        self.style_combo = QtWidgets.QComboBox()
++        self.words_spin = QtWidgets.QSpinBox()
++        self.words_spin.setRange(1, 12)
++        self.words_spin.setValue(5)
++        self.words_spin.setToolTip("Most words shown at once")
++        self.replace_check = QtWidgets.QCheckBox("Replace the captions already on the Captions track")
++        self.replace_check.setChecked(True)
++        create = QtWidgets.QPushButton("Create captions from the source track")
++        create.clicked.connect(self.create_captions)
++        restyle = QtWidgets.QPushButton("Apply this style to all captions")
++        restyle.clicked.connect(self.restyle_captions)
++        note = QtWidgets.QLabel("Captions are text clips on their own Captions track. Edit the words and style of each one like any text.")
++        note.setWordWrap(True)
++        form.addRow("Speech model", self.model_combo)
++        form.addRow("Language", self.language_combo)
++        form.addRow("Caption style", self.style_combo)
++        form.addRow("Words per line", self.words_spin)
++        form.addRow(self.replace_check)
++        form.addRow(create)
++        form.addRow(restyle)
++        form.addRow(note)
++        return page
++
++    def _clean_page(self):
++        page = QtWidgets.QWidget()
++        col = QtWidgets.QVBoxLayout(page)
++        info_label = QtWidgets.QLabel("Makes a cleaned copy of the source audio on a Cleaned audio track.")
++        info_label.setWordWrap(True)
++        col.addWidget(info_label)
++        self.mute_check = QtWidgets.QCheckBox("Mute the original clips")
++        self.mute_check.setChecked(True)
++        col.addWidget(self.mute_check)
++        for text, tip, flt in (("Remove noise", "Hiss, hum and room noise", audio_tools.NOISE_FILTER),
++                               ("Clean up voice", "Less noise and harshness, evener volume", audio_tools.VOICE_FILTER),
++                               ("Match loudness (-14 LUFS)", "The level TikTok, Instagram and YouTube aim for", audio_tools.LOUDNESS_FILTER)):
++            button = QtWidgets.QPushButton(text)
++            button.setToolTip(tip)
++            button.clicked.connect(lambda _=False, f=flt, t=text: self.clean_audio(f, t))
++            col.addWidget(button)
++        duck_box = QtWidgets.QGroupBox("Lower music when someone speaks")
++        duck = QtWidgets.QFormLayout(duck_box)
++        self.music_combo = QtWidgets.QComboBox()
++        self.duck_spin = QtWidgets.QSpinBox()
++        self.duck_spin.setRange(0, 100)
++        self.duck_spin.setValue(25)
++        self.duck_spin.setSuffix(" % volume")
++        go = QtWidgets.QPushButton("Duck the music track (source track = voice)")
++        go.clicked.connect(self.duck_music)
++        duck.addRow("Music track", self.music_combo)
++        duck.addRow("Lowered to", self.duck_spin)
++        duck.addRow(go)
++        col.addWidget(duck_box)
++        col.addStretch(1)
++        return page
++
++    def _rhythm_page(self):
++        page = QtWidgets.QWidget()
++        col = QtWidgets.QVBoxLayout(page)
++        beat_box = QtWidgets.QGroupBox("Beat-sync (source track = the music)")
++        beat = QtWidgets.QFormLayout(beat_box)
++        self.beats_spin = QtWidgets.QSpinBox()
++        self.beats_spin.setRange(1, 16)
++        self.beats_spin.setValue(2)
++        self.beats_spin.setSuffix(" beats per cut")
++        markers = QtWidgets.QPushButton("Add beat markers")
++        markers.clicked.connect(self.add_beat_markers)
++        cut = QtWidgets.QPushButton("Cut the selected clips to the beat")
++        cut.setToolTip("Select the video clips on the timeline first. They are re-timed one after another on the beat.")
++        cut.clicked.connect(self.cut_to_beat)
++        beat.addRow(self.beats_spin)
++        beat.addRow(markers)
++        beat.addRow(cut)
++        col.addWidget(beat_box)
++        silence_box = QtWidgets.QGroupBox("Silence")
++        silence = QtWidgets.QFormLayout(silence_box)
++        self.silence_db = QtWidgets.QSpinBox()
++        self.silence_db.setRange(-80, -10)
++        self.silence_db.setValue(-35)
++        self.silence_db.setSuffix(" dB")
++        self.silence_len = QtWidgets.QDoubleSpinBox()
++        self.silence_len.setRange(0.1, 5.0)
++        self.silence_len.setSingleStep(0.1)
++        self.silence_len.setValue(0.4)
++        self.silence_len.setSuffix(" s")
++        cut_silence = QtWidgets.QPushButton("Cut the silences out of the source clips")
++        cut_silence.clicked.connect(self.cut_silences)
++        silence.addRow("Quieter than", self.silence_db)
++        silence.addRow("Longer than", self.silence_len)
++        silence.addRow(cut_silence)
++        col.addWidget(silence_box)
++        col.addStretch(1)
++        return page
++
++    def showEvent(self, event):
++        super().showEvent(event)
++        self.refresh_sources()
++        self.models()
++        self.styles()
++
++    # ---------------------------------------------------------------- sources
++    def refresh_sources(self):
++        groups = {}
++        for clip in Clip.filter():
++            if clip_has_audio(clip.data):
++                groups.setdefault(clip.data["layer"], []).append(clip.data["id"])
++        selected = [c for c in self.window.selected_ids("clip") if Clip.get(id=c) and clip_has_audio(Clip.get(id=c).data)]
++        for combo in (self.source, self.music_combo):
++            current = combo.currentData()
++            combo.clear()
++            if combo is self.source and selected:
++                combo.addItem("Selected clips (%d)" % len(selected), ("selected", selected))
++            for layer in sorted(groups, reverse=True):
++                combo.addItem("%s - %d clip(s)" % (track_number_label(layer), len(groups[layer])), ("track", groups[layer]))
++            if current is not None:
++                index = combo.findData(current)
++                if index >= 0:
++                    combo.setCurrentIndex(index)
++
++    def models(self):
++        current = self.model_combo.currentText()
++        self.model_combo.clear()
++        models = audio_tools.whisper_models()
++        self.model_combo.addItems(models or ["(no speech model found)"])
++        if current in models:
++            self.model_combo.setCurrentText(current)
++
++    def styles(self):
++        if self.style_combo.count():
++            return
++        for p in TEXT_PRESETS:
++            self.style_combo.addItem(p["name"], p["id"])
++        for e in self.templates.entries("text"):
++            self.style_combo.addItem(e["name"] + " *", e["id"])
++        self.style_combo.setCurrentIndex(max(0, self.style_combo.findData("builtin:tt-classic")))
++
++    def source_clips(self):
++        """Clip data dicts of the chosen source, in timeline order."""
++        entry = self.source.currentData()
++        if not entry:
++            self.say("There is no clip with audio to use. Add clips to the timeline first.")
++            return []
++        clips = [Clip.get(id=cid) for cid in entry[1]]
++        data = [c.data for c in clips if c]
++        return sorted(data, key=lambda d: d["position"])
++
++    def say(self, text):
++        self.status.setText(text)
++        self.window.statusBar.showMessage(text, 6000)
++
++    # ---------------------------------------------------------------- background work
++    def run(self, label, work, then):
++        self.say(label)
++        job = _Job()
++        self._jobs.add(job)
++
++        def finish(result, error):
++            self._jobs.discard(job)
++            if error is not None:
++                log.warning("Audio job failed: %s", error, exc_info=error)
++                self.say("Failed: %s" % error)
++            else:
++                then(result)
++
++        job.done.connect(finish)
++
++        def target():
++            try:
++                result, error = work(), None
++            except Exception as ex:    # pylint: disable=broad-except
++                result, error = None, ex
++            job.done.emit(result, error)
++
++        threading.Thread(target=target, daemon=True, name="audio-job").start()
++
++    class _Transaction:
++        def __init__(self):
++            self.updates = get_app().updates
++
++        def __enter__(self):
++            self.previous = self.updates.transaction_id
++            self.updates.transaction_id = str(uuid.uuid4())
++
++        def __exit__(self, *exc):
++            self.updates.transaction_id = self.previous
++
++    # ---------------------------------------------------------------- tracks
++    def ensure_track(self, label):
++        """The number of the track with this label, creating a new top track for it when needed."""
++        for track in Track.filter():
++            if track.data.get("label") == label:
++                return track.data["number"]
++        number = max([t.data["number"] for t in Track.filter()] + [0]) + 1000000
++        track = Track()
++        track.data = {"number": number, "y": 0, "label": label, "lock": False}
++        track.save()
++        return number
++
++    # ---------------------------------------------------------------- captions
++    def create_captions(self):
++        clips = self.source_clips()
++        model = self.model_combo.currentText()
++        if not clips:
++            return
++        if model not in audio_tools.whisper_models():
++            self.say("No speech model found in %s." % audio_tools.MODEL_FOLDER)
++            return
++        language = self.language_combo.currentData()
++        jobs = [(clip_path(d), float(d["start"]), float(d["end"]) - float(d["start"]), float(d["position"])) for d in clips]
++        jobs = [j for j in jobs if j[0]]
++
++        def work():
++            phrases = []
++            for path, start, length, position in jobs:
++                cues = audio_tools.transcribe(path, model, language, start, length)
++                if cues is None:
++                    raise RuntimeError("the speech filter could not run (see the log)")
++                for cue in cues:
++                    for a, b, text in audio_tools.split_caption(cue, self.words_spin.value()):
++                        a, b = max(0.0, a), min(length, b)
++                        if b - a > 0.05:
++                            phrases.append((position + a, position + b, text))
++            return phrases
++
++        self.run("Listening to %d clip(s)... this takes a little under half the audio length." % len(jobs), work, self.add_caption_clips)
++
++    def selected_style(self):
++        tid = self.style_combo.currentData()
++        for p in TEXT_PRESETS:
++            if p["id"] == tid:
++                return p["style"]
++        entry = self.templates.get("text", tid)
++        return entry["style"] if entry else TEXT_PRESETS[0]["style"]
++
++    def add_caption_clips(self, phrases):
++        if not phrases:
++            self.say("No speech was found in that audio.")
++            return
++        project = get_app().project
++        width, height = int(project.get("width")), int(project.get("height"))
++        layer = self.ensure_track(CAPTIONS_LABEL)
++        preset = self.selected_style()
++        with self._Transaction():
++            if self.replace_check.isChecked():
++                for clip in Clip.filter(layer=layer):
++                    clip.delete()
++            for start, end, text in sorted(phrases):
++                style = native_caption_style(preset, width, height, text)
++                data = new_text_clip(style, info.TITLE_PATH, start, layer, end - start)
++                data["id"] = project.generate_id()
++                data["caption"] = True
++                data["gravity"] = openshot.GRAVITY_BOTTOM
++                data["location_y"]["Points"][0]["co"]["Y"] = -0.28
++                asset = save_text_asset(data["direct_text"])
++                data["file_id"] = asset.id
++                data["reader"] = copy.deepcopy(asset.data)
++                self.window.timeline.update_clip_data(data, only_basic_props=False, ignore_reader=False)
++        self.window.timeline.geometry.mark_dirty()
++        self.window.timeline.update()
++        self.say("Added %d captions on the Captions track." % len(phrases))
++
++    def restyle_captions(self):
++        layer = next((t.data["number"] for t in Track.filter() if t.data.get("label") == CAPTIONS_LABEL), None)
++        clips = Clip.filter(layer=layer) if layer is not None else []
++        if not clips:
++            self.say("There are no captions yet.")
++            return
++        project = get_app().project
++        width, height = int(project.get("width")), int(project.get("height"))
++        preset = self.selected_style()
++        with self._Transaction():
++            for clip in clips:
++                asset = File.get(id=clip.data.get("file_id"))
++                if asset is None or not asset.data.get("direct_text"):
++                    continue
++                style = copy.deepcopy(asset.data["direct_text"])
++                new = native_caption_style(preset, width, height, style.get("text", ""))
++                for key in ("font_family", "font_bold", "font_italic", "color", "stroke_width", "stroke", "background",
++                            "background_corner", "font_size"):
++                    style[key] = new[key]
++                save_text_asset(style, asset.id)
++        self.say("Restyled %d captions." % len(clips))
++
++    # ---------------------------------------------------------------- clean-up
++    def clean_audio(self, audio_filter, label):
++        clips = self.source_clips()
++        jobs = [(d["id"], clip_path(d), float(d["start"]), float(d["end"]) - float(d["start"]), float(d["position"])) for d in clips]
++        jobs = [j for j in jobs if j[1]]
++        if not jobs:
++            return
++        folder = os.path.join(info.USER_PATH, "audio_edits")
++
++        def work():
++            made = []
++            for cid, path, start, length, position in jobs:
++                out = os.path.join(folder, "clean-%s.wav" % uuid.uuid4().hex[:8])
++                if audio_tools.filter_audio(path, out, audio_filter, start, length):
++                    made.append((cid, out, position, length))
++            return made
++
++        self.run("%s: processing %d clip(s)..." % (label, len(jobs)), work, self.place_cleaned)
++
++    def place_cleaned(self, made):
++        if not made:
++            self.say("The audio could not be processed.")
++            return
++        layer = self.ensure_track(CLEANED_LABEL)
++        with self._Transaction():
++            for cid, path, position, length in made:
++                self.window.files_model.add_files([path], quiet=True, prevent_image_seq=True, prevent_recent_folder=True)
++                from windows.video_templates import find_file_for_path
++                file = find_file_for_path(path)
++                if file is None:
++                    continue
++                self.window.timeline.item_ids = []
++                self.window.timeline.addClip(file.id, QPointF(position, 0), layer, call_manual_move=False)
++                if self.mute_check.isChecked():
++                    original = Clip.get(id=cid)
++                    if original:
++                        original.data["volume"] = {"Points": [{"co": {"X": 1, "Y": 0.0}, "interpolation": 1}]}
++                        original.save()
++        self.window.timeline.geometry.mark_dirty()
++        self.window.timeline.update()
++        self.say("Done. %d cleaned clip(s) are on the Cleaned audio track." % len(made))
++
++    def duck_music(self):
++        voice = self.source_clips()
++        entry = self.music_combo.currentData()
++        if not voice or not entry:
++            self.say("Choose the voice track as the source and a music track.")
++            return
++        fps = get_app().project.get("fps")
++        fps_value = float(fps["num"]) / float(fps["den"])
++        jobs = [(clip_path(d), float(d["start"]), float(d["end"]) - float(d["start"]), float(d["position"])) for d in voice]
++        jobs = [j for j in jobs if j[0]]
++        low = self.duck_spin.value() / 100.0
++        db, length = self.silence_db.value(), self.silence_len.value()
++
++        def work():
++            spans = []
++            for path, start, total, position in jobs:
++                spans += [(position + a, position + b) for a, b in audio_tools.speech_ranges(path, total, start, db, length)]
++            return spans
++
++        def then(spans):
++            ramp = 0.2
++            with self._Transaction():
++                for cid in entry[1]:
++                    clip = Clip.get(id=cid)
++                    if not clip:
++                        continue
++                    pos, begin = float(clip.data["position"]), float(clip.data["start"])
++                    end_t = pos + float(clip.data["end"]) - begin
++                    points = [(1, 1.0)]
++                    for a, b in spans:
++                        if b < pos or a > end_t:
++                            continue
++                        a, b = max(a, pos) - pos, min(b, end_t) - pos
++                        points += [(max(1, round((a - ramp) * fps_value) + 1), 1.0), (round(a * fps_value) + 1, low),
++                                   (round(b * fps_value) + 1, low), (round((b + ramp) * fps_value) + 1, 1.0)]
++                    ordered, last = [], 0
++                    for frame, value in sorted(points):
++                        if frame > last:
++                            ordered.append({"co": {"X": frame, "Y": value}, "interpolation": 1})
++                            last = frame
++                    clip.data["volume"] = {"Points": ordered}
++                    clip.save()
++            self.say("Music lowered under %d spoken part(s)." % len(spans))
++
++        self.run("Finding where the voice speaks...", work, then)
++
++    # ---------------------------------------------------------------- beat and silence
++    def add_beat_markers(self):
++        clips = self.source_clips()
++        if not clips:
++            return
++
++        def work():
++            found = []
++            for d in clips:
++                path = clip_path(d)
++                if path:
++                    bpm, beats = audio_tools.detect_beats(path, float(d["start"]), float(d["end"]) - float(d["start"]))
++                    found.append((bpm, [float(d["position"]) + b for b in beats]))
++            return found
++
++        def then(found):
++            count = 0
++            with self._Transaction():
++                for _bpm, beats in found:
++                    for position in beats:
++                        marker = Marker()
++                        marker.data = {"position": position, "icon": "blue.png", "vector": "blue"}
++                        marker.save()
++                        count += 1
++            self.say("Added %d beat markers (about %.0f beats per minute)." % (count, found[0][0] if found else 0))
++
++        self.run("Listening for the beat...", work, then)
++
++    def cut_to_beat(self):
++        music = self.source_clips()
++        targets = [Clip.get(id=c) for c in self.window.selected_ids("clip")]
++        targets = sorted((c for c in targets if c and c.data.get("layer") not in {m["layer"] for m in music}),
++                         key=lambda c: c.data["position"])
++        if not music or not targets:
++            self.say("Choose the music as the source track and select the video clips to cut on the timeline.")
++            return
++        d = music[0]
++        path = clip_path(d)
++        per_cut = self.beats_spin.value()
++
++        def work():
++            return audio_tools.detect_beats(path, float(d["start"]), float(d["end"]) - float(d["start"]))
++
++        def then(result):
++            bpm, beats = result
++            beats = [float(d["position"]) + b for b in beats]
++            first = next((i for i, b in enumerate(beats) if b >= targets[0].data["position"] - 0.001), 0)
++            used = 0
++            with self._Transaction():
++                for n, clip in enumerate(targets):
++                    a, b = first + n * per_cut, first + (n + 1) * per_cut
++                    if b >= len(beats):
++                        break
++                    length = beats[b] - beats[a]
++                    start = float(clip.data["start"])
++                    available = float(clip.data.get("duration", clip.data["end"])) - start
++                    clip.data["position"] = beats[a]
++                    clip.data["end"] = start + min(length, available if available > 0 else length)
++                    clip.save()
++                    used += 1
++            self.window.timeline.geometry.mark_dirty()
++            self.window.timeline.update()
++            self.say("Cut %d clip(s) to %d-beat pieces (about %.0f bpm)." % (used, per_cut, bpm))
++
++        self.run("Listening for the beat...", work, then)
++
++    def cut_silences(self):
++        clips = self.source_clips()
++        if not clips:
++            return
++        db, length = self.silence_db.value(), self.silence_len.value()
++        jobs = [(d, clip_path(d)) for d in clips if clip_path(d)]
++
++        def work():
++            return [(d, audio_tools.speech_ranges(path, float(d["end"]) - float(d["start"]), float(d["start"]), db, length))
++                    for d, path in jobs]
++
++        def then(results):
++            removed = 0.0
++            with self._Transaction():
++                for d, ranges in results:
++                    if not ranges:
++                        continue
++                    original = Clip.get(id=d["id"])
++                    base_start, cursor = float(d["start"]), float(d["position"])
++                    total = float(d["end"]) - base_start
++                    removed += total - sum(b - a for a, b in ranges)
++                    for index, (a, b) in enumerate(ranges):
++                        if index == 0:
++                            clip = original
++                        else:
++                            clip = Clip()
++                            clip.data = copy.deepcopy(original.data)
++                            clip.data.pop("id", None)
++                        clip.data["start"], clip.data["end"], clip.data["position"] = base_start + a, base_start + b, cursor
++                        clip.save()
++                        cursor += b - a
++            self.window.timeline.geometry.mark_dirty()
++            self.window.timeline.update()
++            self.say("Removed %.1f s of silence." % removed)
++
++        self.run("Finding the silences...", work, then)
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index 8dadb6c..a3f67aa 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -3694,7 +3694,18 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+     def _studio_tab_docks(self):
+         """Docks that share the tabbed side panel, in tab order."""
+         return [self.dockFiles, self.dockEffects, self.dockTransitions, self.dockEmojis,
+-                self._ensure_templates_dock()]
++                self._ensure_templates_dock(), self._ensure_audio_dock()]
++
++    def _ensure_audio_dock(self):
++        """The "Audio" tab (captions, clean-up, beat-sync, silence), created the first time it is needed."""
++        dock = getattr(self, "dockAudioTools", None)
++        if dock is None:
++            from windows.audio_panel import AudioPanel
++            dock = QDockWidget(get_app()._tr("Audio"), self)
++            dock.setObjectName("dockAudioTools")
++            dock.setWidget(AudioPanel(self, dock))
++            self.dockAudioTools = dock
++        return dock
+ 
+     def _ensure_templates_dock(self):
+         """The "Templates" tab (title styles for the timeline), created the first time it is needed."""
+@@ -3726,7 +3737,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         file = find_file_for_path(path)
+         layers = self.top_unlocked_layers(1)
+         if file is None or not layers:
+-            self.statusBar().showMessage(app._tr("Could not add the title to the timeline."), 4000)
++            self.statusBar.showMessage(app._tr("Could not add the title to the timeline."), 4000)
+             return None
+         timeline = self.timeline
+         fps = app.project.get("fps")
+diff --git a/src/windows/thumbnail_editor.py b/src/windows/thumbnail_editor.py
+index d1c8a5e..443a6f9 100644
+--- a/src/windows/thumbnail_editor.py
++++ b/src/windows/thumbnail_editor.py
+@@ -155,7 +155,7 @@ class TemplateStore:
+             from classes import info
+             path = os.path.join(info.USER_PATH, "thumbnail_templates.json")
+         self.path = path
+-        self.data = {"canvas": [], "text": [], "recent_text": []}
++        self.data = {"canvas": [], "text": [], "recent_text": [], "video": []}
+         self.load()
+ 
+     def load(self):
+diff --git a/src/windows/video_templates.py b/src/windows/video_templates.py
+index 298c6f6..4c1b186 100644
+--- a/src/windows/video_templates.py
++++ b/src/windows/video_templates.py
+@@ -7,6 +7,7 @@
+  into the project and puts it on the timeline at the playhead, ready to move and resize in the preview.
+ """
+ 
++import copy
+ import os
+ import re
+ import uuid
+@@ -154,6 +155,129 @@ def apply_video_template(window, template, files, title_text, position=None):
+     return len(created)
+ 
+ 
++# ---- Templates made from the user's own timelines
++MOTION_KEYS = ("alpha", "scale_x", "scale_y", "location_x", "location_y", "rotation", "shear_x", "shear_y",
++               "volume", "scale", "gravity")
++
++
++def _is_text(data):
++    return bool(data.get("direct_text"))
++
++
++def save_timeline_template(window, name, clip_ids=None):
++    """Store the timing, motion and text of the timeline's clips (the selected ones, if any are given) as a
++    template. Media clips become slots that other media is poured into; text clips stay editable text."""
++    from classes.query import Clip
++    clips = [Clip.get(id=c) for c in clip_ids] if clip_ids else Clip.filter()
++    clips = [c for c in clips if c and not c.data.get("caption")]
++    if not clips:
++        return None
++    t0 = min(float(c.data["position"]) for c in clips)
++    ranks = {layer: n for n, layer in enumerate(sorted({c.data["layer"] for c in clips}))}
++    items, total = [], 0.0
++    for clip in sorted(clips, key=lambda c: (c.data["position"], c.data["layer"])):
++        data = clip.data
++        length = float(data["end"]) - float(data["start"])
++        item = {"offset": float(data["position"]) - t0, "length": length, "rank": ranks[data["layer"]],
++                "props": {k: copy.deepcopy(data[k]) for k in MOTION_KEYS if k in data}}
++        if _is_text(data):
++            item.update(kind="text", style=copy.deepcopy(data["direct_text"]))
++        else:
++            reader = data.get("reader") or {}
++            item.update(kind="media", audio_only=bool(reader.get("has_audio")) and not reader.get("has_video", True),
++                        still=reader.get("media_type") == "image")
++        items.append(item)
++        total = max(total, item["offset"] + length)
++    return {"name": name, "items": items, "length": total, "ranks": len(ranks)}
++
++
++def user_template_icon(entry, size=QtCore.QSize(100, 54)):
++    pixmap = QtGui.QPixmap(size)
++    pixmap.fill(QtGui.QColor("#262a33"))
++    painter = QtGui.QPainter(pixmap)
++    painter.setPen(QtCore.Qt.NoPen)
++    total = max(entry.get("length", 1.0), 0.1)
++    ranks = max(entry.get("ranks", 1), 1)
++    band = (size.height() - 12) / ranks
++    for item in entry["items"]:
++        painter.setBrush(QtGui.QColor("#ffffff" if item["kind"] == "text" else ("#29a19c", "#f8973a")[item["rank"] % 2]))
++        x = 4 + (size.width() - 8) * item["offset"] / total
++        w = max(2.0, (size.width() - 8) * item["length"] / total - 1)
++        painter.drawRect(QtCore.QRectF(x, 6 + (ranks - 1 - item["rank"]) * band, w, max(3.0, band - 2)))
++    painter.end()
++    return pixmap
++
++
++def _layers_for(window, count):
++    """`count` timeline tracks, lowest first: the top unlocked ones, plus new tracks if the timeline has too few."""
++    from classes.query import Track
++    layers = sorted(window.top_unlocked_layers(count))
++    while len(layers) < count:
++        number = max([t.data["number"] for t in Track.filter()] + [0]) + 1000000
++        track = Track()
++        track.data = {"number": number, "y": 0, "label": "", "lock": False}
++        track.save()
++        layers.append(number)
++    return layers
++
++
++def apply_user_template(window, entry, files, position=None):
++    """Recreate a saved timeline: media slots filled with `files` in order (cycled), text clips as editable text."""
++    import copy as _copy
++    from qt_api import QPointF
++    from classes.query import Clip
++    from classes.direct_text import new_text_clip, save_text_asset
++    app = get_app()
++    project = app.project
++    fps_info = project.get("fps")
++    fps = float(fps_info["num"]) / float(fps_info["den"])
++    if position is None:
++        position = max(0, window.preview_thread.current_frame - 1) / fps
++    layers = _layers_for(window, max(entry.get("ranks", 1), 1))
++    media = [i for i in entry["items"] if i["kind"] == "media"]
++    if media and not files:
++        return 0
++    previous_transaction, previous_ids = app.updates.transaction_id, window.timeline.item_ids
++    app.updates.transaction_id = str(uuid.uuid4())
++    window.timeline.item_ids = []
++    created, slot = [], 0
++    try:
++        for item in entry["items"]:
++            layer = layers[min(item["rank"], len(layers) - 1)]
++            at = position + item["offset"]
++            if item["kind"] == "media":
++                file = files[slot % len(files)]
++                slot += 1
++                made = window.timeline.addClip(file.id, QPointF(at, 0), layer, call_manual_move=False)
++                if not made:
++                    continue
++                clip = Clip.get(id=made["id"])
++                data = clip.data
++                begin = float(data.get("start", 0.0))
++                available = float(data.get("end", 0.0)) - begin
++                is_still = (data.get("reader") or {}).get("media_type") == "image" or available <= 0
++                data["end"] = begin + (item["length"] if is_still else min(item["length"], max(available, 1.0 / fps)))
++                data.update(_copy.deepcopy(item["props"]))
++                clip.save()
++                created.append(made["id"])
++            else:
++                data = new_text_clip(_copy.deepcopy(item["style"]), None, at, layer, item["length"])
++                data["id"] = project.generate_id()
++                data.update(_copy.deepcopy(item["props"]))
++                asset = save_text_asset(data["direct_text"])
++                data["file_id"] = asset.id
++                data["reader"] = _copy.deepcopy(asset.data)
++                window.timeline.update_clip_data(data, only_basic_props=False, ignore_reader=False)
++                created.append(data["id"])
++        if created:
++            window.timeline.geometry.mark_dirty()
++            window.timeline.update()
++    finally:
++        app.updates.transaction_id = previous_transaction
++        window.timeline.item_ids = previous_ids
++    return len(created)
++
++
+ class VideoTemplatesPanel(QtWidgets.QWidget):
+     def __init__(self, window, parent=None):
+         super().__init__(parent)
+@@ -182,13 +306,9 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
+         self.video_list.setResizeMode(QtWidgets.QListView.Adjust)
+         self.video_list.setMovement(QtWidgets.QListView.Static)
+         self.video_list.setWordWrap(True)
+-        for template in VIDEO_TEMPLATES:
+-            card = QtWidgets.QListWidgetItem("%s\n%d clips, %.0f s" % (template["name"], template["slots"], template_length(template)))
+-            card.setIcon(QtGui.QIcon(template_icon(template)))
+-            card.setToolTip(template["about"])
+-            card.setData(Qt.UserRole, template["id"])
+-            self.video_list.addItem(card)
+         self.video_list.itemClicked.connect(lambda item: self.use_video_template(item.data(Qt.UserRole)))
++        self.video_list.setContextMenuPolicy(Qt.CustomContextMenu)
++        self.video_list.customContextMenuRequested.connect(self.video_menu)
+         video_page = QtWidgets.QWidget()
+         video_col = QtWidgets.QVBoxLayout(video_page)
+         video_col.setContentsMargins(0, 6, 0, 0)
+@@ -198,6 +318,10 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
+         video_hint.setWordWrap(True)
+         video_col.addWidget(video_hint)
+         video_col.addWidget(self.video_list, 1)
++        save_button = QtWidgets.QPushButton("Save my timeline as a template...")
++        save_button.setToolTip("Saves the selected timeline clips (or all of them) with their timing, motion and text")
++        save_button.clicked.connect(self.save_template)
++        video_col.addWidget(save_button)
+         self.tabs.addTab(video_page, "Video templates")
+         title_page = QtWidgets.QWidget()
+         title_col = QtWidgets.QVBoxLayout(title_page)
+@@ -225,22 +349,78 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
+         picture.clicked.connect(self.open_picture_templates)
+         col.addWidget(picture)
+ 
++    def refresh_video_templates(self):
++        self.video_list.clear()
++        for template in VIDEO_TEMPLATES:
++            card = QtWidgets.QListWidgetItem("%s\n%d clips, %.0f s" % (template["name"], template["slots"], template_length(template)))
++            card.setIcon(QtGui.QIcon(template_icon(template)))
++            card.setToolTip(template["about"])
++            card.setData(Qt.UserRole, template["id"])
++            self.video_list.addItem(card)
++        for entry in self.templates.entries("video"):
++            slots = len([i for i in entry["items"] if i["kind"] == "media"])
++            card = QtWidgets.QListWidgetItem("%s *\n%d clips, %.0f s" % (entry["name"], slots, entry["length"]))
++            card.setIcon(QtGui.QIcon(user_template_icon(entry)))
++            card.setToolTip("Saved from your timeline. Right-click to rename or delete.")
++            card.setData(Qt.UserRole, entry["id"])
++            self.video_list.addItem(card)
++
++    def save_template(self):
++        selected = [c for c in self.window.selected_ids("clip")]
++        name, ok = QtWidgets.QInputDialog.getText(self, "Save timeline as template", "Template name",
++                                                  text="My template %d" % (len(self.templates.entries("video")) + 1))
++        if not ok or not name.strip():
++            return
++        entry = save_timeline_template(self.window, name.strip(), selected or None)
++        if entry is None:
++            self.window.statusBar.showMessage("There are no clips on the timeline to save.", 5000)
++            return
++        self.templates.add("video", entry)
++        self.refresh_video_templates()
++        self.window.statusBar.showMessage("Saved the template '%s' (%d items)." % (name.strip(), len(entry["items"])), 5000)
++
++    def video_menu(self, pos):
++        card = self.video_list.itemAt(pos)
++        entry = self.templates.get("video", card.data(Qt.UserRole)) if card else None
++        if entry is None:
++            return
++        menu = QtWidgets.QMenu(self)
++        rename = menu.addAction("Rename...")
++        delete = menu.addAction("Delete")
++        chosen = menu.exec_(self.video_list.mapToGlobal(pos))
++        if chosen is rename:
++            name, ok = QtWidgets.QInputDialog.getText(self, "Rename template", "Name", text=entry["name"])
++            if ok:
++                self.templates.rename("video", entry["id"], name)
++        elif chosen is delete:
++            self.templates.delete("video", entry["id"])
++        self.refresh_video_templates()
++
+     def use_video_template(self, tid):
+         template = next((t for t in VIDEO_TEMPLATES if t["id"] == tid), None)
+         files = self.window.selected_files()
++        entry = self.templates.get("video", tid)
++        if entry is not None:
++            if entry["items"] and any(i["kind"] == "media" for i in entry["items"]) and not files:
++                self.window.statusBar.showMessage("Select your clips or photos in Project Files first, then click the template.", 6000)
++                return
++            added = apply_user_template(self.window, entry, files)
++            self.window.statusBar.showMessage("Added %s: %d items on the timeline." % (entry["name"], added), 5000)
++            return
+         if template is None:
+             return
+         if not files:
+-            self.window.statusBar().showMessage("Select your clips or photos in Project Files first, then click a template.", 6000)
++            self.window.statusBar.showMessage("Select your clips or photos in Project Files first, then click a template.", 6000)
+             return
+         added = apply_video_template(self.window, template, files, self.text_input.text().strip())
+-        self.window.statusBar().showMessage(
++        self.window.statusBar.showMessage(
+             "Added %s: %d items on the timeline." % (template["name"], added) if added else "Could not add the template.", 5000)
+ 
+     def showEvent(self, event):
+         super().showEvent(event)
+         self.templates = TemplateStore()    # pick up styles saved since last time
+         self.refresh()
++        self.refresh_video_templates()
+ 
+     def entries(self):
+         entries = [(p["id"], p["name"], p["tags"], p["style"], p["sample"], False) for p in TEXT_PRESETS]
+@@ -291,7 +471,7 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
+         path = os.path.join(folder, "%s-%s.png" % (slug, uuid.uuid4().hex[:8]))
+         width = int(get_app().project.get("width") or 1920)
+         if not render_text_overlay(style, text, not is_user, width, path):
+-            self.window.statusBar().showMessage("Could not create the title picture.", 4000)
++            self.window.statusBar.showMessage("Could not create the title picture.", 4000)
+             return
+         self.templates.touch_recent(tid)
+         if self.filter.currentIndex() == 1:
+-- 
+2.36.0.windows.1
+

@@ -1,0 +1,135 @@
+From f86f877082e3e7bc5d79a16509d2a5ca9d2b4bc1 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Thu, 19 Nov 2026 19:41:54 +0000
+Subject: [PATCH 34/35] Fix compact track headers and the export size estimate
+
+- Compact track rows lost their title with a large font once the hide/mute
+  button was added: the drop-down arrow is capped at button size there,
+  and the V1/A1 badge gives way when the title needs the room. The eye
+  icon is drawn at the lock icon's size so the buttons are evenly spaced.
+  The header test now expects the three buttons.
+- The export estimate said "About None" for quality-based settings; it now
+  says the size depends on the picture, or that the timeline is empty.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/tests/test_timeline_helpers.py             |  9 +++++----
+ src/windows/shell/export_panel.py              | 13 +++++++++----
+ .../views/timeline_backend/paint/track.py      | 18 +++++++++++++-----
+ 3 files changed, 27 insertions(+), 13 deletions(-)
+
+diff --git a/src/tests/test_timeline_helpers.py b/src/tests/test_timeline_helpers.py
+index 734ff43..6d9932a 100644
+--- a/src/tests/test_timeline_helpers.py
++++ b/src/tests/test_timeline_helpers.py
+@@ -551,7 +551,7 @@ class TimelineHelperTests(unittest.TestCase):
+                         painter.end()
+                         title = widget._track_title_rects[0]
+                         buttons = widget._track_toolbar_buttons(track, name_rect)
+-                        self.assertEqual([b["key"] for b in buttons], ["lock-toggle", "keyframe-panel"])
++                        self.assertEqual([b["key"] for b in buttons], ["visibility-toggle", "lock-toggle", "keyframe-panel"])
+                         row = QRectF(0, 0, widget.track_name_width, widget.vertical_factor)
+                         self.assertTrue(row.contains(title["rect"]))
+                         self.assertEqual(title["title"], track.data["label"])
+@@ -561,12 +561,13 @@ class TimelineHelperTests(unittest.TestCase):
+                             self.assertFalse(title["rect"].intersects(button["rect"]))
+                             hit = widget._track_toolbar_button_at(button["rect"].center())
+                             self.assertEqual(hit["key"], button["key"])
+-                        self.assertFalse(buttons[0]["rect"].intersects(buttons[1]["rect"]))
+                         self.assertTrue(widget._track_menu_rect(name_rect, track).contains(title["rect"].center()))
+                         # Adjacent icons have four logical pixels between them,
+                         # while their hit targets retain the full row height.
+-                        self.assertAlmostEqual(buttons[0]["margin_x"] + buttons[1]["margin_x"], 4.0)
+-                        self.assertAlmostEqual(buttons[0]["rect"].right(), buttons[1]["rect"].left())
++                        for left, right in zip(buttons, buttons[1:]):
++                            self.assertFalse(left["rect"].intersects(right["rect"]))
++                            self.assertAlmostEqual(left["margin_x"] + right["margin_x"], 4.0)
++                            self.assertAlmostEqual(left["rect"].right(), right["rect"].left())
+ 
+                         from qt_api import QBrush
+                         from windows.views.timeline_backend.paint.keyframepanel import KeyframePanelPainter
+diff --git a/src/windows/shell/export_panel.py b/src/windows/shell/export_panel.py
+index 5eaa303..0688849 100644
+--- a/src/windows/shell/export_panel.py
++++ b/src/windows/shell/export_panel.py
+@@ -173,11 +173,16 @@ class ExportSidebar(QFrame):
+             size_mb = (video_bits + audio_bits) * seconds / 8.0 / 1000000.0
+             size = ("%.0f MB" % size_mb) if size_mb >= 10 else ("%.1f MB" % size_mb)
+             rate_text = d.txtVideoBitRate.text().lower()
+-            if any(word in rate_text for word in ("crf", "qp", "cqp")):
+-                size = None
+-            text = _("%(len)s · %(w)d × %(h)d · %(fps)g fps\nAbout %(size)s (estimate)") % {
++            if frames <= 1:
++                size_line = _("Nothing to export yet: this timeline is empty")
++            elif any(word in rate_text for word in ("crf", "qp", "cqp")) or video_bits <= 0:
++                # quality-based encoding: the size follows the picture, so there's no honest number to give
++                size_line = _("Size depends on the picture (quality-based)")
++            else:
++                size_line = _("About %s (estimate)") % size
++            text = _("%(len)s · %(w)d × %(h)d · %(fps)g fps") % {
+                 "len": "%d:%02d" % (int(seconds) // 60, int(seconds) % 60), "w": d.txtWidth.value(),
+-                "h": d.txtHeight.value(), "fps": round(fps, 3), "size": size}
++                "h": d.txtHeight.value(), "fps": round(fps, 3)} + "\n" + size_line
+         except Exception:    # pylint: disable=broad-except
+             text = ""
+         if self.estimate.text() != text:
+diff --git a/src/windows/views/timeline_backend/paint/track.py b/src/windows/views/timeline_backend/paint/track.py
+index 7bef28c..ecb4e3c 100644
+--- a/src/windows/views/timeline_backend/paint/track.py
++++ b/src/windows/views/timeline_backend/paint/track.py
+@@ -159,7 +159,7 @@ class TrackPainter(BasePainter):
+             if reference is not None:
+                 size = int(round(max(self.logical_size(reference))))
+             def _pix(name, colour):
+-                return shell_icons.pixmap(name, colour, max(10, size - 2))
++                return shell_icons.pixmap(name, colour, max(10, size))
+             on_video, off_video = _pix("eye", "#8794A9"), _pix("eye_off", "#F4D58A")
+             on_audio, off_audio = _pix("speaker", "#8794A9"), _pix("mute", "#F4D58A")
+             toolbar["visibility-toggle"] = {
+@@ -174,6 +174,7 @@ class TrackPainter(BasePainter):
+ 
+     def track_title_geometry(self, name_rect, track=None, *, painter=None):
+         if name_rect.isNull() or name_rect.width() <= 0.0 or name_rect.height() <= 0.0:
++            self.badge_shown = False
+             return QRectF(), None, QRectF(), ""
+ 
+         compact = getattr(self.w.theme, "compact_track_headers", False)
+@@ -189,16 +190,23 @@ class TrackPainter(BasePainter):
+         border_top = float(self.name_border_top_width or 0.0)
+         border_bottom = float(self.name_border_bottom_width or 0.0)
+         badge_w = 30.0 if getattr(self.w.theme, "kind_colors", None) else 0.0
+-        available_w = max(0.0, name_rect.width() - border_left - badge_w)
++        room_w = max(0.0, name_rect.width() - border_left)
+         if compact and track is not None:
+             buttons = self.w._track_toolbar_buttons(track, name_rect)
+             if buttons:
+-                available_w = max(0.0, min(b["rect"].left() for b in buttons)
+-                                  - name_rect.x() - border_left - 2.0)
++                room_w = max(0.0, min(b["rect"].left() for b in buttons) - name_rect.x() - border_left - 2.0)
+         available_h = max(1.0, name_rect.height() - border_top - border_bottom)
+         container_h = min(available_h, font_h + pad_y * 2.0)
+         icon_size = max(8.0, font_h - 2.0)
++        if compact:
++            # A one-row header has no room for an arrow as tall as a large font; keep it button-sized
++            icon_size = max(8.0, min(icon_size, 16.0))
+         label = self.w._track_display_label(track) if track is not None else ""
++        # The V1 / A1 badge only takes room the title can spare: the track's name matters more
++        if badge_w and room_w - badge_w - pad_x * 2.0 - icon_gap - icon_size < 24.0:
++            badge_w = 0.0
++        self.badge_shown = bool(badge_w)
++        available_w = max(0.0, room_w - badge_w)
+ 
+         text_advance = 0.0
+         title_elided = ""
+@@ -577,7 +585,7 @@ class TrackPainter(BasePainter):
+                 painter=painter,
+             )
+             kind_info = kinds.get(track.data.get("number")) if kinds else None
+-            if kind_info and kind_colors:
++            if kind_info and kind_colors and getattr(self, "badge_shown", True):
+                 kind, badge_text = kind_info[0], kind_info[1]
+                 badge_colour = QColor(kind_colors.get(kind, kind_colors["video"])[0]).lighter(125)
+                 if locked:
+-- 
+2.36.0.windows.1
+

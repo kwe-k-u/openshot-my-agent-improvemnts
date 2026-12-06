@@ -1,0 +1,8 @@
+.mcp.json
+install/
+install-ucrt/
+_backups/
+_list_*.txt
+*.pyc
+__pycache__/
+*.egg-info/

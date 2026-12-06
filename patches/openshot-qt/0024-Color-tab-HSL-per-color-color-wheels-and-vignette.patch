@@ -1,0 +1,377 @@
+From 08e7cd98833fe5b01301c81e33b1d5ca06a72b45 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Wed, 11 Nov 2026 20:36:12 +0000
+Subject: [PATCH 24/35] Color tab: HSL per color, color wheels and vignette
+
+HSL tab with a chip per color (red to magenta) and hue, saturation and luminance for each; Wheels tab with shadows, midtones, highlights and global wheels plus brightness; Vignette slider in Adjust. HSL and Vignette are new libopenshot effects.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/windows/color_panel.py | 279 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 273 insertions(+), 6 deletions(-)
+
+diff --git a/src/windows/color_panel.py b/src/windows/color_panel.py
+index 41b1e81..490ac9c 100644
+--- a/src/windows/color_panel.py
++++ b/src/windows/color_panel.py
+@@ -20,16 +20,23 @@ from qt_api import QtCore, QtGui, QtWidgets
+ 
+ from classes import color_looks, shape_masks
+ from classes.app import get_app
+-from classes.color_presets import (COLOR_GRADE_CLASS_NAME, _constant_property, _set_curve, default_curve_data,
+-                                   is_color_grade_effect)
++from classes.color_presets import (COLOR_GRADE_CLASS_NAME, _constant_property, _set_curve, _wheel_entry,
++                                   default_curve_data, default_wheels_data, is_color_grade_effect)
+ from classes.look_presets import set_effect_property_value
+ from classes.query import Clip
+ 
+ Qt = QtCore.Qt
+-MASKED_EFFECTS = ("ColorGrade", "Hue", "Sharpen", "FilmGrain")    # what a mask limits
++MASKED_EFFECTS = ("ColorGrade", "Hue", "Sharpen", "FilmGrain", "HslAdjust", "Vignette")    # what a mask limits
+ CURVE_KEYS = (("curve_all", "RGB", "#dddddd"), ("curve_red", "R", "#ff5a5a"), ("curve_green", "G", "#4fd16a"),
+               ("curve_blue", "B", "#5a8cff"))
+ 
++HSL_COLORS = [("red", "Red", "#ff3b30"), ("orange", "Orange", "#ff9500"), ("yellow", "Yellow", "#ffd60a"),
++              ("green", "Green", "#34c759"), ("aqua", "Aqua", "#30d5c8"), ("blue", "Blue", "#0a84ff"),
++              ("purple", "Purple", "#af52de"), ("magenta", "Magenta", "#ff2d92")]
++HSL_WHAT = (("hue", "Hue"), ("saturation", "Saturation"), ("luminance", "Luminance"))
++WHEELS = (("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights"), ("global", "Global"))
++WHEEL_STRENGTH = 0.3    # how much color the edge of a wheel adds
++
+ RAINBOW = ["#ff4d4d", "#ffb84d", "#ffff4d", "#4dff6a", "#4dffff", "#4d6aff", "#d24dff", "#ff4d4d"]
+ # key: (label, low, high, neutral, track colours, tip)
+ LIGHT = [
+@@ -49,6 +56,7 @@ COLOR = [
+ EFFECTS = [
+     ("sharpen", "Sharpen", 0, 100, 0, ["#555555", "#ffffff"], "Crisper edges"),
+     ("grain", "Grain", 0, 100, 0, ["#555555", "#d0d0d0"], "Film grain"),
++    ("vignette", "Vignette", -100, 100, 0, ["#f2f2f2", "#808080", "#000000"], "Darken (right) or lighten (left) the edges"),
+ ]
+ PARAMS = {row[0]: row for row in LIGHT + COLOR + EFFECTS}
+ 
+@@ -105,6 +113,15 @@ def remove_effect(data, class_name):
+ 
+ def read_ui(data, key):
+     """A slider's value for this clip (neutral when the clip has no such adjustment)."""
++    if key.startswith("hsl:"):
++        _tag, color, what = key.split(":")
++        return effect_value(find_effect(data, "HslAdjust"), "%s_%s" % (color, what), 0.0) * 100.0
++    if key.startswith("wheel:"):
++        _tag, region, _what = key.split(":")
++        entry = (((find_effect(data, COLOR_GRADE_CLASS_NAME) or {}).get("wheels") or {}).get(region)) or {}
++        return effect_value(entry, "luma_keyframes", 0.0) * 100.0
++    if key == "vignette":
++        return effect_value(find_effect(data, "Vignette"), "amount", 0.0) * 100.0
+     neutral = 100.0 if key == "strength" else PARAMS[key][4]
+     if key in GRADE:
+         grade = find_effect(data, COLOR_GRADE_CLASS_NAME)
+@@ -127,8 +144,35 @@ def read_ui(data, key):
+     return neutral
+ 
+ 
++def hsl_is_neutral(effect_json):
++    return all(abs(effect_value(effect_json, "%s_%s" % (color, what), 0.0)) < 0.005
++               for color, _n, _c in HSL_COLORS for what, _t in HSL_WHAT)
++
++
+ def write_ui(data, key, ui, create):
+-    """Set one adjustment on a clip's JSON. Neutral Hue, Sharpen and Grain take their effect off the clip again."""
++    """Set one adjustment on a clip's JSON. Neutral Hue, Sharpen, Grain, Vignette and HSL take their effect off
++    the clip again."""
++    if key.startswith("hsl:"):
++        _tag, color, what = key.split(":")
++        effect_json = find_effect(data, "HslAdjust") or add_effect(data, "HslAdjust", create)
++        set_effect_property_value(effect_json, "%s_%s" % (color, what), ui / 100.0)
++        if hsl_is_neutral(effect_json):
++            remove_effect(data, "HslAdjust")
++        return
++    if key.startswith("wheel:"):
++        _tag, region, _what = key.split(":")
++        grade = find_effect(data, COLOR_GRADE_CLASS_NAME) or add_effect(data, COLOR_GRADE_CLASS_NAME, create)
++        wheels = grade.setdefault("wheels", default_wheels_data())
++        entry = wheels.get(region) or _wheel_entry()
++        wheels[region] = _wheel_entry(read_wheel_color(entry), effect_value(entry, "amount_keyframes", 0.0), ui / 100.0)
++        return
++    if key == "vignette":
++        if abs(ui) < 0.5:
++            remove_effect(data, "Vignette")
++            return
++        effect_json = find_effect(data, "Vignette") or add_effect(data, "Vignette", create)
++        set_effect_property_value(effect_json, "amount", ui / 100.0)
++        return
+     if key in GRADE or key == "fade":
+         grade = find_effect(data, COLOR_GRADE_CLASS_NAME) or add_effect(data, COLOR_GRADE_CLASS_NAME, create)
+         if key == "fade":
+@@ -159,6 +203,14 @@ def write_ui(data, key, ui, create):
+ 
+ 
+ # ------------------------------------------------------------------ masks
++def read_wheel_color(entry):
++    """A wheel's tint as #rrggbb (white when it has none)."""
++    keyframes = (entry or {}).get("color_keyframes") or {}
++    if not keyframes:
++        return "#ffffff"
++    return "#%02x%02x%02x" % tuple(int(max(0, min(255, effect_value(keyframes, c, 255.0)))) for c in ("red", "green", "blue"))
++
++
+ def mask_size(data):
+     reader = data.get("reader") or {}
+     width, height = reader.get("width") or 1920, reader.get("height") or 1080
+@@ -442,6 +494,92 @@ class CurveEditor(QtWidgets.QWidget):
+             self.finished.emit()
+ 
+ 
++class WheelControl(QtWidgets.QWidget):
++    """A color wheel: the angle of the puck picks the tint, its distance from the middle how strong it is."""
++    began = QtCore.pyqtSignal()
++    changed = QtCore.pyqtSignal(str, str, float)    # region, tint #rrggbb, strength 0..1
++    finished = QtCore.pyqtSignal()
++
++    def __init__(self, region, parent=None):
++        super().__init__(parent)
++        self.region = region
++        self.setFixedSize(132, 132)
++        self.color, self.amount = "#ffffff", 0.0
++        self._down = False
++
++    def set_value(self, color, amount):
++        self.color, self.amount = color, amount
++        self.update()
++
++    def _puck(self):
++        colour = QtGui.QColor(self.color)
++        hue = colour.hueF() if colour.hueF() >= 0 else 0.0
++        radius = self.width() / 2.0 - 8
++        reach = min(1.0, self.amount / WHEEL_STRENGTH) * radius
++        import math
++        angle = hue * 2 * math.pi
++        return QtCore.QPointF(self.width() / 2.0 + math.cos(angle) * reach, self.height() / 2.0 - math.sin(angle) * reach)
++
++    def paintEvent(self, _event):
++        painter = QtGui.QPainter(self)
++        painter.setRenderHint(QtGui.QPainter.Antialiasing)
++        centre = QtCore.QPointF(self.width() / 2.0, self.height() / 2.0)
++        radius = self.width() / 2.0 - 8
++        hues = QtGui.QConicalGradient(centre, 0)
++        for step in range(7):
++            hues.setColorAt(step / 6.0, QtGui.QColor.fromHsvF(step / 6.0 if step < 6 else 0.0, 1.0, 1.0))
++        painter.setPen(Qt.NoPen)
++        painter.setBrush(hues)
++        painter.drawEllipse(centre, radius, radius)
++        fade = QtGui.QRadialGradient(centre, radius)
++        fade.setColorAt(0, QtGui.QColor(128, 128, 128, 255))
++        fade.setColorAt(1, QtGui.QColor(128, 128, 128, 0))
++        painter.setBrush(fade)
++        painter.drawEllipse(centre, radius, radius)
++        painter.setBrush(Qt.NoBrush)
++        painter.setPen(QtGui.QPen(QtGui.QColor(20, 20, 20), 1.5))
++        painter.drawEllipse(centre, radius, radius)
++        puck = self._puck()
++        painter.setPen(QtGui.QPen(QtGui.QColor("white"), 2))
++        painter.setBrush(QtGui.QColor(self.color) if self.amount > 0.001 else QtGui.QColor(128, 128, 128))
++        painter.drawEllipse(puck, 6, 6)
++
++    def _set_from(self, pos):
++        import math
++        centre = QtCore.QPointF(self.width() / 2.0, self.height() / 2.0)
++        dx, dy = pos.x() - centre.x(), centre.y() - pos.y()
++        radius = self.width() / 2.0 - 8
++        distance = min(1.0, math.hypot(dx, dy) / radius)
++        hue = (math.degrees(math.atan2(dy, dx)) % 360.0) / 360.0
++        self.color = QtGui.QColor.fromHsvF(hue, 1.0, 1.0).name()
++        self.amount = distance * WHEEL_STRENGTH
++        self.changed.emit(self.region, self.color, self.amount)
++        self.update()
++
++    def mousePressEvent(self, event):
++        if event.button() == Qt.LeftButton:
++            self._down = True
++            self.began.emit()
++            self._set_from(event.pos())
++
++    def mouseMoveEvent(self, event):
++        if self._down:
++            self._set_from(event.pos())
++
++    def mouseReleaseEvent(self, _event):
++        if self._down:
++            self._down = False
++            self.finished.emit()
++
++    def mouseDoubleClickEvent(self, _event):
++        self._down = False
++        self.began.emit()
++        self.color, self.amount = "#ffffff", 0.0
++        self.changed.emit(self.region, self.color, self.amount)
++        self.finished.emit()
++        self.update()
++
++
+ def _scroll(widget):
+     area = QtWidgets.QScrollArea()
+     area.setWidgetResizable(True)
+@@ -484,7 +622,9 @@ class ColorPanel(QtWidgets.QWidget):
+         outer.addWidget(self.tabs, 1)
+         self.tabs.addTab(_scroll(self._filters_page()), "Filters")
+         self.tabs.addTab(_scroll(self._adjust_page()), "Adjust")
++        self.tabs.addTab(_scroll(self._hsl_page()), "HSL")
+         self.tabs.addTab(_scroll(self._curves_page()), "Curves")
++        self.tabs.addTab(_scroll(self._wheels_page()), "Wheels")
+         self.tabs.addTab(_scroll(self._mask_page()), "Mask")
+         self.tabs.currentChanged.connect(lambda _i: self._tab_changed())
+         row = QtWidgets.QHBoxLayout()
+@@ -494,8 +634,8 @@ class ColorPanel(QtWidgets.QWidget):
+         copy_all = QtWidgets.QPushButton("Use on every clip")
+         copy_all.setToolTip("Copy the first selected clip's adjustments and mask to all video clips on the timeline")
+         copy_all.clicked.connect(self.copy_to_all)
+-        advanced = QtWidgets.QPushButton("Wheels and scopes...")
+-        advanced.setToolTip("Opens the full Color Grade editor with color wheels and the video scopes")
++        advanced = QtWidgets.QPushButton("Scopes...")
++        advanced.setToolTip("Opens the full Color Grade editor and the video scopes")
+         advanced.clicked.connect(self.open_advanced)
+         for button in (reset, copy_all, advanced):
+             row.addWidget(button)
+@@ -571,6 +711,128 @@ class ColorPanel(QtWidgets.QWidget):
+         column.addStretch(1)
+         return page
+ 
++    def _hsl_page(self):
++        page = QtWidgets.QWidget()
++        column = QtWidgets.QVBoxLayout(page)
++        column.setContentsMargins(0, 4, 0, 0)
++        chips = QtWidgets.QGridLayout()
++        self._hsl_chips = {}
++        for number, (key, name, colour) in enumerate(HSL_COLORS):
++            chip = QtWidgets.QToolButton()
++            chip.setCheckable(True)
++            chip.setAutoExclusive(True)
++            chip.setToolTip(name)
++            chip.setFixedSize(34, 34)
++            chip.setStyleSheet("QToolButton { background: %s; border: 2px solid transparent; border-radius: 17px; }"
++                               "QToolButton:checked { border: 3px solid white; }" % colour)
++            chip.clicked.connect(lambda _=False, k=key: self.choose_hsl(k))
++            chips.addWidget(chip, 0, number)
++            self._hsl_chips[key] = chip
++        self._hsl_chips["red"].setChecked(True)
++        self._hsl_color = "red"
++        column.addLayout(chips)
++        self.hsl_title = QtWidgets.QLabel("Red")
++        column.addWidget(self.hsl_title)
++        self.hsl_rows = {}
++        for what, label in HSL_WHAT:
++            row = ParamRow("hsl:red:" + what, label, -100, 100, 0, self._hsl_track(what, "#ff3b30"),
++                           {"hue": "Turn this color toward its neighbors", "saturation": "Make this color weaker or stronger",
++                            "luminance": "Make this color darker or lighter"}[what])
++            row.moved.connect(self._hsl_moved)
++            row.pressed.connect(self._begin_drag)
++            row.released.connect(self._end_drag)
++            column.addWidget(row)
++            self.hsl_rows[what] = row
++        hint = QtWidgets.QLabel("Pick a color, then change only that color: make the sky bluer, the skin warmer or the grass greener.")
++        hint.setWordWrap(True)
++        column.addWidget(hint)
++        reset = QtWidgets.QPushButton("Reset HSL")
++        reset.clicked.connect(self.reset_hsl)
++        column.addWidget(reset)
++        column.addStretch(1)
++        return page
++
++    @staticmethod
++    def _hsl_track(what, colour):
++        base = QtGui.QColor(colour)
++        if what == "hue":
++            left = QtGui.QColor.fromHsvF((base.hueF() - 0.08) % 1.0, 1.0, 1.0).name()
++            right = QtGui.QColor.fromHsvF((base.hueF() + 0.08) % 1.0, 1.0, 1.0).name()
++            return [left, colour, right]
++        if what == "saturation":
++            return ["#8a8a8a", colour]
++        return ["#000000", colour, "#ffffff"]
++
++    def _hsl_moved(self, key, value):
++        self._moved(key, value)
++
++    def choose_hsl(self, color):
++        self._hsl_color = color
++        self._hsl_chips[color].setChecked(True)
++        name, colour = next((n, c) for k, n, c in HSL_COLORS if k == color)
++        self.hsl_title.setText(name)
++        clips = self.targets()
++        data = clips[0].data if clips else {}
++        for what, row in self.hsl_rows.items():
++            row.key = "hsl:%s:%s" % (color, what)
++            row.slider.colors = self._hsl_track(what, colour)
++            row.slider.update()
++            row.show_value(read_ui(data, row.key))
++
++    def reset_hsl(self):
++        self._edit(lambda data: remove_effect(data, "HslAdjust"))
++        self.refresh()
++
++    def _wheels_page(self):
++        page = QtWidgets.QWidget()
++        grid = QtWidgets.QGridLayout(page)
++        grid.setContentsMargins(0, 4, 0, 0)
++        self.wheels, self.wheel_rows = {}, {}
++        for number, (region, name) in enumerate(WHEELS):
++            cell = QtWidgets.QVBoxLayout()
++            title = QtWidgets.QLabel(name)
++            title.setAlignment(Qt.AlignHCenter)
++            wheel = WheelControl(region)
++            wheel.began.connect(self._begin_drag)
++            wheel.changed.connect(self._wheel_moved)
++            wheel.finished.connect(self._end_drag)
++            wheel.setToolTip("Drag to tint the %s. Double-click to reset." % name.lower())
++            row = ParamRow("wheel:%s:luma" % region, "Brightness", -100, 100, 0, ["#000000", "#808080", "#ffffff"],
++                           "Lighten or darken the %s" % name.lower())
++            row.moved.connect(self._moved)
++            row.pressed.connect(self._begin_drag)
++            row.released.connect(self._end_drag)
++            cell.addWidget(title)
++            cell.addWidget(wheel, 0, Qt.AlignHCenter)
++            cell.addWidget(row)
++            grid.addLayout(cell, number // 2, number % 2)
++            self.wheels[region], self.wheel_rows[region] = wheel, row
++        hint = QtWidgets.QLabel("Add a color cast to the dark, middle or bright parts of the picture, as in a film grade.")
++        hint.setWordWrap(True)
++        grid.addWidget(hint, 2, 0, 1, 2)
++        reset = QtWidgets.QPushButton("Reset wheels")
++        reset.clicked.connect(self.reset_wheels)
++        grid.addWidget(reset, 3, 0, 1, 2)
++        grid.setRowStretch(4, 1)
++        return page
++
++    def _wheel_moved(self, region, color, amount):
++        for clip in self.targets():
++            grade = find_effect(clip.data, COLOR_GRADE_CLASS_NAME) or add_effect(clip.data, COLOR_GRADE_CLASS_NAME, self._create)
++            wheels = grade.setdefault("wheels", default_wheels_data())
++            luma = effect_value(wheels.get(region) or {}, "luma_keyframes", 0.0)
++            wheels[region] = _wheel_entry(color, amount, luma)
++            self._pending["wheel"] = 1
++            self._send(clip, False, None)
++
++    def reset_wheels(self):
++        def change(data):
++            grade = find_effect(data, COLOR_GRADE_CLASS_NAME)
++            if grade is not None:
++                grade["wheels"] = default_wheels_data()
++        self._edit(change)
++        self.refresh()
++
+     def _curves_page(self):
+         page = QtWidgets.QWidget()
+         column = QtWidgets.QVBoxLayout(page)
+@@ -700,6 +962,11 @@ class ColorPanel(QtWidgets.QWidget):
+         self._look_buttons.get(look, self._look_buttons["none"]).setChecked(True)
+         self._fill_curves(grade)
+         self._fill_mask(data.get("color_mask"))
++        self.choose_hsl(self._hsl_color)
++        for region, wheel in self.wheels.items():
++            entry = ((grade or {}).get("wheels") or {}).get(region) or {}
++            wheel.set_value(read_wheel_color(entry), effect_value(entry, "amount_keyframes", 0.0))
++            self.wheel_rows[region].show_value(read_ui(data, "wheel:%s:luma" % region))
+         if not clips:
+             self.header.setText("Select a video clip or picture on the timeline to color it.")
+         elif len(clips) == 1:
+-- 
+2.36.0.windows.1
+

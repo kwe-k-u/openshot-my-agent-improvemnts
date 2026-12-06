@@ -1,0 +1,297 @@
+From 244d7d1aeb6cca0045edcd1ab9e3bea3949fc166 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Fri, 30 Oct 2026 15:43:15 +0000
+Subject: [PATCH 04/35] Add CapCut-style video templates (cut, motion, titles)
+ to the Templates tab
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/windows/main_window.py     |  40 ++++++--
+ src/windows/video_templates.py | 178 ++++++++++++++++++++++++++++++++-
+ 2 files changed, 205 insertions(+), 13 deletions(-)
+
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index 0f4ebc3..8dadb6c 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -3707,33 +3707,53 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+             self.dockTemplates = dock
+         return dock
+ 
+-    def add_picture_to_timeline(self, path):
+-        """Import a picture into the project and put it on the top track at the playhead."""
++    def top_unlocked_layers(self, count=1):
++        """Numbers of the highest unlocked timeline tracks, highest first."""
++        timeline = self.timeline
++        timeline.geometry.ensure()
++        layers = sorted((track.data['number'] for track in timeline.track_list
++                         if not timeline._is_track_locked(track.data['number'])), reverse=True)
++        return layers[:count]
++
++    def add_picture_to_timeline(self, path, position=None, layer=None, length=None, own_transaction=True):
++        """Import a picture into the project and put it on a track (default: the top one) at the playhead
++        (or `position` seconds), optionally cut to `length` seconds."""
+         from qt_api import QPointF
++        from classes.query import Clip
+         from windows.video_templates import find_file_for_path
+         app = get_app()
+         self.files_model.add_files([path], quiet=True, prevent_image_seq=True, prevent_recent_folder=True)
+         file = find_file_for_path(path)
+-        timeline = self.timeline
+-        timeline.geometry.ensure()
+-        layers = [track.data['number'] for track in timeline.track_list if not timeline._is_track_locked(track.data['number'])]
++        layers = self.top_unlocked_layers(1)
+         if file is None or not layers:
+             self.statusBar().showMessage(app._tr("Could not add the title to the timeline."), 4000)
+             return None
++        timeline = self.timeline
+         fps = app.project.get("fps")
+-        position = max(0, self.preview_thread.current_frame - 1) / (float(fps["num"]) / float(fps["den"]))
++        fps_float = float(fps["num"]) / float(fps["den"])
++        if position is None:
++            position = max(0, self.preview_thread.current_frame - 1) / fps_float
+         previous_transaction, previous_ids = app.updates.transaction_id, timeline.item_ids
+-        app.updates.transaction_id = str(uuid.uuid4())
++        if own_transaction:
++            app.updates.transaction_id = str(uuid.uuid4())
+         timeline.item_ids = []
+         try:
+-            item = timeline.addClip(file.id, QPointF(position, 0), max(layers), call_manual_move=False)
+-            if item:
++            item = timeline.addClip(file.id, QPointF(position, 0), layer if layer is not None else layers[0],
++                                    call_manual_move=False)
++            if item and length:
++                clip = Clip.get(id=item['id'])
++                if clip:
++                    clip.data["end"] = clip.data.get("start", 0.0) + float(length)
++                    clip.save()
++            if item and own_transaction:
+                 self.addSelection(item['id'], 'clip', clear_existing=True)
++            if item:
+                 timeline.geometry.mark_dirty()
+                 timeline.update()
+             return item
+         finally:
+-            app.updates.transaction_id = previous_transaction
++            if own_transaction:
++                app.updates.transaction_id = previous_transaction
+             timeline.item_ids = previous_ids
+ 
+     def _on_tab_dock_toggled(self, dock, checked):
+diff --git a/src/windows/video_templates.py b/src/windows/video_templates.py
+index 15561c5..298c6f6 100644
+--- a/src/windows/video_templates.py
++++ b/src/windows/video_templates.py
+@@ -24,6 +24,136 @@ from windows.thumbnail_editor import (ImageStore, TEXT_PRESETS, TemplateStore, l
+                                       render_text_overlay, text_thumb_pixmap)
+ 
+ 
++# ---- Video templates (CapCut style): a ready-made edit that the user's own clips and photos are poured into.
++# Each template cuts the chosen media into `slots` pieces of `slot` seconds, adds a motion effect and a way
++# of changing between pieces, and puts a title over the start.
++VIDEO_TEMPLATES = [
++    {"id": "quick-cuts", "name": "Quick Cuts", "slots": 6, "slot": 1.5, "overlap": 0.0, "effect": "zoom_in", "zoom": 0.12,
++     "colors": ["#fe2c55", "#25f4ee"], "title": {"style": "builtin:tt-gold", "at": 0.0, "length": 2.0},
++     "about": "Six fast cuts with a push-in on each"},
++    {"id": "travel-fade", "name": "Travel Fade", "slots": 5, "slot": 3.0, "overlap": 0.8, "effect": "zoom_in", "zoom": 0.08,
++     "colors": ["#f8973a", "#1204b5"], "title": {"style": "builtin:curved", "at": 0.3, "length": 2.7},
++     "about": "Slow cross-fades with a gentle zoom and a curved title"},
++    {"id": "zoom-out", "name": "Zoom Out Reveal", "slots": 4, "slot": 2.5, "overlap": 0.0, "effect": "zoom_out", "zoom": 0.2,
++     "colors": ["#29a19c", "#3d5a80"], "title": {"style": "builtin:tt-label", "at": 0.0, "length": 2.5},
++     "about": "Each clip starts close up and pulls back"},
++    {"id": "slide-show", "name": "Slide Show", "slots": 5, "slot": 2.5, "overlap": 0.45, "effect": "slide", "zoom": 0.0,
++     "colors": ["#f3a712", "#e4572e"], "title": {"style": "builtin:tt-gold", "at": 0.0, "length": 2.0},
++     "about": "Clips slide in one after another"},
++    {"id": "photo-burst", "name": "Photo Burst", "slots": 8, "slot": 0.9, "overlap": 0.0, "effect": "zoom_in", "zoom": 0.1,
++     "colors": ["#c13584", "#f58529"], "title": None,
++     "about": "Eight very quick shots, good for photos"},
++]
++
++
++def template_length(template):
++    step = template["slot"] - template["overlap"]
++    return template["slot"] + step * (template["slots"] - 1)
++
++
++def template_icon(template, size=QtCore.QSize(100, 54)):
++    """A small picture: one block per slot (alternating colours), a bar for the title."""
++    pixmap = QtGui.QPixmap(size)
++    pixmap.fill(QtGui.QColor("#262a33"))
++    painter = QtGui.QPainter(pixmap)
++    total, width, height = template_length(template), size.width() - 8, size.height()
++    step = template["slot"] - template["overlap"]
++    painter.setPen(QtCore.Qt.NoPen)
++    for n in range(template["slots"]):
++        painter.setBrush(QtGui.QColor(template["colors"][n % 2]))
++        x = 4 + width * (n * step) / total
++        painter.drawRect(QtCore.QRectF(x, 10 + (n % 2) * 14, width * template["slot"] / total, 22))
++    if template["title"]:
++        painter.setBrush(QtGui.QColor("#ffffff"))
++        painter.drawRect(QtCore.QRectF(8, height - 12, width * 0.4, 5))
++    painter.end()
++    return pixmap
++
++
++def _curve(points):
++    """Keyframes for libopenshot: [(frame, value), ...] joined by straight lines."""
++    return {"Points": [{"co": {"X": int(frame), "Y": float(value)}, "interpolation": 1} for frame, value in points]}
++
++
++def clip_motion(template, fps, length):
++    """Keyframed properties for one slot (fade-in, zoom or slide), as clip-data entries."""
++    frames = max(2, int(round(length * fps)))
++    data = {}
++    overlap = int(round(template["overlap"] * fps))
++    if overlap > 0 and template["effect"] != "slide":
++        data["alpha"] = _curve([(1, 0.0), (1 + overlap, 1.0)])
++    zoom = template["zoom"]
++    if template["effect"] == "zoom_in":
++        data["scale_x"] = _curve([(1, 1.0), (frames, 1.0 + zoom)])
++        data["scale_y"] = _curve([(1, 1.0), (frames, 1.0 + zoom)])
++    elif template["effect"] == "zoom_out":
++        data["scale_x"] = _curve([(1, 1.0 + zoom), (frames, 1.0)])
++        data["scale_y"] = _curve([(1, 1.0 + zoom), (frames, 1.0)])
++    elif template["effect"] == "slide":
++        move = max(2, overlap or int(0.4 * fps))
++        data["location_x"] = _curve([(1, 1.0), (1 + move, 0.0)])
++    return data
++
++
++def apply_video_template(window, template, files, title_text, position=None):
++    """Put `files` (cycled to fill the slots) on the timeline following `template`. One undo step.
++    Returns the number of items created (0 if nothing could be added)."""
++    from qt_api import QPointF
++    from classes.query import Clip
++    app = get_app()
++    layers = window.top_unlocked_layers(3)
++    if not files or not layers:
++        return 0
++    fps_info = app.project.get("fps")
++    fps = float(fps_info["num"]) / float(fps_info["den"])
++    if position is None:
++        position = max(0, window.preview_thread.current_frame - 1) / fps
++    media_layers = layers[1:3] if len(layers) >= 3 else layers[-1:] * 2
++    text_layer = layers[0]
++    step = template["slot"] - template["overlap"]
++    previous_transaction, previous_ids = app.updates.transaction_id, window.timeline.item_ids
++    app.updates.transaction_id = str(uuid.uuid4())
++    window.timeline.item_ids = []
++    created = []
++    try:
++        for n in range(template["slots"]):
++            file = files[n % len(files)]
++            item = window.timeline.addClip(file.id, QPointF(position + n * step, 0),
++                                           media_layers[n % len(media_layers)], call_manual_move=False)
++            if not item:
++                continue
++            clip = Clip.get(id=item["id"])
++            data = clip.data
++            source_start = float(data.get("start", 0.0))
++            available = float(data.get("end", 0.0)) - source_start
++            is_still = (data.get("reader") or {}).get("media_type") == "image" or available <= 0
++            length = template["slot"] if is_still else min(template["slot"], max(available, 1.0 / fps))
++            data["end"] = source_start + length
++            data["scale"] = 0    # crop to fill the frame
++            data.update(clip_motion(template, fps, length))
++            clip.save()
++            created.append(item["id"])
++        title = template.get("title")
++        if title and created:
++            from windows.thumbnail_editor import TEXT_PRESETS, render_text_overlay
++            preset = next((p for p in TEXT_PRESETS if p["id"] == title["style"]), TEXT_PRESETS[0])
++            path = os.path.join(info.USER_PATH, "title_overlays", "%s-%s.png" % (template["id"], uuid.uuid4().hex[:8]))
++            width = int(app.project.get("width") or 1920)
++            if render_text_overlay(preset["style"], title_text or preset["sample"], True, width, path):
++                item = window.add_picture_to_timeline(path, position + title["at"], text_layer, title["length"],
++                                                      own_transaction=False)
++                if item:
++                    created.append(item["id"])
++        if created:
++            window.addSelection(created[0], "clip", clear_existing=True)
++            window.timeline.geometry.mark_dirty()
++            window.timeline.update()
++    finally:
++        app.updates.transaction_id = previous_transaction
++        window.timeline.item_ids = previous_ids
++    return len(created)
++
++
+ class VideoTemplatesPanel(QtWidgets.QWidget):
+     def __init__(self, window, parent=None):
+         super().__init__(parent)
+@@ -43,15 +173,45 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
+         self.text_input.setPlaceholderText("Title text")
+         self.text_input.setToolTip("The words used on the title you add")
+         col.addWidget(self.text_input)
++        self.tabs = QtWidgets.QTabWidget()
++        col.addWidget(self.tabs, 1)
++        self.video_list = QtWidgets.QListWidget()
++        self.video_list.setViewMode(QtWidgets.QListView.IconMode)
++        self.video_list.setIconSize(QtCore.QSize(100, 54))
++        self.video_list.setGridSize(QtCore.QSize(120, 96))
++        self.video_list.setResizeMode(QtWidgets.QListView.Adjust)
++        self.video_list.setMovement(QtWidgets.QListView.Static)
++        self.video_list.setWordWrap(True)
++        for template in VIDEO_TEMPLATES:
++            card = QtWidgets.QListWidgetItem("%s\n%d clips, %.0f s" % (template["name"], template["slots"], template_length(template)))
++            card.setIcon(QtGui.QIcon(template_icon(template)))
++            card.setToolTip(template["about"])
++            card.setData(Qt.UserRole, template["id"])
++            self.video_list.addItem(card)
++        self.video_list.itemClicked.connect(lambda item: self.use_video_template(item.data(Qt.UserRole)))
++        video_page = QtWidgets.QWidget()
++        video_col = QtWidgets.QVBoxLayout(video_page)
++        video_col.setContentsMargins(0, 6, 0, 0)
++        video_hint = QtWidgets.QLabel("Select your clips or photos in Project Files (in the order you want), "
++                                      "then click a template. They are cut, moved and titled for you at the playhead. "
++                                      "Everything stays editable on the timeline.")
++        video_hint.setWordWrap(True)
++        video_col.addWidget(video_hint)
++        video_col.addWidget(self.video_list, 1)
++        self.tabs.addTab(video_page, "Video templates")
++        title_page = QtWidgets.QWidget()
++        title_col = QtWidgets.QVBoxLayout(title_page)
++        title_col.setContentsMargins(0, 6, 0, 0)
++        self.tabs.addTab(title_page, "Title styles")
+         self.search = QtWidgets.QLineEdit()
+         self.search.setPlaceholderText("Search styles...")
+         self.search.setClearButtonEnabled(True)
+         self.search.textChanged.connect(lambda _t: self.refresh())
+-        col.addWidget(self.search)
++        title_col.addWidget(self.search)
+         self.filter = QtWidgets.QComboBox()
+         self.filter.addItems(["All styles", "Recently used", "My saved styles"])
+         self.filter.currentIndexChanged.connect(lambda _i: self.refresh())
+-        col.addWidget(self.filter)
++        title_col.addWidget(self.filter)
+         self.gallery = QtWidgets.QListWidget()
+         self.gallery.setViewMode(QtWidgets.QListView.IconMode)
+         self.gallery.setIconSize(QtCore.QSize(100, 54))
+@@ -60,11 +220,23 @@ class VideoTemplatesPanel(QtWidgets.QWidget):
+         self.gallery.setMovement(QtWidgets.QListView.Static)
+         self.gallery.setWordWrap(True)
+         self.gallery.itemClicked.connect(lambda item: self.add_title(item.data(Qt.UserRole)))
+-        col.addWidget(self.gallery, 1)
++        title_col.addWidget(self.gallery, 1)
+         picture = QtWidgets.QPushButton("Picture templates (Thumbnail mode)...")
+         picture.clicked.connect(self.open_picture_templates)
+         col.addWidget(picture)
+ 
++    def use_video_template(self, tid):
++        template = next((t for t in VIDEO_TEMPLATES if t["id"] == tid), None)
++        files = self.window.selected_files()
++        if template is None:
++            return
++        if not files:
++            self.window.statusBar().showMessage("Select your clips or photos in Project Files first, then click a template.", 6000)
++            return
++        added = apply_video_template(self.window, template, files, self.text_input.text().strip())
++        self.window.statusBar().showMessage(
++            "Added %s: %d items on the timeline." % (template["name"], added) if added else "Could not add the template.", 5000)
++
+     def showEvent(self, event):
+         super().showEvent(event)
+         self.templates = TemplateStore()    # pick up styles saved since last time
+-- 
+2.36.0.windows.1
+

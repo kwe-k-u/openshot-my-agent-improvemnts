@@ -1,0 +1,1908 @@
+diff --git a/src/classes/app.py b/src/classes/app.py
+index c7d1d65..ff1337f 100644
+--- a/src/classes/app.py
++++ b/src/classes/app.py
+@@ -288,6 +288,13 @@ class OpenShotApp(QApplication):
+         # Connect our exit signals
+         self.aboutToQuit.connect(self.cleanup)
+ 
++        # Every window with a title bar stays on screen (the editor's saved place included)
++        try:
++            from classes import window_fit
++            window_fit.install(self)
++        except Exception:
++            log.warning("Could not keep windows on screen", exc_info=True)
++
+         # Show the main window using the state restored from saveGeometry().
+         self._show_main_window(self.window)
+ 
+diff --git a/src/classes/color_looks.py b/src/classes/color_looks.py
+index c9f106f..3ff18b8 100644
+--- a/src/classes/color_looks.py
++++ b/src/classes/color_looks.py
+@@ -15,21 +15,21 @@ CRUSH = [{"x": 0.0, "y": 0.0}, {"x": 0.2, "y": 0.12}, {"x": 0.8, "y": 0.88}, {"x
+ LOOKS = {
+     "auto": ("Auto", {"contrast": 0.18, "highlights": -0.08, "shadows": 0.08, "vibrance": 0.06}, {}, S_CURVE),
+     "vivid": ("Vivid", {"contrast": 0.12, "saturation": 1.28, "vibrance": 0.25}, {}, None),
+-    "warm": ("Warm", {"temperature": 0.22, "tint": 0.04, "saturation": 1.05}, {}, None),
+-    "cool": ("Cool", {"temperature": -0.22, "tint": -0.03, "saturation": 1.03}, {}, None),
++    "warm": ("Warm", {"temperature": 0.45, "tint": 0.06, "saturation": 1.05}, {}, None),
++    "cool": ("Cool", {"temperature": -0.45, "tint": -0.05, "saturation": 1.03}, {}, None),
+     "cinematic": ("Cinematic", {"contrast": 0.16, "saturation": 1.05, "shadows": 0.08},
+-                  {"shadows": ("#1f8a9c", 0.30), "highlights": ("#ff9a3c", 0.22)}, S_CURVE),
+-    "golden": ("Golden hour", {"temperature": 0.35, "tint": 0.05, "exposure": 0.1, "saturation": 1.1},
+-               {"highlights": ("#ffc36b", 0.22)}, None),
+-    "vintage": ("Vintage", {"temperature": 0.14, "saturation": 0.8, "contrast": -0.05},
+-                {"highlights": ("#ffd9a0", 0.16), "shadows": ("#3a4f6b", 0.12)},
++                  {"shadows": ("#1f8a9c", 0.45), "highlights": ("#ff9a3c", 0.33)}, S_CURVE),
++    "golden": ("Golden hour", {"temperature": 0.7, "tint": 0.08, "exposure": 0.1, "saturation": 1.1},
++               {"highlights": ("#ffc36b", 0.33)}, None),
++    "vintage": ("Vintage", {"temperature": 0.3, "saturation": 0.8, "contrast": -0.05},
++                {"highlights": ("#ffd9a0", 0.24), "shadows": ("#3a4f6b", 0.18)},
+                 [{"x": 0.0, "y": 0.10}, {"x": 1.0, "y": 0.96}]),
+     "matte": ("Matte", {"contrast": -0.1, "saturation": 0.9}, {}, [{"x": 0.0, "y": 0.14}, {"x": 1.0, "y": 0.97}]),
+     "pastel": ("Pastel", {"exposure": 0.15, "contrast": -0.15, "saturation": 0.75}, {},
+                [{"x": 0.0, "y": 0.08}, {"x": 1.0, "y": 1.0}]),
+-    "fresh": ("Fresh", {"exposure": 0.1, "saturation": 1.1, "temperature": -0.05, "tint": -0.03, "vibrance": 0.2}, {}, None),
+-    "moody": ("Moody", {"exposure": -0.15, "contrast": 0.2, "saturation": 0.8, "temperature": -0.1, "shadows": -0.1},
+-              {"shadows": ("#2a5a7a", 0.2)}, None),
++    "fresh": ("Fresh", {"exposure": 0.1, "saturation": 1.1, "temperature": -0.1, "tint": -0.05, "vibrance": 0.2}, {}, None),
++    "moody": ("Moody", {"exposure": -0.15, "contrast": 0.2, "saturation": 0.8, "temperature": -0.2, "shadows": -0.1},
++              {"shadows": ("#2a5a7a", 0.3)}, None),
+     "dramatic": ("Dramatic", {"contrast": 0.3, "highlights": -0.2, "shadows": -0.1, "saturation": 1.1, "vibrance": 0.1},
+                  {}, S_CURVE),
+     "bw": ("Black & white", {"saturation": 0.0, "contrast": 0.1}, {}, None),
+diff --git a/src/classes/color_presets.py b/src/classes/color_presets.py
+index 7894bbb..0e3ad01 100644
+--- a/src/classes/color_presets.py
++++ b/src/classes/color_presets.py
+@@ -157,8 +157,8 @@ def apply_color_grade_preset(effect_json, preset_name):
+             {"x": 1.0, "y": 1.0},
+         ])
+     elif preset_name == COLOR_PRESET_WARM_UP:
+-        _set_scalar(payload, "temperature", 0.18)
+-        _set_scalar(payload, "tint", 0.03)
++        _set_scalar(payload, "temperature", 0.4)
++        _set_scalar(payload, "tint", 0.05)
+         _set_scalar(payload, "saturation", 1.05)
+         _set_scalar(payload, "vibrance", 0.08)
+     elif preset_name == COLOR_PRESET_BOOST_COLOR:
+diff --git a/src/classes/grade_math.py b/src/classes/grade_math.py
+index d736a64..273529b 100644
+--- a/src/classes/grade_math.py
++++ b/src/classes/grade_math.py
+@@ -2,24 +2,30 @@
+  @file
+  @brief The Color Grade effect's colour math in Python, for small previews (the filter cards)
+ 
+- This mirrors libopenshot's ColorGrade::grade_point step for step (linear light, white balance, exposure in stops,
+- log contrast around middle grey, soft shadow/highlight masks, saturation and vibrance, a soft highlight shoulder,
+- then offset/lift/gain/gamma wheels) so a card looks like what the video will look like. Keep the two in step.
++ This mirrors libopenshot's ColorGrade::grade_point step for step: linear light, Bradford white balance (temperature
++ along the daylight locus in mireds, tint across it), exposure in stops, contrast / shadows / highlights on
++ brightness only, saturation and vibrance in display encoding, offset/lift/gamma/gain wheels, and a gamut fit that
++ blends toward grey instead of clipping channels. Keep the two in step.
+ """
+ 
+ import math
+ 
+ MID_GREY = 0.18
+ 
++_RGB_TO_XYZ = ((0.4124564, 0.3575761, 0.1804375), (0.2126729, 0.7151522, 0.0721750), (0.0193339, 0.1191920, 0.9503041))
++_XYZ_TO_RGB = ((3.2404542, -1.5371385, -0.4985314), (-0.9692660, 1.8760108, 0.0415560), (0.0556434, -0.2040259, 1.0572252))
++_BRADFORD = ((0.8951, 0.2664, -0.1614), (-0.7502, 1.7135, 0.0367), (0.0389, -0.0685, 1.0296))
++_BRADFORD_INV = ((0.9869929, -0.1470543, 0.1599627), (0.4323053, 0.5183603, 0.0492912), (-0.0085287, 0.0400428, 0.9684867))
++
+ 
+ def _srgb_to_linear(v):
+     return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+ 
+ 
+ def _linear_to_srgb(v):
+-    if v <= 0.0:
+-        return 0.0
+-    return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1.0 / 2.4) - 0.055
++    a = abs(v)
++    e = a * 12.92 if a <= 0.0031308 else 1.055 * a ** (1.0 / 2.4) - 0.055
++    return -e if v < 0 else e
+ 
+ 
+ def _smoothstep(edge0, edge1, x):
+@@ -31,14 +37,67 @@ def _luminance(r, g, b):
+     return 0.2126 * r + 0.7152 * g + 0.0722 * b
+ 
+ 
++def _mul(a, b):
++    return tuple(tuple(sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)) for i in range(3))
++
++
++def _locus_uv(T):
++    T = max(1700.0, min(24000.0, T))
++    t1 = 1.0 / T
++    t2, t3 = t1 * t1, t1 * t1 * t1
++    if T <= 4000.0:
++        x = -0.2661239e9 * t3 - 0.2343589e6 * t2 + 0.8776956e3 * t1 + 0.179910
++    else:
++        x = -3.0258469e9 * t3 + 2.1070379e6 * t2 + 0.2226347e3 * t1 + 0.240390
++    if T <= 2222.0:
++        y = -1.1063814 * x ** 3 - 1.34811020 * x * x + 2.18555832 * x - 0.20219683
++    elif T <= 4000.0:
++        y = -0.9549476 * x ** 3 - 1.37418593 * x * x + 2.09137015 * x - 0.16748867
++    else:
++        y = 3.0817580 * x ** 3 - 5.87338670 * x * x + 3.75112997 * x - 0.37001483
++    d = -2.0 * x + 12.0 * y + 3.0
++    return 4.0 * x / d, 6.0 * y / d
++
++
++def white_balance_matrix(temperature, tint):
++    """Linear-RGB matrix for temperature (-1 cool .. +1 warm) and tint (-1 green .. +1 magenta)."""
++    mired = 1.0e6 / 6504.0 - temperature * 70.0
++    T = 1.0e6 / mired
++    u, v = _locus_uv(T)
++    u2, v2 = _locus_uv(T * 1.02)
++    nu, nv = -(v2 - v), u2 - u
++    length = math.hypot(nu, nv)
++    nu, nv = nu / length, nv / length
++    if nv < 0:
++        nu, nv = -nu, -nv
++    # D65 sits a hair above the Planckian locus; start from it so 0 / 0 is exactly neutral (as in the C++ effect)
++    dx, dy = 0.3127, 0.3290
++    bu, bv = _locus_uv(6504.0)
++    u += 4.0 * dx / (-2.0 * dx + 12.0 * dy + 3.0) - bu
++    v += 6.0 * dy / (-2.0 * dx + 12.0 * dy + 3.0) - bv
++    u += nu * tint * 0.02
++    v += nv * tint * 0.02
++    den = 2.0 * u - 8.0 * v + 4.0
++    x, y = 3.0 * u / den, 2.0 * v / den
++    src = (x / y, 1.0, (1.0 - x - y) / y)
++    dst = (0.95047, 1.0, 1.08883)
++    ls = [sum(_BRADFORD[i][j] * src[j] for j in range(3)) for i in range(3)]
++    ld = [sum(_BRADFORD[i][j] * dst[j] for j in range(3)) for i in range(3)]
++    scale = ((ld[0] / ls[0], 0, 0), (0, ld[1] / ls[1], 0), (0, 0, ld[2] / ls[2]))
++    return _mul(_XYZ_TO_RGB, _mul(_BRADFORD_INV, _mul(scale, _mul(_BRADFORD, _RGB_TO_XYZ))))
++
++
+ def wheel_bias(colour_rgb, amount, luma=0.0):
+-    """A wheel's per-channel push: colour_rgb is (r, g, b) in 0..1."""
++    """A wheel's per-channel push: colour_rgb is (r, g, b) in 0..1. Zero-mean colour push plus brightness."""
+     avg = sum(colour_rgb) / 3.0
+-    amount *= 1.5
+-    luma *= 0.5
+     return tuple((c - avg) * amount + luma for c in colour_rgb)
+ 
+ 
++def _split(w):
++    mean = sum(w) / 3.0
++    return mean, tuple(c - mean for c in w)
++
++
+ def grade(rgb, controls, wheels=None):
+     """Grade one display RGB triple (0..1). controls: temperature, tint, exposure, contrast, highlights, shadows,
+     saturation, vibrance. wheels: {"global"|"shadows"|"midtones"|"highlights": (dr, dg, db)} from wheel_bias()."""
+@@ -52,45 +111,114 @@ def grade(rgb, controls, wheels=None):
+     vibrance = controls.get("vibrance", 0.0)
+     r, g, b = (_srgb_to_linear(c) for c in rgb)
+ 
+-    gr = math.exp(1.2 * temperature + 0.3 * tint)
+-    gg = math.exp(0.15 * temperature - 0.8 * tint)
+-    gb = math.exp(-1.6 * temperature + 0.3 * tint)
+-    norm = 1.0 / _luminance(gr, gg, gb)
+-    gain = 2.0 ** exposure
+-    r, g, b = r * gr * norm * gain, g * gg * norm * gain, b * gb * norm * gain
+-
+-    if contrast:
+-        slope = max(0.15, 1.0 + contrast)
+-        r, g, b = (MID_GREY * (c / MID_GREY) ** slope if c > 0 else c for c in (r, g, b))
++    if abs(temperature) > 1e-5 or abs(tint) > 1e-5:
++        m = white_balance_matrix(temperature, tint)
++        r, g, b = (m[i][0] * r + m[i][1] * g + m[i][2] * b for i in range(3))
+ 
+-    if shadows or highlights:
+-        stops = math.log2(max(1e-6, _luminance(r, g, b)) / MID_GREY)
+-        tone = 2.0 ** (2.0 * (shadows * (1.0 - _smoothstep(-5.0, 0.5, stops)) + highlights * _smoothstep(-0.5, 2.5, stops)))
+-        r, g, b = r * tone, g * tone, b * tone
+-
+-    y = _luminance(r, g, b)
+-    hi, lo = max(r, g, b), min(r, g, b)
+-    chroma = (hi - lo) / hi if hi > 1e-6 else 0.0
+-    sat = max(0.0, saturation * (1.0 + vibrance * (1.0 - chroma) ** 2))
+-    r, g, b = (y + (c - y) * sat for c in (r, g, b))
+-
+-    r, g, b = (_linear_to_srgb(max(0.0, c)) for c in (r, g, b))
+-    hi = max(r, g, b)
+-    if hi > 0.86:
+-        rolled = 0.86 + 0.14 * math.tanh((hi - 0.86) / 0.14)
+-        r, g, b = r * rolled / hi, g * rolled / hi, b * rolled / hi
++    gain = 2.0 ** exposure
++    r, g, b = r * gain, g * gain, b * gain
++
++    if contrast or shadows or highlights:
++        y = _luminance(r, g, b)
++        if y > 1e-6:
++            y2 = y
++            if contrast:
++                y2 = MID_GREY * (y2 / MID_GREY) ** max(0.15, 1.0 + contrast)
++            if shadows or highlights:
++                stops = math.log2(max(1e-6, y2) / MID_GREY)
++                y2 *= 2.0 ** (2.0 * (shadows * (1.0 - _smoothstep(-5.0, 0.5, stops)) + highlights * _smoothstep(-0.5, 2.5, stops)))
++            scale = min(64.0, y2 / y)
++            r, g, b = r * scale, g * scale, b * scale
++
++    r, g, b = (_linear_to_srgb(c) for c in (r, g, b))
++
++    if saturation != 1.0 or vibrance:
++        y = _luminance(r, g, b)
++        hi, lo = max(r, g, b), min(r, g, b)
++        chroma = min(1.0, max(0.0, (hi - lo) / hi)) if hi > 1e-6 else 0.0
++        sat = max(0.0, saturation * (1.0 + vibrance * (1.0 - chroma) ** 2))
++        r, g, b = (y + (c - y) * sat for c in (r, g, b))
+ 
+     if wheels:
+         zero = (0.0, 0.0, 0.0)
+-        offset, lift = wheels.get("global", zero), wheels.get("shadows", zero)
+-        gamma, gain_w = wheels.get("midtones", zero), wheels.get("highlights", zero)
++        off_l, off_d = _split(wheels.get("global", zero))
++        lift_l, lift_d = _split(wheels.get("shadows", zero))
++        gam_l, gam_d = _split(wheels.get("midtones", zero))
++        gain_l, gain_d = _split(wheels.get("highlights", zero))
+         out = []
+         for i, v in enumerate((r, g, b)):
+-            v += offset[i]
+-            v = v + lift[i] * (1.0 - v)
+-            v *= max(0.0, 1.0 + 1.5 * gain_w[i])
+-            if gamma[i] and v > 0:
+-                v = v ** (1.0 / max(0.2, 1.0 + 2.0 * gamma[i]))
++            v += 0.20 * (off_d[i] + off_l)
++            v += 0.30 * (lift_d[i] + lift_l) * (1.0 - min(1.0, max(0.0, v)))
++            v *= math.exp(0.8 * gain_d[i]) * max(0.0, 1.0 + 0.8 * gain_l)
++            if v > 0 and (gam_d[i] or gam_l):
++                v = v ** math.exp(-0.7 * (gam_d[i] + gam_l))
+             out.append(v)
+         r, g, b = out
++
++    y = _luminance(r, g, b)
++    lo = min(r, g, b)
++    if lo < 0.0:
++        if y <= 0.0:
++            r = g = b = 0.0
++        else:
++            t = y / (y - lo)
++            r, g, b = (y + (c - y) * t for c in (r, g, b))
++    hi = max(r, g, b)
++    if hi > 1.0:
++        y = _luminance(r, g, b)
++        if y >= 1.0:
++            r = g = b = 1.0
++        else:
++            t = (1.0 - y) / (hi - y)
++            r, g, b = (y + (c - y) * t for c in (r, g, b))
+     return tuple(min(1.0, max(0.0, c)) for c in (r, g, b))
++
++
++# ------------------------------------------------------------------ white balance from a picked pixel
++def estimate_source(displayed, controls, wheels=None, steps=40):
++    """The picture's own colour behind a pixel that is shown with `controls` already applied. grade() is not
++    exactly invertible (clipping), so this walks toward the colour that grades to what is shown."""
++    source = tuple(displayed)
++    for _ in range(steps):
++        now = grade(source, controls, wheels)
++        error = [d - n for d, n in zip(displayed, now)]
++        if max(abs(e) for e in error) < 1e-4:
++            break
++        source = tuple(min(1.0, max(0.0, s + 0.8 * e)) for s, e in zip(source, error))
++    return source
++
++
++def _wb_residual(linear, temperature, tint):
++    m = white_balance_matrix(temperature, tint)
++    out = [m[i][0] * linear[0] + m[i][1] * linear[1] + m[i][2] * linear[2] for i in range(3)]
++    mean = max(1e-9, sum(out) / 3.0)
++    return (out[0] - mean) / mean, (out[2] - mean) / mean
++
++
++def solve_white_balance(source_rgb):
++    """Temperature and tint (-1..1) that make this display colour (0..1) neutral grey, or None when the pixel is
++    too dark or too bright to say anything about the light. The second value says the pixel was so coloured that
++    the answer ran into the end of the sliders."""
++    linear = [_srgb_to_linear(min(1.0, max(0.0, c))) for c in source_rgb]
++    if max(linear) < 0.02 or min(linear) > 0.98 and max(linear) - min(linear) < 1e-4:
++        return None
++    t = n = 0.0
++    h = 1e-3
++    for _ in range(40):
++        e0, e1 = _wb_residual(linear, t, n)
++        if abs(e0) < 1e-6 and abs(e1) < 1e-6:
++            break
++        a0, a1 = _wb_residual(linear, t + h, n)
++        b0, b1 = _wb_residual(linear, t, n + h)
++        j00, j10, j01, j11 = (a0 - e0) / h, (a1 - e1) / h, (b0 - e0) / h, (b1 - e1) / h
++        det = j00 * j11 - j01 * j10
++        if abs(det) < 1e-12:
++            break
++        dt = -(j11 * e0 - j01 * e1) / det
++        dn = -(-j10 * e0 + j00 * e1) / det
++        t = min(1.0, max(-1.0, t + 0.8 * dt))
++        n = min(1.0, max(-1.0, n + 0.8 * dn))
++    e0, e1 = _wb_residual(linear, t, n)
++    if abs(t) < 0.01 and abs(n) < 0.01:    # a grey needs nothing; the slider steps are 0.01 anyway
++        t = n = 0.0
++    return t, n, (abs(e0) > 0.02 or abs(e1) > 0.02)
+diff --git a/src/classes/mcp/tools.py b/src/classes/mcp/tools.py
+index baf1d4d..478a24d 100644
+--- a/src/classes/mcp/tools.py
++++ b/src/classes/mcp/tools.py
+@@ -92,7 +92,19 @@ class Context:
+         return float(fps["num"]) / float(fps["den"])
+ 
+     def audio_panel(self):
+-        return self.window._ensure_audio_dock().widget()
++        window = self.window
++        existed = getattr(window, "dockAudioTools", None) is not None
++        dock = window._ensure_audio_dock()
++        if not existed:
++            # Built only so the agent can use its functions: nothing has placed it in a workspace, so left alone
++            # it floats over whatever page is open (e.g. on top of the photo editor's panels).
++            try:
++                from qt_api import Qt
++                if window.dockWidgetArea(dock) == Qt.NoDockWidgetArea and not dock.isFloating():
++                    dock.hide()
++            except Exception:
++                dock.hide()
++        return dock.widget()
+ 
+     def thumbnail_editor(self):
+         window = self.window
+@@ -382,7 +394,10 @@ def thumbnail_get(ctx, args):
+                  index=number)
+             for number, item in enumerate(page["items"])]})
+     return {"width": editor.width_px, "height": editor.height_px, "current_page": editor.current + 1,
+-            "page_count": len(pages), "pages": pages, "note": "page numbers start at 1; pass page to the other thumbnail tools"}
++            "page_count": len(pages), "pages": pages,
++            "open_set": editor.set_index + 1, "open_set_name": editor.set_names()[editor.set_index], "set_count": len(editor.sets),
++            "note": "page numbers start at 1 and belong to the open page set; pass page to the other thumbnail tools "
++                    "(openshot_thumbnail_sets opens another set)"}
+ 
+ 
+ def thumbnail_set_canvas(ctx, args):
+@@ -394,7 +409,14 @@ def thumbnail_set_canvas(ctx, args):
+ def thumbnail_apply_template(ctx, args):
+     with on_page(ctx, args) as editor:
+         editor.apply_canvas_template(args["template_id"])
+-    return thumbnail_get(ctx, {})
++        editor.snapshot_page()
++        number = editor.current
++        page = editor.pages[number]
++        items = [dict({k: v for k, v in item.items() if k in ("kind", "name", "x", "y", "w", "h", "rot", "opacity", "text", "key", "color", "size")},
++                      index=index) for index, item in enumerate(page["items"])]
++    # Only the page the template went on: the whole design gets long with many pages (openshot_thumbnail_get has it all).
++    return {"page": number + 1, "page_count": len(editor.pages), "open_set": editor.set_index + 1,
++            "background": page["bg"], "items": items}
+ 
+ 
+ def thumbnail_add(ctx, args):
+@@ -603,6 +625,55 @@ def thumbnail_page(ctx, args):
+         return {"pages": len(editor.pages), "current_page": editor.current + 1}
+ 
+ 
++def _set_summary(editor):
++    """The page sets of the photo editor (1-based numbers) and which one is open."""
++    editor.snapshot_page()
++    sets = [{"set": number + 1, "name": name, "pages": len(editor.set_pages(number)), "open": number == editor.set_index}
++            for number, name in enumerate(editor.set_names())]
++    return {"sets": sets, "open_set": editor.set_index + 1, "open_set_name": editor.set_names()[editor.set_index]}
++
++
++def _set_number(editor, args, required=True):
++    value = args.get("set")
++    if value is None:
++        if required:
++            raise ToolError("set is required (a set number from action=list)")
++        return editor.set_index
++    number = int(value) - 1
++    if not 0 <= number < len(editor.sets):
++        raise ToolError("set must be between 1 and %d" % len(editor.sets))
++    return number
++
++
++def thumbnail_sets(ctx, args):
++    """List, open, add, duplicate, rename or delete the photo editor's page sets. The page tools always work on
++    the open set, so open (or add) a set first and then edit its pages."""
++    editor = ctx.thumbnail_editor()
++    action = args.get("action") or "list"
++    name = (args.get("name") or "").strip() or None
++    if action == "list":
++        return _set_summary(editor)
++    if action == "switch":
++        editor.switch_set(_set_number(editor, args))
++    elif action == "add":
++        editor.add_set(duplicate=False, name=name)
++    elif action == "duplicate":
++        editor.switch_set(_set_number(editor, args, required=False))
++        editor.add_set(duplicate=True, name=name)
++    elif action == "rename":
++        if not name:
++            raise ToolError("name is required to rename a set")
++        editor.rename_set(_set_number(editor, args, required=False), name)
++    elif action == "delete":
++        if len(editor.sets) < 2:
++            raise ToolError("A design needs at least one page set.")
++        editor.delete_set(_set_number(editor, args))
++    else:
++        raise ToolError("action must be list, switch, add, duplicate, rename or delete")
++    editor._refresh_set_tabs()
++    return _set_summary(editor)
++
++
+ def ui_state(ctx, args):
+     window = ctx.window
+     editor = window.thumbnail_editor
+@@ -611,6 +682,7 @@ def ui_state(ctx, args):
+         editor.snapshot_page()
+         state["thumbnail"] = {"open": True, "current_page": editor.current + 1, "pages": [
+             {"page": i + 1, "items": len(p["items"]), "background": p["bg"]} for i, p in enumerate(editor.pages)]}
++        state["thumbnail"].update(_set_summary(editor))
+     else:
+         state["thumbnail"] = {"open": False}
+     return state
+@@ -1061,6 +1133,12 @@ def build_tools():
+         S({"steps": INT, "to_step": INT, "all": BOOL}), agent_undo)
+     add("openshot_thumbnail_page", "thumbnail", "Add, duplicate or delete a page of the photo editor, or set a page background colour.",
+         S({"action": STR, "page": INT, "color": STR}, ["action"]), thumbnail_page)
++    add("openshot_thumbnail_sets", "thumbnail", "Page sets of the photo editor (like separate carousels in one project, each exported to its "
++        "own folder): action = list (default), switch (open set N), add (new empty set, opened), duplicate (copy set N or the open "
++        "one, opened), rename (set N or the open one) or delete (set N). Sets are numbered from 1. The page tools always work on the "
++        "open set, so open a set before editing its pages.",
++        S({"action": STR, "set": INT, "name": STR}), thumbnail_sets,
++        needs=lambda a: {"observe"} if (a.get("action") or "list") == "list" else {"thumbnail"})
+     add("openshot_list_slots", "observe", "Where every picture sits, without changing anything: thumbnail photo frames (position, size, rotation, "
+         "bounds, corner radius, picture, zoom/focus, crop and enlargement) and video/picture clips on the timeline (track, time, length, size, "
+         "position, rotation, opacity, crop mode). scope: all, thumbnail or video; page and layer narrow it.",
+diff --git a/src/classes/project_data.py b/src/classes/project_data.py
+index ec48a76..ca1acbd 100644
+--- a/src/classes/project_data.py
++++ b/src/classes/project_data.py
+@@ -1083,6 +1083,12 @@ class ProjectDataStore(JsonDataStore, UpdateInterface):
+         import openshot
+ 
+         log.info("Saving project file: %s", file_path)
++        # Edits made while this save runs (autosave is threaded; an agent can be mid-batch) are not in the
++        # file, so they must keep the project marked unsaved.
++        try:
++            version_at_start = get_app().updates.data_version
++        except Exception:
++            version_at_start = None
+         self._restore_clip_file_references()
+ 
+         # Move all temp files (i.e. Blender Animations, Titles, Thumbnails, Protobuf files) to the project folder
+@@ -1119,7 +1125,13 @@ class ProjectDataStore(JsonDataStore, UpdateInterface):
+             info.PROXY_PATH = os.path.join(get_assets_path(self.current_filepath), "optimized")
+ 
+             self.add_to_recent_files(file_path)
+-            self.has_unsaved_changes = False
++            try:
++                changed_during_save = (version_at_start is not None
++                                       and get_app().updates.data_version != version_at_start)
++            except Exception:
++                changed_during_save = False
++            if not changed_during_save:
++                self.has_unsaved_changes = False
+ 
+     def _write_project(self, file_path, data, path_mode, previous_path):
+         """Write the project file in the project worker process (JSON, relative paths, safe replace). In this
+diff --git a/src/classes/window_fit.py b/src/classes/window_fit.py
+new file mode 100644
+index 0000000..ac38b6a
+--- /dev/null
++++ b/src/classes/window_fit.py
+@@ -0,0 +1,124 @@
++"""
++ @file
++ @brief Keeps every window with a title bar inside the screen's work area
++
++ On a small or scaled screen (for example 1920x1080 at 125 %, a 1536x824 work area) a window can open taller than the
++ screen, or be restored where it was on a bigger one, so its title bar and close button end up off screen. Whenever a
++ window with a title bar is shown, it is made to fit: shrunk to the work area if it is too big (as far as its content
++ allows) and moved so the whole frame, and above all the title bar, is on screen. Popups, tool tips, splash screens,
++ frameless overlays and maximized or full-screen windows are left alone.
++"""
++
++from qt_api import QApplication, QEvent, QObject, QRect, Qt, QTimer
++
++SKIP_TYPES = (Qt.Popup, Qt.ToolTip, Qt.SplashScreen, Qt.Desktop, Qt.SubWindow)
++# typical Windows frame at 100 %, used only before the real frame is known
++GUESS = (8, 31, 8, 8)
++
++
++def _screen_for(widget):
++    from qt_api import QGuiApplication
++    frame = widget.frameGeometry()
++    screen = QGuiApplication.screenAt(frame.center())
++    if screen is None:
++        parent = widget.parentWidget()
++        if parent is not None and parent.isVisible():
++            screen = QGuiApplication.screenAt(parent.frameGeometry().center())
++    if screen is None:
++        handle = widget.windowHandle()
++        screen = handle.screen() if handle is not None else None
++    return screen or QGuiApplication.primaryScreen()
++
++
++def should_fit(widget):
++    if widget is None or not widget.isWindow() or not widget.isVisible():
++        return False
++    if widget.property("keepOffScreen"):
++        return False
++    flags = int(widget.windowFlags())
++    kind = flags & int(Qt.WindowType_Mask)
++    if kind in [int(t) for t in SKIP_TYPES] or flags & int(Qt.FramelessWindowHint):
++        return False
++    if int(widget.windowState()) & int(Qt.WindowMaximized | Qt.WindowFullScreen | Qt.WindowMinimized):
++        return False
++    return True
++
++
++def frame_margins(widget):
++    """(left, top, right, bottom) of the window frame around the client area."""
++    frame, geo = widget.frameGeometry(), widget.geometry()
++    margins = (geo.left() - frame.left(), geo.top() - frame.top(),
++               frame.right() - geo.right(), frame.bottom() - geo.bottom())
++    if margins[1] <= 0:     # not decorated yet
++        return GUESS
++    return margins
++
++
++def fitted(geo, margins, avail, minimum):
++    """Where the client area should go so the frame fits `avail`. Pure so it can be tested."""
++    left, top, right, bottom = margins
++    max_w = max(1, avail.width() - left - right)
++    max_h = max(1, avail.height() - top - bottom)
++    width = max(min(geo.width(), max_w), min(minimum[0], max_w))
++    height = max(min(geo.height(), max_h), min(minimum[1], max_h))
++    frame_w, frame_h = width + left + right, height + top + bottom
++    x = geo.x() - left
++    y = geo.y() - top
++    x = min(x, avail.x() + avail.width() - frame_w)
++    y = min(y, avail.y() + avail.height() - frame_h)
++    x = max(x, avail.x())
++    y = max(y, avail.y())          # the title bar wins over the bottom edge
++    return QRect(x + left, y + top, width, height)
++
++
++def fit(widget):
++    """Make a shown window fit its screen. Returns True if it moved or changed size."""
++    try:
++        if not should_fit(widget):
++            return False
++        screen = _screen_for(widget)
++        if screen is None:
++            return False
++        avail = screen.availableGeometry()
++        margins = frame_margins(widget)
++        geo = widget.geometry()
++        # Content that cannot get smaller than the screen is squeezed rather than left unreachable
++        hint = widget.minimumSizeHint()
++        minimum = (max(widget.minimumWidth(), hint.width() if hint.isValid() else 0),
++                   max(widget.minimumHeight(), hint.height() if hint.isValid() else 0))
++        target = fitted(geo, margins, avail, minimum)
++        if target == geo:
++            return False
++        max_w = avail.width() - margins[0] - margins[2]
++        max_h = avail.height() - margins[1] - margins[3]
++        if widget.minimumWidth() > max_w or widget.minimumHeight() > max_h:
++            widget.setMinimumSize(min(widget.minimumWidth(), max_w), min(widget.minimumHeight(), max_h))
++        if target.size() != geo.size():
++            widget.resize(target.size())
++        widget.move(target.x() - margins[0], target.y() - margins[1])    # move() places the frame
++        return True
++    except RuntimeError:     # deleted while waiting
++        return False
++
++
++class WindowFitter(QObject):
++    """Installed on the application: fits each window when it is shown, and again once its layout has settled."""
++
++    def __init__(self, app):
++        super().__init__(app)
++        self._show = QEvent.Show
++        app.installEventFilter(self)
++
++    def eventFilter(self, obj, event):
++        if event.type() == self._show and obj.isWidgetType() and obj.isWindow():
++            QTimer.singleShot(0, lambda w=obj: fit(w))
++            QTimer.singleShot(400, lambda w=obj: fit(w))
++        return False
++
++
++def install(app=None):
++    app = app or QApplication.instance()
++    fitter = getattr(app, "_window_fitter", None)
++    if fitter is None:
++        fitter = app._window_fitter = WindowFitter(app)
++    return fitter
+diff --git a/src/settings/_default.settings b/src/settings/_default.settings
+index b1ea658..4b9a3d0 100644
+--- a/src/settings/_default.settings
++++ b/src/settings/_default.settings
+@@ -285,6 +285,13 @@
+     "category": "Qt",
+     "setting": "shell-workspace"
+   },
++  {
++    "value": false,
++    "title": "",
++    "type": "hidden",
++    "category": "Qt",
++    "setting": "shell-timeline-wide"
++  },
+   {
+     "value": "media",
+     "title": "",
+diff --git a/src/tests/test_color_export.py b/src/tests/test_color_export.py
+new file mode 100644
+index 0000000..5903d88
+--- /dev/null
++++ b/src/tests/test_color_export.py
+@@ -0,0 +1,143 @@
++"""Preview and export must show the same picture: the grade is the same code in both, and the exported file has to
++be tagged with the colour matrix it was encoded with so that other players decode it the way the editor did."""
++import json
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++
++PATH = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
++if PATH not in sys.path:
++    sys.path.append(PATH)
++
++import openshot  # noqa: E402
++from qt_api import QApplication, QImage, QColor, QPainter  # noqa: E402
++
++APP = QApplication.instance() or QApplication([])
++
++PATCHES = [(128, 128, 128), (200, 200, 200), (60, 60, 60), (224, 172, 140),
++           (90, 140, 220), (70, 150, 60), (200, 40, 40), (180, 180, 170)]
++FFMPEG = shutil.which("ffmpeg")
++FFPROBE = shutil.which("ffprobe")
++
++
++def constant(value):
++    return {"Points": [{"co": {"X": 1.0, "Y": float(value)}, "interpolation": 0}]}
++
++
++def make_chart(path, width, height):
++    image = QImage(width, height, QImage.Format_RGB888)
++    painter = QPainter(image)
++    step = width // len(PATCHES)
++    for index, rgb in enumerate(PATCHES):
++        painter.fillRect(index * step, 0, step, height, QColor(*rgb))
++    painter.end()
++    image.save(path)
++    return step
++
++
++def make_timeline(source, width, height, grade=None):
++    timeline = openshot.Timeline(width, height, openshot.Fraction(30, 1), 44100, 2, openshot.LAYOUT_STEREO)
++    clip = openshot.Clip(source)
++    clip.Layer(1)
++    clip.End(2.0)
++    effect = None
++    if grade:
++        effect = openshot.EffectInfo().CreateEffect("ColorGrade")
++        effect.SetJson(json.dumps(grade))
++        clip.AddEffect(effect)
++    timeline.AddClip(clip)
++    timeline.Open()
++    timeline.keep_alive = (clip, effect)    # the Python wrappers own the clip and effect
++    return timeline
++
++
++def export(timeline, path, width, height, frames=6):
++    writer = openshot.FFmpegWriter(path)
++    writer.SetVideoOptions(True, "libx264", openshot.Fraction(30, 1), width, height,
++                           openshot.Fraction(1, 1), False, False, 20000000)
++    writer.PrepareStreams()
++    writer.WriteHeader()
++    writer.Open()
++    writer.WriteFrame(timeline, 1, frames)
++    writer.WriteTrailer()
++    writer.Close()
++
++
++def patch_colours(image, step, height):
++    return [tuple(c * 255 for c in (image.pixelColor(i * step + step // 2, height // 2).redF(),
++                                     image.pixelColor(i * step + step // 2, height // 2).greenF(),
++                                     image.pixelColor(i * step + step // 2, height // 2).blueF()))
++            for i in range(len(PATCHES))]
++
++
++GRADE = {"class_name": "ColorGrade", "type": "ColorGrade", "id": "g1", "layer": 0, "position": 0, "start": 0,
++         "end": 3, "duration": 3, "temperature": constant(0.5), "contrast": constant(0.2), "saturation": constant(1.2)}
++
++
++@unittest.skipUnless(FFMPEG and FFPROBE, "ffmpeg / ffprobe not on the path")
++class ExportMatchesPreview(unittest.TestCase):
++    def setUp(self):
++        self.dir = tempfile.mkdtemp(prefix="osh-colour-")
++
++    def tearDown(self):
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def run_case(self, width, height, expected_space):
++        source = os.path.join(self.dir, "chart.png")
++        step = make_chart(source, width, height)
++        out = os.path.join(self.dir, "out.mp4")
++        timeline = make_timeline(source, width, height, GRADE)
++        export(timeline, out, width, height)
++        timeline.Close()
++
++        preview_timeline = make_timeline(source, width, height, GRADE)
++        preview_png = os.path.join(self.dir, "preview.png")
++        preview_timeline.GetFrame(3).Save(preview_png, 1.0)
++        preview_timeline.Close()
++
++        tags = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v", "-show_entries",
++                               "stream=color_space,color_range,color_primaries,color_transfer", "-of", "json", out],
++                              capture_output=True, text=True, check=True)
++        stream = json.loads(tags.stdout)["streams"][0]
++        self.assertEqual(stream.get("color_space"), expected_space)
++        self.assertEqual(stream.get("color_primaries"), expected_space)
++        self.assertEqual(stream.get("color_range"), "tv")
++
++        decoded_png = os.path.join(self.dir, "decoded.png")
++        subprocess.run([FFMPEG, "-v", "error", "-y", "-i", out, "-vf", r"select=eq(n\,3)", "-vframes", "1", decoded_png],
++                       check=True)
++        preview = patch_colours(QImage(preview_png), step, height)
++        decoded = patch_colours(QImage(decoded_png), step, height)
++        for patch, (a, b) in enumerate(zip(preview, decoded)):
++            for channel in range(3):
++                self.assertLessEqual(abs(a[channel] - b[channel]), 5,
++                                     "patch %d channel %d: preview %s, export %s" % (patch, channel, a, b))
++
++    def test_hd_export_is_rec709_and_matches_preview(self):
++        self.run_case(1280, 720, "bt709")
++
++    def test_sd_export_is_rec601_and_matches_preview(self):
++        self.run_case(640, 360, "smpte170m")
++
++    def test_ungraded_export_keeps_the_original_colours(self):
++        source = os.path.join(self.dir, "chart.png")
++        step = make_chart(source, 1280, 720)
++        out = os.path.join(self.dir, "plain.mp4")
++        timeline = make_timeline(source, 1280, 720)
++        export(timeline, out, 1280, 720)
++        timeline.Close()
++        decoded_png = os.path.join(self.dir, "plain.png")
++        subprocess.run([FFMPEG, "-v", "error", "-y", "-i", out, "-vf", r"select=eq(n\,3)", "-vframes", "1", decoded_png],
++                       check=True)
++        decoded = patch_colours(QImage(decoded_png), step, 720)
++        for patch, (expected, got) in enumerate(zip(PATCHES, decoded)):
++            for channel in range(3):
++                self.assertLessEqual(abs(expected[channel] - got[channel]), 5,
++                                     "patch %d: expected %s, got %s" % (patch, expected, got))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/tests/test_color_presets.py b/src/tests/test_color_presets.py
+index c6aec4f..5af3493 100644
+--- a/src/tests/test_color_presets.py
++++ b/src/tests/test_color_presets.py
+@@ -44,8 +44,8 @@ class ColorPresetTests(unittest.TestCase):
+     def test_warm_up_and_boost_color_set_expected_primary_controls(self):
+         warm = apply_color_grade_preset({}, COLOR_PRESET_WARM_UP)
+         boost = apply_color_grade_preset({}, COLOR_PRESET_BOOST_COLOR)
+-        self.assertEqual(warm["temperature"]["Points"][0]["co"]["Y"], 0.18)
+-        self.assertEqual(warm["tint"]["Points"][0]["co"]["Y"], 0.03)
++        self.assertEqual(warm["temperature"]["Points"][0]["co"]["Y"], 0.4)
++        self.assertEqual(warm["tint"]["Points"][0]["co"]["Y"], 0.05)
+         self.assertEqual(boost["saturation"]["Points"][0]["co"]["Y"], 1.18)
+         self.assertEqual(boost["vibrance"]["Points"][0]["co"]["Y"], 0.22)
+ 
+diff --git a/src/tests/test_grade_math.py b/src/tests/test_grade_math.py
+new file mode 100644
+index 0000000..2f310e9
+--- /dev/null
++++ b/src/tests/test_grade_math.py
+@@ -0,0 +1,71 @@
++"""The Python mirror of the Color Grade math: neutrality, direction of white balance and the white-balance picker."""
++import unittest
++
++from classes import grade_math as gm
++
++
++class GradeMathTests(unittest.TestCase):
++    def test_neutral_is_identity(self):
++        for v in (0.0, 0.1, 0.5, 0.95, 1.0):
++            for got in gm.grade((v, v, v), {}):
++                self.assertAlmostEqual(got, v, places=9)
++
++    def test_greys_stay_neutral_under_tone_controls(self):
++        controls = {"exposure": 0.4, "contrast": 0.3, "shadows": 0.2, "highlights": -0.2, "saturation": 1.3}
++        for v in (0.1, 0.4, 0.8):
++            r, g, b = gm.grade((v, v, v), controls)
++            self.assertAlmostEqual(r, g, places=6)
++            self.assertAlmostEqual(g, b, places=6)
++
++    def test_warm_is_warmer_and_cool_is_cooler(self):
++        warm = gm.grade((0.5, 0.5, 0.5), {"temperature": 0.5})
++        cool = gm.grade((0.5, 0.5, 0.5), {"temperature": -0.5})
++        self.assertGreater(warm[0], warm[2])
++        self.assertGreater(cool[2], cool[0])
++
++    def test_tint_goes_green_to_magenta(self):
++        magenta = gm.grade((0.5, 0.5, 0.5), {"tint": 0.6})
++        green = gm.grade((0.5, 0.5, 0.5), {"tint": -0.6})
++        self.assertLess(magenta[1], magenta[0])
++        self.assertGreater(green[1], green[0])
++
++    def test_warm_stays_modest(self):
++        # The old grade turned grey 0.5 into (0.545, 0.492, 0.431) at 0.18; the same slider must stay subtle now.
++        r, _g, b = gm.grade((0.5, 0.5, 0.5), {"temperature": 0.18})
++        self.assertLess(r - b, 0.06)
++
++    def test_out_of_range_colour_keeps_its_brightness_and_hue_order(self):
++        r, g, b = gm.grade((0.9, 0.8, 0.5), {"exposure": 1.0})
++        self.assertTrue(0.0 <= min(r, g, b) and max(r, g, b) <= 1.0)
++        self.assertGreaterEqual(r, g)
++        self.assertGreaterEqual(g, b)
++
++    def test_picker_finds_no_correction_for_a_grey(self):
++        t, n, clipped = gm.solve_white_balance((0.5, 0.5, 0.5))
++        self.assertAlmostEqual(t, 0.0, places=3)
++        self.assertAlmostEqual(n, 0.0, places=3)
++        self.assertFalse(clipped)
++
++    def test_picker_undoes_a_cast(self):
++        for temperature, tint in ((0.5, 0.0), (-0.4, 0.2), (0.3, -0.3)):
++            cast = gm.grade((0.45, 0.45, 0.45), {"temperature": temperature, "tint": tint})
++            t, n, _ = gm.solve_white_balance(cast)
++            fixed = gm.grade(cast, {"temperature": t, "tint": n})
++            # after the picker's correction the pixel is neutral again
++            self.assertLess(max(fixed) - min(fixed), 0.01, (temperature, tint, fixed))
++
++    def test_picker_sees_through_the_current_grade(self):
++        controls = {"temperature": 0.4, "contrast": 0.2, "saturation": 1.2}
++        shown = gm.grade((0.4, 0.4, 0.4), controls)
++        source = gm.estimate_source(shown, controls)
++        for a, b in zip(source, (0.4, 0.4, 0.4)):
++            self.assertAlmostEqual(a, b, places=2)
++
++    def test_picker_ignores_black_and_reports_extreme_colours(self):
++        self.assertIsNone(gm.solve_white_balance((0.0, 0.0, 0.0)))
++        _t, _n, clipped = gm.solve_white_balance((1.0, 0.0, 0.0))
++        self.assertTrue(clipped)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/tests/test_thumbnail_set_dirty.py b/src/tests/test_thumbnail_set_dirty.py
+new file mode 100644
+index 0000000..aa9400e
+--- /dev/null
++++ b/src/tests/test_thumbnail_set_dirty.py
+@@ -0,0 +1,63 @@
++"""Page sets and the unsaved flag: switching sets must not make unsaved edits look saved."""
++import unittest
++
++
++class ThumbnailSetDirtyTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        from qt_api import QtWidgets
++        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
++
++    def setUp(self):
++        from windows.thumbnail_editor import ThumbnailEditor
++        self.editor = ThumbnailEditor(None)
++        self.editor.add_set(duplicate=False, name="Second")
++        self.editor.add_set(duplicate=False, name="Third")
++        self.editor.switch_set(0)
++        self.editor.mark_saved()
++
++    def edit_open_set(self):
++        self.editor.add_text("hello", 60)
++        item = self.editor.single_item()
++        self.editor._after_change(item, True)
++
++    def test_starts_clean(self):
++        self.assertFalse(self.editor.is_dirty())
++
++    def test_edit_is_dirty(self):
++        self.edit_open_set()
++        self.assertTrue(self.editor.is_dirty())
++
++    def test_switching_set_keeps_unsaved_edit(self):
++        self.edit_open_set()
++        self.editor.switch_set(2)
++        self.assertTrue(self.editor.is_dirty(), "edit in the set that was left must still count as unsaved")
++        self.editor.switch_set(1)
++        self.assertTrue(self.editor.is_dirty())
++
++    def test_save_clears_it(self):
++        self.edit_open_set()
++        self.editor.switch_set(1)
++        self.editor.mark_saved()
++        self.assertFalse(self.editor.is_dirty())
++        self.editor.switch_set(0)
++        self.assertFalse(self.editor.is_dirty())
++
++    def test_set_changes_count(self):
++        self.editor.rename_set(1, "Renamed")
++        self.assertTrue(self.editor.is_dirty())
++        self.editor.mark_saved()
++        self.editor.add_set(duplicate=True, name="Copy")
++        self.assertTrue(self.editor.is_dirty())
++        self.editor.mark_saved()
++        self.editor.delete_set(len(self.editor.sets) - 1)
++        self.assertTrue(self.editor.is_dirty())
++
++    def test_loading_a_design_is_clean(self):
++        self.edit_open_set()
++        self.editor.load_design(self.editor.design_dict())
++        self.assertFalse(self.editor.is_dirty())
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/tests/test_white_picker.py b/src/tests/test_white_picker.py
+new file mode 100644
+index 0000000..7060fda
+--- /dev/null
++++ b/src/tests/test_white_picker.py
+@@ -0,0 +1,138 @@
++"""The white-balance eyedropper: sampling the preview and turning a click into Temperature / Tint."""
++import os
++import sys
++import unittest
++
++PATH = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
++if PATH not in sys.path:
++    sys.path.append(PATH)
++
++from qt_api import QApplication, QImage, QColor, QPoint, QRect  # noqa: E402
++
++from classes import grade_math  # noqa: E402
++from windows.white_picker import WhitePicker  # noqa: E402
++
++APP = QApplication.instance() or QApplication([])
++
++
++class FakePreview:
++    """Just enough of the video widget: a frame drawn in a letterboxed viewport."""
++
++    def __init__(self, image, viewport=QRect(0, 50, 400, 225), size=(400, 325)):
++        self.current_image = image
++        self._viewport = viewport
++        self._size = size
++        self.cursor = None
++
++    def width(self):
++        return self._size[0]
++
++    def height(self):
++        return self._size[1]
++
++    def centeredViewport(self, _w, _h):
++        return self._viewport
++
++    def setCursor(self, cursor):
++        self.cursor = cursor
++
++    def unsetCursor(self):
++        self.cursor = None
++
++
++class FakeClick:
++    def __init__(self, x, y, button=1):
++        self._pos = QPoint(x, y)
++        self._button = button
++
++    def pos(self):
++        return self._pos
++
++    def button(self):
++        return self._button
++
++
++class WhitePickerTests(unittest.TestCase):
++    def setUp(self):
++        self.image = QImage(160, 90, QImage.Format_RGB32)
++        self.image.fill(QColor(120, 130, 160))     # a bluish picture
++        self.preview = FakePreview(self.image)
++        self.picker = WhitePicker.__new__(WhitePicker)    # no Qt parent needed for the fake
++        WhitePicker.__init__(self.picker, None)
++        self.picker.vw = self.preview
++
++    def test_samples_the_colour_under_the_click(self):
++        r, g, b = self.picker.sample(QPoint(200, 150))
++        self.assertAlmostEqual(r, 120 / 255, places=2)
++        self.assertAlmostEqual(g, 130 / 255, places=2)
++        self.assertAlmostEqual(b, 160 / 255, places=2)
++
++    def test_a_click_outside_the_picture_picks_nothing(self):
++        self.assertIsNone(self.picker.sample(QPoint(200, 10)))     # in the letterbox bar above the frame
++
++    def test_picking_ends_the_pick_and_reports_the_colour(self):
++        got = []
++        self.picker.picked.connect(got.append)
++        self.picker.arm()
++        self.assertIsNotNone(self.preview.cursor)
++        self.assertTrue(self.picker.handle_press(FakeClick(200, 150)))
++        self.assertEqual(len(got), 1)
++        self.assertIsNone(self.preview.cursor)
++        self.assertFalse(self.picker.handle_press(FakeClick(200, 150)))    # no longer armed: click passes through
++
++    def test_right_click_cancels(self):
++        got, cancelled = [], []
++        self.picker.picked.connect(got.append)
++        self.picker.cancelled.connect(lambda: cancelled.append(1))
++        self.picker.arm()
++        self.assertTrue(self.picker.handle_press(FakeClick(200, 150, button=2)))
++        self.assertEqual((got, cancelled), ([], [1]))
++
++    def test_a_bluish_pick_asks_for_a_warmer_balance(self):
++        rgb = self.picker.sample(QPoint(200, 150))
++        t, n, _ = grade_math.solve_white_balance(grade_math.estimate_source(rgb, {}))
++        self.assertGreater(t, 0.0)    # the light was cool, so the correction warms the picture
++        fixed = grade_math.grade(rgb, {"temperature": t, "tint": n})
++        self.assertLess(max(fixed) - min(fixed), 0.01)
++
++
++if __name__ == "__main__":
++    unittest.main()
++
++
++class PanelFlowTests(unittest.TestCase):
++    """What the Color panel writes after a pick (without building the whole window)."""
++
++    def make_panel(self, clip_data):
++        from unittest import mock
++        from windows.color_panel import ColorPanel
++        panel = ColorPanel.__new__(ColorPanel)
++        clip = mock.Mock(data=clip_data)
++        panel.targets = lambda: [clip]
++        panel._pending = {}
++        panel.written = None
++        panel.pick_white_button = mock.Mock()
++        panel._begin_drag = lambda: None
++        panel._commit = lambda: setattr(panel, "written", dict(panel._pending))
++        panel.refresh = lambda: None
++        return panel
++
++    def test_pick_writes_temperature_and_tint_in_slider_units(self):
++        panel = self.make_panel({})
++        panel._white_picked((120 / 255, 130 / 255, 160 / 255))    # bluish
++        self.assertGreater(panel.written["temperature"], 5)           # warms it
++        self.assertTrue(-100 <= panel.written["tint"] <= 100)
++        self.assertEqual(set(panel.written), {"temperature", "tint"})    # one undo step for both
++
++    def test_a_grey_pick_resets_to_neutral(self):
++        panel = self.make_panel({})
++        panel._white_picked((0.5, 0.5, 0.5))
++        self.assertEqual(panel.written, {"temperature": 0, "tint": 0})
++
++    def test_a_black_pick_changes_nothing(self):
++        from unittest import mock
++        panel = self.make_panel({})
++        with mock.patch("windows.color_panel.get_app") as get_app:
++            panel._white_picked((0.0, 0.0, 0.0))
++            get_app.return_value.window.statusBar.showMessage.assert_called_once()
++        self.assertIsNone(panel.written)
+diff --git a/src/tests/test_window_fit.py b/src/tests/test_window_fit.py
+new file mode 100644
+index 0000000..9a5bca3
+--- /dev/null
++++ b/src/tests/test_window_fit.py
+@@ -0,0 +1,36 @@
++import unittest
++
++from qt_api import QRect
++from classes.window_fit import fitted
++
++AVAIL = QRect(0, 0, 1536, 824)          # 1920x1080 at 125 % with the taskbar
++MARGINS = (1, 30, 1, 1)                 # left, top (title bar), right, bottom
++
++
++class WindowFitTests(unittest.TestCase):
++    def test_a_window_that_fits_is_left_alone(self):
++        geo = QRect(300, 200, 800, 450)
++        self.assertEqual(fitted(geo, MARGINS, AVAIL, (0, 0)), geo)
++
++    def test_a_too_tall_window_is_shrunk_with_its_title_bar_on_screen(self):
++        out = fitted(QRect(338, 30, 860, 820), MARGINS, AVAIL, (400, 300))
++        self.assertEqual(out.top() - MARGINS[1], 0)
++        self.assertEqual(out.height(), 824 - 31)
++
++    def test_a_title_bar_above_the_screen_comes_down(self):
++        out = fitted(QRect(200, -170, 500, 300), MARGINS, AVAIL, (0, 0))
++        self.assertEqual(out.topLeft().y(), 30)
++        self.assertEqual(out.size(), QRect(0, 0, 500, 300).size())
++
++    def test_a_window_off_the_bottom_right_moves_back(self):
++        out = fitted(QRect(1400, 700, 500, 300), MARGINS, AVAIL, (0, 0))
++        self.assertLessEqual(out.right() + MARGINS[2], AVAIL.right())
++        self.assertLessEqual(out.bottom() + MARGINS[3], AVAIL.bottom())
++
++    def test_content_bigger_than_the_screen_keeps_the_title_bar_first(self):
++        out = fitted(QRect(100, 100, 600, 900), MARGINS, AVAIL, (600, 900))
++        self.assertGreaterEqual(out.top() - MARGINS[1], 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/windows/color_panel.py b/src/windows/color_panel.py
+index dba5b43..034ed00 100644
+--- a/src/windows/color_panel.py
++++ b/src/windows/color_panel.py
+@@ -735,6 +735,13 @@ class ColorPanel(QtWidgets.QWidget):
+         self.rows = {}
+         for title, rows in (("Light", LIGHT), ("Color", COLOR), ("Effects", EFFECTS)):
+             box, layout = _group(title)
++            if title == "Color":
++                self.pick_white_button = QtWidgets.QPushButton("Pick white with eyedropper")
++                self.pick_white_button.setCheckable(True)
++                self.pick_white_button.setToolTip("Click something in the preview that should be white or grey; "
++                                                  "Temperature and Tint are set to make it neutral")
++                self.pick_white_button.clicked.connect(self.pick_white)
++                layout.addWidget(self.pick_white_button)
+             for key, label, low, high, neutral, colors, tip in rows:
+                 row = ParamRow(key, label, low, high, neutral, colors, tip)
+                 row.moved.connect(self._moved)
+@@ -814,6 +821,55 @@ class ColorPanel(QtWidgets.QWidget):
+             row.slider.update()
+             row.show_value(read_ui(data, row.key))
+ 
++    # ---------------------------------------------------------------- white balance eyedropper
++    def _controls_of(self, data):
++        """The Color Grade controls a clip has now, as the grade maths wants them."""
++        controls = {}
++        for key, (prop, convert) in GRADE.items():
++            if prop != "mix":
++                controls[prop] = convert(read_ui(data, key))
++        return controls
++
++    def pick_white(self, checked=True):
++        picker = getattr(getattr(self.window, "videoPreview", None), "white_picker", None)
++        if picker is None or not self.targets():
++            self.pick_white_button.setChecked(False)
++            return
++        if not checked:
++            picker.cancel()
++            return
++        try:
++            picker.picked.disconnect(self._white_picked)
++            picker.cancelled.disconnect(self._white_cancelled)
++        except TypeError:    # not connected yet
++            pass
++        picker.picked.connect(self._white_picked)
++        picker.cancelled.connect(self._white_cancelled)
++        picker.arm()
++
++    def _white_cancelled(self):
++        self.pick_white_button.setChecked(False)
++
++    def _white_picked(self, rgb):
++        from classes.grade_math import estimate_source, solve_white_balance
++        self.pick_white_button.setChecked(False)
++        clips = self.targets()
++        if not clips:
++            return
++        shown = estimate_source(rgb, self._controls_of(clips[0].data))
++        solved = solve_white_balance(shown)
++        if solved is None:
++            get_app().window.statusBar.showMessage("That spot is too dark to judge the light. Pick something light grey or white.", 5000)
++            return
++        temperature, tint, extreme = solved
++        self._begin_drag()
++        self._pending["temperature"] = int(round(temperature * 100.0))
++        self._pending["tint"] = int(round(tint * 100.0))
++        self._commit()
++        self.refresh()
++        if extreme:
++            get_app().window.statusBar.showMessage("That spot is strongly colored, so the balance is only approximate. Try something grey or white.", 6000)
++
+     def reset_hsl(self):
+         self._edit(lambda data: remove_effect(data, "HslAdjust"))
+         self.refresh()
+diff --git a/src/windows/export.py b/src/windows/export.py
+index 6a325a5..e4877a1 100644
+--- a/src/windows/export.py
++++ b/src/windows/export.py
+@@ -1450,7 +1450,7 @@ class Export(QDialog):
+             self.prepare_next_export()
+ 
+             # Raise the window, unless the export was sent to the background
+-            if self.backgrounded:
++            if getattr(self, "backgrounded", False):
+                 get_app().window.statusBar.showMessage(
+                     _("Export finished: %s") % os.path.basename(export_file_path) if export_succeeded else _("Export did not finish"), 10000)
+             elif getattr(self, "host", None) is None:
+@@ -1780,7 +1780,8 @@ class Export(QDialog):
+ 
+         # Iterate over all children in the dialog in the order they are defined
+         for child in self.findChildren(QWidget):
+-            if child.objectName().startswith("qt_"):
++            # unnamed widgets (like the timeline picker) cannot be found again by name, so they are not saved
++            if not child.objectName() or child.objectName().startswith("qt_"):
+                 continue
+             # The result tab shows output, never export settings.
+             if self.result_tab is not None and self.result_tab.isAncestorOf(child):
+@@ -1822,8 +1823,15 @@ class Export(QDialog):
+             return
+ 
+         # Iterate over the list of settings and apply them in order
++        from qt_api import QtWidgets
++        kinds = {"QLineEdit": QLineEdit, "QComboBox": QComboBox, "QSpinBox": QSpinBox,
++                 "QDoubleSpinBox": QtWidgets.QDoubleSpinBox, "QCheckBox": QCheckBox}
+         for setting in settings:
+-            widget = self.findChild(QWidget, setting['name'])
++            kind = kinds.get(setting.get('type')) if isinstance(setting, dict) else None
++            # Older saves can hold an unnamed entry; an empty name would match an unrelated widget
++            if kind is None or not setting.get('name'):
++                continue
++            widget = self.findChild(kind, setting['name'])
+             if widget:
+                 if setting['type'] == 'QLineEdit':
+                     widget.setText(setting.get('value', ''))
+diff --git a/src/windows/export_center.py b/src/windows/export_center.py
+index c2adbad..4e7a338 100644
+--- a/src/windows/export_center.py
++++ b/src/windows/export_center.py
+@@ -242,14 +242,23 @@ class ExportCenter(QtWidgets.QDialog):
+         group_col = QtWidgets.QVBoxLayout(self.pictures_group)
+         self.pictures = PicturesPart(self)
+         group_col.addWidget(self.pictures)
+-        col.addWidget(self.pictures_group)
+-
+         self.video_group = QtWidgets.QGroupBox("Video (the timeline)")
+         self.video_group.setCheckable(True)
+         self.video_group.setChecked(True)
+         self.video_layout = QtWidgets.QVBoxLayout(self.video_group)
+         self.video_layout.setContentsMargins(0, 6, 0, 0)
+-        col.addWidget(self.video_group, 1)
++        # The settings scroll when the screen is shorter than they are; Export and Status stay in view below
++        self.scroll = QtWidgets.QScrollArea()
++        self.scroll.setObjectName("exportScroll")
++        self.scroll.setWidgetResizable(True)
++        self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
++        body = QtWidgets.QWidget()
++        body_col = QtWidgets.QVBoxLayout(body)
++        body_col.setContentsMargins(0, 0, 0, 0)
++        body_col.addWidget(self.pictures_group)
++        body_col.addWidget(self.video_group, 1)
++        self.scroll.setWidget(body)
++        col.addWidget(self.scroll, 1)
+         self.video_group.toggled.connect(self._video_toggled)
+         self.pictures_group.toggled.connect(self._pictures_toggled)
+ 
+@@ -268,6 +277,11 @@ class ExportCenter(QtWidgets.QDialog):
+         self.go.setObjectName("acceptButton")
+         self.go.setMinimumWidth(140)
+         self.go.clicked.connect(self.start_all)
++        self.fresh = QtWidgets.QPushButton("New Export")
++        self.fresh.setToolTip("Start a fresh video export: clears the last result and picks up your latest edits "
++                              "and timelines (your settings are kept)")
++        self.fresh.clicked.connect(self.new_export)
++        row.addWidget(self.fresh)
+         row.addWidget(self.go)
+         col.addLayout(row)
+ 
+@@ -282,19 +296,53 @@ class ExportCenter(QtWidgets.QDialog):
+         self._pictures_toggled(False)
+ 
+     # ---- the video export dialog lives in the video group
++    # It takes a copy of the project and borrows the preview's memory while it is open, so it is only kept while this
++    # window shows (or an export runs): closing the window gives the memory back, and opening it again starts fresh
++    # with the latest edits and timelines.
+     def new_video_dialog(self):
+         from windows.export import Export
+-        if self.video is not None and not isdeleted(self.video):
+-            self.video.deleteLater()
++        self.release_video()
+         dialog = Export(self)
+         dialog.setWindowFlags(Qt.Widget)
+         dialog.host = self
+         dialog.finished.connect(lambda _r, d=dialog: self._video_finished(d))
++        dialog.ExportEnded.connect(lambda _path, d=dialog: QtCore.QTimer.singleShot(0, lambda: self._video_ended(d)))
+         self.video_layout.addWidget(dialog)
+-        dialog.show()
++        dialog.setVisible(self.video_group.isChecked())
+         self._tidy_video(dialog)
+         self.video = dialog
+ 
++    def release_video(self):
++        """Close the video dialog (saving its settings and giving the preview its memory back), unless it is
++        exporting. Returns True when there is no dialog left."""
++        dialog, self.video = self.video, None
++        if dialog is None or isdeleted(dialog):
++            return True
++        if dialog.exporting or getattr(dialog, "_batch_active", False):
++            self.video = dialog
++            return False
++        try:
++            dialog.reject()       # saves the settings and restores the preview cache; _video_finished ignores it
++        except Exception:    # pylint: disable=broad-except
++            from classes.logger import log
++            log.warning("Could not close the video export settings", exc_info=True)
++        self.video_layout.removeWidget(dialog)
++        dialog.deleteLater()
++        return True
++
++    def ensure_video(self):
++        if self.video is None or isdeleted(self.video):
++            self.video = None
++            self.new_video_dialog()
++        return self.video
++
++    def new_export(self):
++        """Start over: a fresh video export with the latest edits and timelines, and no result from the last one."""
++        if self.video_busy():
++            QtWidgets.QMessageBox.information(self, "Export", "Wait for the current video export to finish first.")
++            return
++        self.new_video_dialog()
++
+     @staticmethod
+     def _tidy_video(dialog):
+         """The Export button of this window starts the video too, so the dialog's own buttons are not needed."""
+@@ -306,11 +354,23 @@ class ExportCenter(QtWidgets.QDialog):
+             return
+         QtCore.QTimer.singleShot(0, self._rebuild_video)
+ 
++    def _video_ended(self, dialog):
++        """An export ended: "New Export" replaces the dialog's own Done button, and a closed window lets go."""
++        if isdeleted(dialog) or dialog is not self.video:
++            return
++        self._tidy_video(dialog)
++        if not self.isVisible() and not self.video_busy():
++            self.release_video()
++
+     def _rebuild_video(self):
+-        self.new_video_dialog()
+-        self.video.setVisible(self.video_group.isChecked())
++        if self.isVisible():
++            self.new_video_dialog()
++        else:
++            self.release_video()
+ 
+     def _video_toggled(self, on):
++        if on and self.isVisible():
++            self.ensure_video()
+         if self.video is not None and not isdeleted(self.video):
+             self.video.setVisible(on)
+ 
+@@ -321,7 +381,20 @@ class ExportCenter(QtWidgets.QDialog):
+         self.go.setEnabled(True)
+ 
+     def video_busy(self):
+-        return self.video is not None and not isdeleted(self.video) and self.video.exporting
++        video = self.video
++        return video is not None and not isdeleted(video) and (
++            video.exporting or bool(getattr(video, "_batch_active", False)))
++
++    def showEvent(self, event):
++        super().showEvent(event)
++        if not event.spontaneous():
++            self.ensure_video()
++
++    def hideEvent(self, event):
++        super().hideEvent(event)
++        # (a minimized editor hides this window too: keep everything then)
++        if not event.spontaneous():
++            QtCore.QTimer.singleShot(0, lambda: (not isdeleted(self)) and (not self.isVisible()) and self.release_video())
+ 
+     def show_tab(self, which):
+         """Open the window with Video or Pictures ticked (the other is left as the user had it)."""
+@@ -350,7 +423,7 @@ class ExportCenter(QtWidgets.QDialog):
+         if want_pictures and not self.pictures.start():
+             return
+         if want_video and not self.video_busy():
+-            self.video.accept()
++            self.ensure_video().accept()
+ 
+     # ---- pictures
+     def export_pictures(self, editor, indexes, kind, folder, name, fmt, set_index=None, batch=None):
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index 091643b..67a31fc 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -619,15 +619,17 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+             self.thumbnailPage.layout().addWidget(self.thumbnail_editor)
+         return self.thumbnail_editor
+ 
+-    def store_photo_design(self):
+-        """Copy the photo editor design into the project data (straight into the store: it is not a timeline change)."""
++    def store_photo_design(self, mark_saved=True):
++        """Copy the photo editor design into the project data (straight into the store: it is not a timeline change).
++        mark_saved=False for a recovery backup: the real project file still has to be saved."""
+         project = get_app().project
+         editor = getattr(self, "thumbnail_editor", None)
+         if editor is None:
+             return    # never opened this session: keep whatever the project already holds
+         try:
+             project._data["photo_design"] = editor.design_dict()
+-            editor.mark_saved()
++            if mark_saved:
++                editor.mark_saved()
+         except Exception:
+             log.error("Could not store the photo editor pages in the project", exc_info=1)
+ 
+@@ -1008,14 +1010,26 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+ 
+         # Get current filepath (if any)
+         file_path = app.project.current_filepath
+-        if not app.project.needs_save():
++        if not self.project_needs_save():
+             return
+ 
+-        # Skip if no project mutations happened since the last autosave.
++        # Photo editor pages are part of the project but not of the update history, so watch them separately.
++        editor = getattr(self, "thumbnail_editor", None)
++        try:
++            photo_key = editor._state_key() if editor is not None else None
++        except Exception:
++            photo_key = None
++
++        # Skip if no project mutations (video or photo editor) happened since the last autosave.
+         # This avoids rewriting the same backup.osp on every timer tick for
+         # untitled/recovered projects that remain "unsaved" by design.
+-        if current_data_version == self.last_auto_save_data_version:
++        if (current_data_version == self.last_auto_save_data_version
++                and photo_key == getattr(self, "_last_auto_save_photo_key", None)):
+             return
++        self._last_auto_save_photo_key = photo_key
++
++        # Put the photo pages into the project data here on the GUI thread (the save itself runs on a thread)
++        self.store_photo_design(mark_saved=False)
+ 
+         if file_path:
+             # A Real project file exists
+@@ -1420,7 +1434,9 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+ 
+         # A file from Project Files opens in the Source viewer beside the main viewer (mark a range, put it on the
+         # timeline or save it as its own clip). Clips on the timeline keep the preview window.
+-        if (clip_id is None and source_clip_id is None and f.data.get("media_type") in ("video", "audio", "image")
++        file_data = getattr(f, "data", None)
++        if (clip_id is None and source_clip_id is None and isinstance(file_data, dict)
++                and file_data.get("media_type") in ("video", "audio", "image")
+                 and get_app().get_settings().get("source-viewer-docked") is not False):
+             try:
+                 from windows import source_viewer
+@@ -3765,6 +3781,19 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         self.actionExpandVideo.setToolTip(_("Expand the video preview to the full window height"))
+         self.actionExpandVideo.triggered.connect(self.set_video_expanded)
+ 
++        # The viewer is a full-height column on the right; this gives the timeline the full width instead
++        try:
++            self.timeline_wide = bool(get_app().get_settings().get("shell-timeline-wide"))
++        except Exception:    # pylint: disable=broad-except
++            self.timeline_wide = False
++        self.actionExpandTimeline = QAction(_("Expand timeline"), self)
++        self.actionExpandTimeline.setObjectName("actionExpandTimeline")
++        self.actionExpandTimeline.setCheckable(True)
++        self.actionExpandTimeline.setChecked(self.timeline_wide)
++        self.actionExpandTimeline.setToolTip(_("Give the timeline the full window width (the preview moves above it). "
++                                               "Click again to bring the preview back to full height."))
++        self.actionExpandTimeline.triggered.connect(self.set_timeline_wide)
++
+         # Safe-zone overlays (where TikTok / Instagram cover a post) on the video preview
+         from windows import safe_zones
+         self.safeZonesButton = QtWidgets.QToolButton(self)
+@@ -3984,6 +4013,16 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         self.actionExpandVideo.setText(_("Collapse") if self.video_expanded else _("Expand"))
+         self._apply_studio_layout(self.video_expanded)
+ 
++    def set_timeline_wide(self, wide):
++        """Timeline across the full window width (preview above its right end), or the preview full height again."""
++        self.timeline_wide = bool(wide)
++        self.actionExpandTimeline.setChecked(self.timeline_wide)
++        try:
++            get_app().get_settings().set("shell-timeline-wide", self.timeline_wide)
++        except Exception:    # pylint: disable=broad-except
++            pass
++        self._apply_studio_layout(getattr(self, "video_expanded", False))
++
+     def _apply_studio_layout(self, expanded=False):
+         """Arrange the docks: tabbed panel top-left, preview top-right, timeline underneath.
+         When expanded, the preview takes a full-height column on the right and the timeline
+@@ -4363,9 +4402,9 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         save_indicator = ""
+         if self.project_needs_save():
+             save_indicator = "*"
+-            self.actionSave.setEnabled(True)
+-        else:
+-            self.actionSave.setEnabled(False)
++        # Save stays available even when nothing looks changed: changes made outside the undo history (page sets
++        # edited by an agent or in other tabs) must never leave the project impossible to save.
++        self.actionSave.setEnabled(True)
+ 
+         # Is this a saved project?
+         if not app.project.current_filepath:
+diff --git a/src/windows/shell/__init__.py b/src/windows/shell/__init__.py
+index 8a55a76..bc62932 100644
+--- a/src/windows/shell/__init__.py
++++ b/src/windows/shell/__init__.py
+@@ -249,7 +249,7 @@ class TimelineTools(QObject):
+         self._compact = level
+         beside, only = Qt.ToolButtonTextBesideIcon, Qt.ToolButtonIconOnly
+         for action in (w.actionSnappingTool, w.actionAutoKeyframes, w.actionAddMarker, w.actionAddTrack,
+-                       getattr(w, "actionFitToClips", None)):
++                       getattr(w, "actionFitToClips", None), getattr(w, "actionExpandTimeline", None)):
+             if action is None:
+                 continue
+             button = w.timelineToolbar.widgetForAction(action)
+@@ -257,6 +257,19 @@ class TimelineTools(QObject):
+                 button.setToolButtonStyle(beside if level == 0 else only)
+         for button in self.tool_buttons:
+             button.setToolButtonStyle(beside if level < 2 else only)
++        # A narrow timeline (the viewer takes the right-hand column): drop what can be done another way, so the
++        # tools, zoom buttons, Fit and Expand all stay in view
++        narrow = level == 2
++        for action in (w.actionPreviousMarker, w.actionNextMarker):
++            button = w.timelineToolbar.widgetForAction(action)
++            if button is not None:
++                # (the toolbar shows a hidden button again when it lays out, so squeeze it to nothing instead)
++                button.setMaximumWidth(0 if narrow else 16777215)
++        w.sliderZoomWidget.setMinimumWidth(0 if narrow else 120)
++        w.sliderZoomWidget.setMaximumWidth(0 if narrow else 200)
++        tabs = getattr(w, "timeline_tabs", None)
++        if tabs is not None:
++            tabs.setMaximumWidth(96 if narrow else 16777215)
+ 
+     def select_tool(self, checked=True):
+         w = self.window
+@@ -312,11 +325,16 @@ class TimelineTools(QObject):
+                      {"action": w.actionTimelineZoomIn, "style": only}]
+         if hasattr(w, "actionFitToClips"):
+             settings.append({"action": w.actionFitToClips, "style": beside})
++        if hasattr(w, "actionExpandTimeline"):
++            # first, so it stays reachable when the timeline is narrow
++            w.actionExpandTimeline.setIcon(icon("expand_timeline"))
++            w.actionExpandTimeline.setIconText(get_app()._tr("Expand"))
++            settings[:0] = [{"action": w.actionExpandTimeline, "style": beside}, {"divide": True}]
+         theme.set_toolbar_buttons(w.timelineToolbar, icon_size=14, settings=settings)
+-        self._compact = None
+-        self.adapt(w.timelineToolbar.width())
+         w.sliderZoomWidget.setMinimumWidth(120)
+         w.sliderZoomWidget.setMaximumWidth(200)
++        self._compact = None
++        self.adapt(w.timelineToolbar.width())
+         self.sync()
+ 
+ 
+diff --git a/src/windows/shell/icons.py b/src/windows/shell/icons.py
+index 0e9158a..747a295 100644
+--- a/src/windows/shell/icons.py
++++ b/src/windows/shell/icons.py
+@@ -39,6 +39,7 @@ PATHS = {
+     "mark_out": ["M14 5h4v14h-4"],
+     "loop": ["M4 12a6 6 0 0 1 6-6h9M16 3l3 3-3 3M20 12a6 6 0 0 1-6 6H5M8 21l-3-3 3-3"],
+     "volume": ["fill:M4 9v6h4l5 4V5L8 9z", "M16 9a4 4 0 0 1 0 6"],
++    "expand_timeline": ["M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4"],
+     "fullscreen": ["M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"],
+     "eye": ["M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z", "M12 9.2a2.8 2.8 0 1 1 0 5.6 2.8 2.8 0 0 1 0-5.6z"],
+     "eye_off": ["M3 3l18 18", "M10.6 6.1A10 10 0 0 1 12 6c6.4 0 10 6 10 6a17 17 0 0 1-3 3.6M6.6 6.6C3.8 8.4 2 12 2 12s3.6 6.5 10 6.5c1.7 0 3.2-.4 4.4-1"],
+diff --git a/src/windows/shell/topbar.py b/src/windows/shell/topbar.py
+index 52d027f..94aaa73 100644
+--- a/src/windows/shell/topbar.py
++++ b/src/windows/shell/topbar.py
+@@ -207,7 +207,7 @@ class TopBar(QObject):
+             self.save_state.setProperty("dirty", "true" if dirty else "false")
+             self.save_state.style().unpolish(self.save_state)
+             self.save_state.style().polish(self.save_state)
+-        self.save_button.setEnabled(dirty or not path)
++        self.save_button.setEnabled(True)    # always available (see MainWindow.SetWindowTitle)
+ 
+     def set_checked(self, key):
+         action = self.workspace_actions.get(key)
+diff --git a/src/windows/shell/workspaces.py b/src/windows/shell/workspaces.py
+index 124d361..8c8226a 100644
+--- a/src/windows/shell/workspaces.py
++++ b/src/windows/shell/workspaces.py
+@@ -20,12 +20,17 @@ def _inspector_group(window):
+     return [window.dockProperties, window._ensure_color_dock(), window._ensure_audio_dock()]
+ 
+ 
++def timeline_wide(window):
++    return bool(getattr(window, "timeline_wide", False))
++
++
+ def _set_corners(window):
+-    """Side panels stop above the timeline; the timeline spans the full width."""
++    """The viewer (right area) runs the full height; the library stops above the timeline, which spans the rest.
++    With the timeline expanded it takes the bottom right corner too and spans the full width."""
+     window.setCorner(Qt.TopLeftCorner, Qt.LeftDockWidgetArea)
+     window.setCorner(Qt.TopRightCorner, Qt.RightDockWidgetArea)
+     window.setCorner(Qt.BottomLeftCorner, Qt.BottomDockWidgetArea)
+-    window.setCorner(Qt.BottomRightCorner, Qt.BottomDockWidgetArea)
++    window.setCorner(Qt.BottomRightCorner, Qt.BottomDockWidgetArea if timeline_wide(window) else Qt.RightDockWidgetArea)
+ 
+ 
+ def _tab_group(window, area, docks):
+@@ -93,9 +98,9 @@ class Workspaces:
+             left_docks = rail_obj.docks()
+         if left_docks:
+             _tab_group(window, Qt.LeftDockWidgetArea, left_docks)
+-        window.addDockWidget(Qt.TopDockWidgetArea, window.dockVideo)
++        window.addDockWidget(Qt.RightDockWidgetArea, window.dockVideo)
+         if right_docks:
+-            _tab_group(window, Qt.RightDockWidgetArea, right_docks)
++            _tab_group(window, Qt.TopDockWidgetArea, right_docks)
+         window.addDockWidget(Qt.BottomDockWidgetArea, window.dockTimeline)
+         shown = [window.dockVideo, window.dockTimeline] + list(right_docks or [])
+         window.showDocks(shown)
+@@ -126,7 +131,7 @@ class Workspaces:
+         if expanded:
+             for dock in group:
+                 dock.hide()
+-        return keep, {"left": 356, "right": 352, "timeline": 0.38}
++        return keep, {"left": 330, "video": 580, "timeline": 0.40}
+ 
+     def _build_colour(self, expanded=False):
+         window = self.window
+@@ -140,7 +145,7 @@ class Workspaces:
+         window.showDocks(scopes)
+         keep = self._common(right, left_docks=[], rail=False)
+         if wheels is not None:
+-            window.addDockWidget(Qt.RightDockWidgetArea, wheels)
++            window.addDockWidget(Qt.TopDockWidgetArea, wheels)
+             window.tabifyDockWidget(right[0], wheels)
+             window.showDocks([wheels])
+             keep.append(wheels)
+@@ -153,42 +158,55 @@ class Workspaces:
+         keep.append(strip)
+         right[0].raise_()
+         window.setCorner(Qt.BottomLeftCorner, Qt.LeftDockWidgetArea)   # scopes run the full height
+-        window.setCorner(Qt.BottomRightCorner, Qt.RightDockWidgetArea)  # and so do the colour controls
+-        return keep + scopes, {"left": 330, "right": 380, "timeline": 0.22}
++        if timeline_wide(window):
++            window.setCorner(Qt.BottomRightCorner, Qt.BottomDockWidgetArea)
++        return keep + scopes, {"left": 300, "video": 520, "timeline": 0.26}
+ 
+     def _build_audio(self, expanded=False):
+         window = self.window
+         tools = window._ensure_audio_dock()
+         keep = self._common([tools])
+-        window.addDockWidget(Qt.RightDockWidgetArea, window.dockAudio)
+-        window.splitDockWidget(tools, window.dockAudio, Qt.Vertical)
++        window.addDockWidget(Qt.TopDockWidgetArea, window.dockAudio)
++        window.splitDockWidget(tools, window.dockAudio, Qt.Horizontal)
+         window.showDocks([window.dockAudio])
+         tools.raise_()
+-        return keep + [window.dockAudio], {"left": 356, "right": 360, "timeline": 0.42}
++        return keep + [window.dockAudio], {"left": 330, "video": 540, "timeline": 0.42}
+ 
+     def _build_captions(self, expanded=False):
+         window = self.window
+         right = [window.dockCaptionEditor, window._ensure_audio_dock()]
+         keep = self._common(right)
+         window.dockCaptionEditor.raise_()
+-        return keep, {"left": 356, "right": 380, "timeline": 0.36}
++        return keep, {"left": 330, "video": 540, "timeline": 0.38}
+ 
+     # ------------------------------------------------------------------ sizes
+     def _resize(self, sizes):
+         window = self.window
+         try:
+             width, height = max(window.width(), 1), max(window.height(), 1)
+-            horizontal_docks, horizontal_sizes = [], []
+-            for side, area in (("left", Qt.LeftDockWidgetArea), ("right", Qt.RightDockWidgetArea)):
+-                dock = next((d for d in window.getDocks() if d.isVisible() and not d.isFloating()
++
++            def first(area):
++                return next((d for d in window.getDocks() if d.isVisible() and not d.isFloating()
+                              and window.dockWidgetArea(d) == area), None)
+-                if dock is not None and sizes.get(side):
+-                    horizontal_docks.append(dock)
+-                    horizontal_sizes.append(int(sizes[side]))
+-            if horizontal_docks:
+-                window.resizeDocks(horizontal_docks, horizontal_sizes, Qt.Horizontal)
++            left, top = first(Qt.LeftDockWidgetArea), first(Qt.TopDockWidgetArea)
++            video = window.dockVideo
++            docks, widths = [], []
++            if left is not None and sizes.get("left"):
++                docks.append(left)
++                widths.append(int(sizes["left"]))
++            if video.isVisible() and sizes.get("video"):
++                docks.append(video)
++                widths.append(int(min(sizes["video"], width * 0.45)))
++            if len(docks) > 1 or (docks and top is None):
++                window.resizeDocks(docks, widths, Qt.Horizontal)
++            elif docks and top is not None:
++                window.resizeDocks(docks + [top], widths + [max(200, width - sum(widths))], Qt.Horizontal)
+             if sizes.get("timeline"):
+-                window.resizeDocks([window.dockTimeline], [int(height * sizes["timeline"])], Qt.Vertical)
++                below = int(height * sizes["timeline"])
++                if top is not None:
++                    window.resizeDocks([top, window.dockTimeline], [max(150, height - below), below], Qt.Vertical)
++                else:
++                    window.resizeDocks([window.dockTimeline], [below], Qt.Vertical)
+         except Exception:    # pylint: disable=broad-except
+             log.debug("Workspace resize skipped", exc_info=True)
+ 
+diff --git a/src/windows/thumbnail_editor.py b/src/windows/thumbnail_editor.py
+index 53a0d86..4071049 100644
+--- a/src/windows/thumbnail_editor.py
++++ b/src/windows/thumbnail_editor.py
+@@ -2120,6 +2120,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self._phist = {}       # per-page undo lists: page uid -> [page state json], newest last
+         self._pfuture = {}
+         self._clean_key = None      # the design as last saved, opened or started new
++        # _clean_key only describes the OPEN set (each set switch restarts the undo list), so changes made in
++        # other sets, and set add/rename/delete/reorder, are remembered here until the project is saved.
++        self._sets_dirty = False
+         self._copied_payload = None
+         self._copied_page = None
+         self._paste_count = 0
+@@ -2570,6 +2573,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+             self.switch_set(index)
+ 
+     def _set_tab_moved(self, source, target):
++        self._sets_dirty = True
+         self._store_set()
+         entry = self.sets.pop(source)
+         self.sets.insert(target, entry)
+@@ -2579,6 +2583,8 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         """Open another page set (its own undo list starts fresh, like switching timelines)."""
+         if not (0 <= index < len(self.sets)) or index == self.set_index:
+             return
++        if self.is_dirty():
++            self._sets_dirty = True    # the undo reset below forgets what was unsaved in the set being left
+         self.commit()
+         self._store_set()
+         self.set_index = index
+@@ -2604,6 +2610,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         return "%s %d" % (base, number)
+ 
+     def add_set(self, duplicate=False, name=None):
++        self._sets_dirty = True
+         self._store_set()
+         if duplicate:
+             pages = json.loads(json.dumps(self.pages))
+@@ -2629,11 +2636,13 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         name = (name or "").strip()
+         if name:
+             self.sets[index]["name"] = name
++            self._sets_dirty = True
+             self._refresh_set_tabs()
+ 
+     def delete_set(self, index):
+         if len(self.sets) < 2 or not (0 <= index < len(self.sets)):
+             return
++        self._sets_dirty = True
+         if index == self.set_index:
+             self.switch_set(index - 1 if index > 0 else 1)
+         self._store_set()
+@@ -4029,7 +4038,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+     # a fresh design (File > New project). Saved templates and text styles live in the user's folder and stay.
+     def is_dirty(self):
+         self.commit()
+-        return bool(self._history) and self._state_key() != self._clean_key
++        return self._sets_dirty or (bool(self._history) and self._state_key() != self._clean_key)
+ 
+     def confirm_new_design(self, parent=None):
+         """Offer to save the design before it is cleared. True when it is fine to go ahead."""
+@@ -4071,6 +4080,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         finally:
+             self._restoring = False
+         self._reset_history()
++        self._sets_dirty = False
+ 
+     def selected_boxes(self):
+         return [i for i in self.scene.selectedItems() if isinstance(i, BoxItem)]
+@@ -4438,10 +4448,12 @@ class ThumbnailEditor(QtWidgets.QWidget):
+                     if key and os.path.exists(key):
+                         self._add_library(key)
+         self._reset_history()
++        self._sets_dirty = False
+ 
+     def mark_saved(self):
+         self.commit()
+         self._clean_key = self._state_key()
++        self._sets_dirty = False
+ 
+     def save_design(self):
+         path, _filter = QtWidgets.QFileDialog.getSaveFileName(self, "Save design", "design.osthumb",
+@@ -4454,6 +4466,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+             json.dump(self.design_dict(), handle)
+         self.commit()
+         self._clean_key = self._state_key()
++        self._sets_dirty = False
+         return True
+ 
+     def open_design(self):
+diff --git a/src/windows/video_widget.py b/src/windows/video_widget.py
+index 092ef97..a558c01 100644
+--- a/src/windows/video_widget.py
++++ b/src/windows/video_widget.py
+@@ -1005,6 +1005,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
+     def mousePressEvent(self, event):
+         """Capture mouse press event on video preview window"""
+         event.accept()
++        if getattr(self, "white_picker", None) is not None and self.white_picker.handle_press(event):
++            return
+         if getattr(self, "mask_editor", None) is not None and self.mask_editor.handle_press(event):
+             return
+         text = getattr(getattr(self, "win", None), "direct_text", None)
+@@ -3280,6 +3282,8 @@ class VideoWidget(QWidget, updates.UpdateInterface):
+         self.rotation_readout = None    # angle shown next to the pointer while rotating a clip
+         from windows.mask_editor import MaskEditor
+         self.mask_editor = MaskEditor(self)    # draws squares / pen shapes as masks on the clip
++        from windows.white_picker import WhitePicker
++        self.white_picker = WhitePicker(self)  # the Color panel's "pick white" eyedropper
+         if self.watch_project:
+             safe_zones.add_listener(self.update)    # redraw when a safe-zone overlay is switched
+ 
+diff --git a/src/windows/white_picker.py b/src/windows/white_picker.py
+new file mode 100644
+index 0000000..61f00cd
+--- /dev/null
++++ b/src/windows/white_picker.py
+@@ -0,0 +1,65 @@
++"""
++ @file
++ @brief Click a spot in the preview that should be neutral (white or grey) and hand back the colour shown there
++"""
++
++from qt_api import Qt, QObject, pyqtSignal
++
++SAMPLE_RADIUS = 4    # pixels of the frame averaged around the click
++
++
++class WhitePicker(QObject):
++    """Armed from the Color panel; the next click on the preview reports the average colour (0..1) at that spot."""
++
++    picked = pyqtSignal(tuple)
++    cancelled = pyqtSignal()
++
++    def __init__(self, widget):
++        super().__init__(widget)
++        self.vw = widget
++        self.active = False
++
++    def arm(self):
++        self.active = True
++        self.vw.setCursor(Qt.CrossCursor)
++
++    def cancel(self):
++        if self.active:
++            self.active = False
++            self.vw.unsetCursor()
++            self.cancelled.emit()
++
++    def handle_press(self, event):
++        """True when the click was taken (any button ends the pick; only the left one picks)."""
++        if not self.active:
++            return False
++        rgb = self.sample(event.pos()) if event.button() == Qt.LeftButton else None
++        self.active = False
++        self.vw.unsetCursor()
++        if rgb is None:
++            self.cancelled.emit()
++        else:
++            self.picked.emit(rgb)
++        return True
++
++    def sample(self, pos):
++        """Average colour of the frame shown under a widget position, or None when the click missed the picture."""
++        image = getattr(self.vw, "current_image", None)
++        if image is None or image.isNull():
++            return None
++        viewport = self.vw.centeredViewport(self.vw.width(), self.vw.height())
++        if viewport.width() <= 0 or viewport.height() <= 0:
++            return None
++        x = int((pos.x() - viewport.x()) / viewport.width() * image.width())
++        y = int((pos.y() - viewport.y()) / viewport.height() * image.height())
++        if not (0 <= x < image.width() and 0 <= y < image.height()):
++            return None
++        total, count = [0.0, 0.0, 0.0], 0
++        for yy in range(max(0, y - SAMPLE_RADIUS), min(image.height(), y + SAMPLE_RADIUS + 1)):
++            for xx in range(max(0, x - SAMPLE_RADIUS), min(image.width(), x + SAMPLE_RADIUS + 1)):
++                color = image.pixelColor(xx, yy)
++                total[0] += color.redF()
++                total[1] += color.greenF()
++                total[2] += color.blueF()
++                count += 1
++        return tuple(t / count for t in total) if count else None

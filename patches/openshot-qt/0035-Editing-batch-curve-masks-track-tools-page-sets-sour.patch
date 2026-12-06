@@ -1,0 +1,2884 @@
+From df9f9463afd1ffc10bf21ac4f951a37adbf5f8ef Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Sat, 21 Nov 2026 12:27:58 +0000
+Subject: [PATCH 35/35] Editing batch: curve masks, track tools, page sets,
+ source viewer, touch
+
+Masks
+- Curve pen with Bezier handles (click for a corner, drag for handles,
+  Alt breaks a pair, click an edge to add a point, double-click to toggle
+  corner/smooth, right-click to delete).
+- Removing a mask keeps its Invert and Soft edge settings.
+
+Timeline and tracks
+- Timeline length follows the last clip plus 20 s (grows when scrolling
+  past the end, never marks the project unsaved).
+- Dragging clips or files near an edge scrolls the view, in time and
+  through the tracks.
+- Touch screen: two fingers pan the view, one finger acts as the mouse
+  (a two-thumb swipe no longer drags the playhead).
+- Selected clips get a lighter body and a thick white edge.
+- Track menu: Mute track (video tracks too), Magnetic (no gaps; moves
+  transitions with their clips; one undo step), Volume limit in dB
+  (caps what preview and export play, clips keep their own levels).
+
+Preview
+- Background rendering resumes shortly after an edit settles.
+
+Clips
+- Duration field in Timing; Scale mode shows "Fill (crop the edges)".
+- Corner handles keep the aspect ratio while Scale X/Y is linked.
+
+Sub-projects and export
+- Photo editor page sets (tabs; new or duplicated set).
+- Export a page set or every set (a folder each), or every timeline
+  (a file each); one LocalSend offer for a multi-file export.
+- LocalSend and task progress bars turn green, red or grey when done.
+
+Source viewer
+- Preview File on a project file docks a Source panel beside the viewer:
+  mark Start/End, Put on Timeline at the playhead, or Create a clip.
+
+Tests: timeline length test follows the new rule; the transform test's
+fake preview gets the attributes it now needs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/classes/shape_mask_ops.py                 |  51 ++-
+ src/classes/shape_masks.py                    |  31 ++
+ src/classes/timeline.py                       |  42 +++
+ src/classes/track_audio.py                    | 313 ++++++++++++++++++
+ src/tests/test_timeline_helpers.py            |  14 +-
+ src/tests/test_video_widget_transform.py      |   8 +-
+ src/themes/cosmic/tokens.py                   |   8 +-
+ src/windows/export.py                         |  86 ++++-
+ src/windows/export_center.py                  | 151 ++++++++-
+ src/windows/localsend_dialog.py               |   4 +
+ src/windows/main_window.py                    |  11 +
+ src/windows/mask_editor.py                    | 237 ++++++++++++-
+ src/windows/shell/__init__.py                 |   7 +
+ src/windows/shell/tracks.py                   |   6 +
+ src/windows/source_viewer.py                  | 193 +++++++++++
+ src/windows/task_center.py                    |  30 ++
+ src/windows/thumbnail_editor.py               | 214 +++++++++++-
+ src/windows/video_widget.py                   |  17 +-
+ src/windows/views/inspector_panel.py          |  83 ++++-
+ src/windows/views/timeline.py                 |  17 +
+ .../views/timeline_backend/paint/clip.py      |  29 ++
+ .../views/timeline_backend/qwidget/base.py    | 159 ++++++++-
+ .../views/timeline_backend/qwidget/clip.py    |  13 +-
+ .../views/timeline_backend/qwidget/touch.py   | 152 +++++++++
+ .../views/timeline_backend/qwidget/track.py   |  14 +
+ 25 files changed, 1802 insertions(+), 88 deletions(-)
+ create mode 100644 src/classes/track_audio.py
+ create mode 100644 src/windows/source_viewer.py
+ create mode 100644 src/windows/views/timeline_backend/qwidget/touch.py
+
+diff --git a/src/classes/shape_mask_ops.py b/src/classes/shape_mask_ops.py
+index 9256c35..44930a8 100644
+--- a/src/classes/shape_mask_ops.py
++++ b/src/classes/shape_mask_ops.py
+@@ -66,9 +66,42 @@ def valid_shape(shape):
+         return float(shape.get("w", 0.0)) > 0.002 and float(shape.get("h", 0.0)) > 0.002
+     if shape.get("type") == "pen":
+         return len(shape.get("points") or []) >= 3
++    if shape.get("type") == "curve":
++        nodes = shape.get("nodes") or []
++        return len(nodes) >= 2 and all(isinstance(n, dict) and "p" in n for n in nodes)
+     return False
+ 
+ 
++SETTINGS_KEY = "cutout_mask_settings"    # a clip's cut-out Soft edge / Invert, kept while it has no shapes
++
++
++def get_settings(clip_id, effect_id=None):
++    """Soft edge and Invert of a mask, also when it has no shapes (they are kept when the shapes are removed)."""
++    settings = {"feather": 8.0, "invert": False}
++    clip = Clip.get(id=clip_id)
++    if not clip or not isinstance(clip.data, dict):
++        return settings
++    if effect_id:
++        saved = (find_effect(clip.data, effect_id) or {}).get("shape_mask") or {}
++    else:
++        saved = (find_cutout(clip.data) or {}).get("shape_mask") or clip.data.get(SETTINGS_KEY) or {}
++    if isinstance(saved, dict):
++        if saved.get("feather") is not None:
++            settings["feather"] = float(saved.get("feather") or 0)
++        settings["invert"] = bool(saved.get("invert", False))
++    return settings
++
++
++def mask_or_settings(clip_id, effect_id=None):
++    """The mask to edit: the saved shapes, or none yet with the saved Soft edge / Invert."""
++    mask = get_mask(clip_id, effect_id)
++    if mask:
++        return mask
++    mask = empty_mask()
++    mask.update(get_settings(clip_id, effect_id))
++    return mask
++
++
+ def _next_order(effects):
+     orders = [int(e.get("order", 0) or 0) for e in effects if isinstance(e, dict)]
+     return (max(orders) + 1) if orders else 1
+@@ -92,16 +125,24 @@ def apply_mask(clip_id, effect_id, mask):
+     target = find_effect(data, effect_id) if effect_id else find_cutout(data)
+     cutout = effect_id is None or bool(target and target.get("ui-menu") == MARK)
+ 
++    settings = {"feather": feather, "invert": invert}
+     if not shapes:
+-        if target is None:
+-            return False
++        # The shapes go, but the Soft edge / Invert chosen for this mask stay for the next one drawn
+         if cutout:
+-            effects.remove(target)
++            changed = data.get(SETTINGS_KEY) != settings
++            data[SETTINGS_KEY] = settings
++            if target is not None:
++                effects.remove(target)
++            elif not changed:
++                return False
+         else:
++            if target is None:
++                return False
+             target["mask_reader"] = {}
+-            target["mask_invert"] = False
+-            target["shape_mask"] = {}    # (a removed key would be kept when the project merges the clip back in)
++            target["shape_mask"] = {"shapes": [], "feather": feather, "invert": invert}
+     else:
++        if cutout:
++            data[SETTINGS_KEY] = settings
+         if target is None:
+             effect = openshot.EffectInfo().CreateEffect("Mask")
+             effect.Id(get_app().project.generate_id())
+diff --git a/src/classes/shape_masks.py b/src/classes/shape_masks.py
+index a3ef5c8..234586a 100644
+--- a/src/classes/shape_masks.py
++++ b/src/classes/shape_masks.py
+@@ -162,10 +162,38 @@ def smooth_closed_path(points):
+     return path
+ 
+ 
++def curve_path(nodes, width, height, closed=True):
++    """A Bezier path through curve nodes. Each node is {"p": [x, y], "i": [x, y], "o": [x, y]} in 0..1 picture
++    coordinates: the anchor point and its incoming / outgoing handles (a handle on its anchor makes a corner)."""
++    path = QtGui.QPainterPath()
++    pts = []
++    for node in nodes or []:
++        try:
++            p, i, o = node["p"], node.get("i", node["p"]), node.get("o", node["p"])
++            pts.append((QtCore.QPointF(float(p[0]) * width, float(p[1]) * height),
++                        QtCore.QPointF(float(i[0]) * width, float(i[1]) * height),
++                        QtCore.QPointF(float(o[0]) * width, float(o[1]) * height)))
++        except (KeyError, TypeError, ValueError, IndexError):
++            continue
++    if not pts:
++        return path
++    path.moveTo(pts[0][0])
++    count = len(pts)
++    for index in range(count if closed else count - 1):
++        a, b = pts[index], pts[(index + 1) % count]
++        path.cubicTo(a[2], b[1], b[0])
++    if closed:
++        path.closeSubpath()
++    return path
++
++
+ def shape_path(shape, width, height):
+     """One drawn shape as a QPainterPath in pixel coordinates of a width x height picture."""
+     path = QtGui.QPainterPath()
+     kind = (shape or {}).get("type")
++    if kind == "curve":
++        nodes = shape.get("nodes") or []
++        return curve_path(nodes, width, height) if len(nodes) >= 2 else path
+     if kind == "rect":
+         x, y = float(shape.get("x", 0.0)) * width, float(shape.get("y", 0.0)) * height
+         w, h = float(shape.get("w", 0.0)) * width, float(shape.get("h", 0.0)) * height
+@@ -210,6 +238,9 @@ def shapes_path(shapes, feather, invert, width, height):
+         for key, value in sorted((shape or {}).items()):
+             if key == "points":
+                 out[key] = [[round(float(a), 4), round(float(b), 4)] for a, b in value]
++            elif key == "nodes":
++                out[key] = [{k: [round(float(v[0]), 4), round(float(v[1]), 4)] for k, v in sorted(node.items())}
++                            for node in value]
+             elif isinstance(value, float):
+                 out[key] = round(value, 4)
+             else:
+diff --git a/src/classes/timeline.py b/src/classes/timeline.py
+index a48e02f..a574c11 100644
+--- a/src/classes/timeline.py
++++ b/src/classes/timeline.py
+@@ -70,9 +70,44 @@ class TimelineSync(UpdateInterface):
+         # Connect to signal
+         self.window.MaxSizeChanged.connect(self.MaxSizeChangedCB)
+ 
++        # Background rendering resumes this long after the last edit (see _resume_caching)
++        self._resume_timer = QTimer()
++        self._resume_timer.setSingleShot(True)
++        self._resume_timer.setInterval(700)
++        self._resume_timer.timeout.connect(self._resume_caching)
++        self._track_limits = {}
++
++    def _resume_caching(self):
++        """An edit has settled: let the preview render ahead in the background again (it was paused so a live
++        drag does not render frames that are about to change). Waits while a drag or a live edit is going on."""
++        from qt_api import QApplication, Qt
++        updates = self.app.updates
++        if QApplication.mouseButtons() != Qt.NoButton or updates.ignore_history or updates.transaction_id:
++            self._resume_timer.start()
++            return
++        openshot.Settings.Instance().ENABLE_PLAYBACK_CACHING = True
++
++    def _check_track_limits(self):
++        """A track's volume limit changed (also by undo / redo): send that track's clips to the engine again."""
++        from classes import track_audio
++        now = track_audio.limits(self.app.project._data)
++        before = getattr(self, "_track_limits", {})
++        self._track_limits = now
++        changed = {n for n in set(now) | set(before) if now.get(n) != before.get(n)}
++        for number in changed:
++            try:
++                track_audio.push_layer(self.timeline, self.app.project._data, number)
++            except Exception:    # pylint: disable=broad-except
++                log.debug("Could not re-send a track after its volume limit changed", exc_info=True)
++        if changed:
++            self.window.refreshFrameSignal.emit()
++
+     def changed(self, action):
+         """ This method is invoked by the UpdateManager each time a change happens (i.e UpdateInterface) """
+ 
++        if action and action.key and action.key[0] == "layers":
++            QTimer.singleShot(0, self._check_track_limits)
++
+         # Ignore changes that don't affect libopenshot
+         if action and len(action.key) >= 1 and action.key[0].lower() in [
+                 "auto_optimize", "files", "history", "markers", "layers", "scale",
+@@ -90,7 +125,9 @@ class TimelineSync(UpdateInterface):
+                 is_playing = False
+             if not is_playing:
+                 openshot.Settings.Instance().ENABLE_PLAYBACK_CACHING = False
++                self._resume_timer.start()
+ 
++        from classes import track_audio
+         try:
+             proxy_service = getattr(self.window, "proxy_service", None)
+             if action.type == "load":
+@@ -105,6 +142,9 @@ class TimelineSync(UpdateInterface):
+                 payload = action.json(only_value=True)
+                 if proxy_service:
+                     payload = proxy_service.rewrite_json_for_preview(payload)
++                payload = track_audio.engine_payload(payload, action.values if isinstance(action.values, dict)
++                                                     else self.app.project._data, is_diff=False)
++                self._track_limits = track_audio.limits(action.values if isinstance(action.values, dict) else {})
+                 self.timeline.SetJson(payload)
+                 self.timeline.Open()  # Re-Open the Timeline reader
+ 
+@@ -125,6 +165,8 @@ class TimelineSync(UpdateInterface):
+                 payload = action.json(is_array=True)
+                 if proxy_service:
+                     payload = proxy_service.rewrite_json_for_preview(payload)
++                if action.key and action.key[0] == "clips":
++                    payload = track_audio.engine_payload(payload, self.app.project._data, is_diff=True)
+                 self.timeline.ApplyJsonDiff(payload)
+ 
+         except Exception as e:
+diff --git a/src/classes/track_audio.py b/src/classes/track_audio.py
+new file mode 100644
+index 0000000..8a2e8e2
+--- /dev/null
++++ b/src/classes/track_audio.py
+@@ -0,0 +1,313 @@
++"""
++ @file
++ @brief Per-track settings that change what the engine plays: a volume limit, and the magnet that closes gaps
++
++ Volume limit: a track can have a ceiling in dB (0 dB = 100 %, -6 dB = 50 %, +6 dB = 200 %). No clip on that track
++ is ever played or exported louder than the ceiling, whatever its own Volume says or animates to. The project keeps
++ each clip's own volume; only the copy handed to the engine (preview and export) is capped, so raising or removing the
++ limit brings the clips' own levels straight back.
++
++ Magnet: a magnetic track keeps its clips packed to the left, with no gaps between them. After any change on the track
++ (a clip moved, trimmed, removed or added) the clips are slid left in order, as part of the same undo step.
++"""
++
++import copy
++import json
++import math
++
++from classes.logger import log
++
++LIMIT_KEY = "volume_limit_db"
++MAGNET_KEY = "magnetic"
++
++
++def db_to_gain(db):
++    return math.pow(10.0, float(db) / 20.0)
++
++
++def gain_to_db(gain):
++    return 20.0 * math.log10(max(1e-6, float(gain)))
++
++
++def limits(project_data):
++    """{layer number: gain ceiling} for tracks that have a volume limit."""
++    out = {}
++    for layer in (project_data or {}).get("layers") or []:
++        if not isinstance(layer, dict):
++            continue
++        value = layer.get(LIMIT_KEY)
++        if value is None or value == "":
++            continue
++        try:
++            out[int(layer.get("number", 0))] = db_to_gain(float(value))
++        except (TypeError, ValueError):
++            continue
++    return out
++
++
++def cap_clip(clip, ceiling):
++    """A copy of the clip whose volume never goes above `ceiling` (a gain, 1.0 = 100 %)."""
++    clip = copy.deepcopy(clip)
++    volume = clip.get("volume")
++    points = volume.get("Points") if isinstance(volume, dict) else None
++    if not points:
++        clip["volume"] = {"Points": [{"co": {"X": 1.0, "Y": min(1.0, ceiling)}, "interpolation": 2}]}
++        return clip
++    for point in points:
++        try:
++            co = point.get("co") or {}
++            if float(co.get("Y", 1.0)) > ceiling:
++                co["Y"] = ceiling
++                # flatten the curve handles too, so a bezier cannot overshoot the ceiling between points
++                for handle in ("handle_left", "handle_right"):
++                    if isinstance(point.get(handle), dict):
++                        point[handle]["Y"] = min(float(point[handle].get("Y", 0.0) or 0.0), 1.0)
++        except (TypeError, ValueError, AttributeError):
++            continue
++    return clip
++
++
++def capped(clip, ceilings):
++    if not isinstance(clip, dict) or not ceilings:
++        return clip
++    try:
++        ceiling = ceilings.get(int(clip.get("layer", -1)))
++    except (TypeError, ValueError):
++        return clip
++    return cap_clip(clip, ceiling) if ceiling is not None else clip
++
++
++def engine_project(project_data):
++    """The project as the engine should see it: clips on limited tracks capped. The original is never changed."""
++    ceilings = limits(project_data)
++    if not ceilings:
++        return project_data
++    data = dict(project_data)
++    data["clips"] = [capped(c, ceilings) for c in project_data.get("clips") or []]
++    return data
++
++
++def engine_payload(payload, project_data, is_diff):
++    """Cap clip volumes in a JSON payload on its way to the engine (a load or a diff). Unchanged when no track has a
++    limit, so normal editing pays nothing for this."""
++    ceilings = limits(project_data)
++    if not ceilings:
++        return payload
++    try:
++        data = json.loads(payload)
++        if not is_diff:
++            data["clips"] = [capped(c, ceilings) for c in data.get("clips") or []]
++            return json.dumps(data)
++        for change in data if isinstance(data, list) else []:
++            key = change.get("key") or []
++            value = change.get("value")
++            if key and key[0] == "clips":
++                if len(key) == 1 and isinstance(value, list):
++                    change["value"] = [capped(c, ceilings) for c in value]
++                elif len(key) == 2 and isinstance(value, dict) and "layer" in value:
++                    change["value"] = capped(value, ceilings)
++                elif len(key) == 2 and isinstance(value, dict):
++                    # a partial update: cap with the clip's track from the project
++                    clip_id = key[1].get("id") if isinstance(key[1], dict) else None
++                    current = next((c for c in project_data.get("clips") or [] if c.get("id") == clip_id), None)
++                    if current is not None and ("volume" in value or "layer" in value):
++                        merged = dict(current)
++                        merged.update(value)
++                        change["value"] = capped(merged, ceilings)
++        return json.dumps(data)
++    except Exception:    # pylint: disable=broad-except
++        log.debug("Could not apply track volume limits to an engine update", exc_info=True)
++        return payload
++
++
++def push_layer(timeline, project_data, layer_number):
++    """Re-send every clip on a track to the engine (its limit changed)."""
++    ceilings = limits(project_data)
++    changes = []
++    for clip in project_data.get("clips") or []:
++        if int(clip.get("layer", -1)) == int(layer_number):
++            changes.append({"type": "update", "key": ["clips", {"id": clip.get("id")}],
++                            "value": capped(clip, ceilings) if ceilings else clip, "partial": False})
++    if changes:
++        timeline.ApplyJsonDiff(json.dumps(changes))
++
++
++# ------------------------------------------------------------------------------------------------ track settings
++def _layer(track_id):
++    from classes.query import Track
++    return Track.get(id=track_id)
++
++
++def set_limit(track_id, db):
++    """Set (or clear with None) a track's volume ceiling in dB, and update what the engine plays."""
++    from classes.app import get_app
++    track = _layer(track_id)
++    if track is None:
++        return
++    if db is None:
++        track.data[LIMIT_KEY] = None    # (a removed key would be kept: the project merges saved data)
++    else:
++        track.data[LIMIT_KEY] = round(float(db), 1)
++    track.save()
++    try:
++        window = get_app().window
++        push_layer(window.timeline_sync.timeline, get_app().project._data, track.data.get("number"))
++        window.refreshFrameSignal.emit()
++    except Exception:    # pylint: disable=broad-except
++        log.error("Could not refresh the engine after a volume limit change", exc_info=True)
++
++
++def ask_limit(parent, track):
++    """Dialog: the track's ceiling as dB, with the matching percentage shown as you type."""
++    from qt_api import QtWidgets
++    from classes.app import get_app
++    _ = get_app()._tr
++    dialog = QtWidgets.QDialog(parent)
++    dialog.setWindowTitle(_("Track volume limit"))
++    col = QtWidgets.QVBoxLayout(dialog)
++    note = QtWidgets.QLabel(_("No clip on this track will ever play louder than this, whatever its own volume. "
++                              "Clips keep their own settings: remove the limit and they sound as before."))
++    note.setWordWrap(True)
++    col.addWidget(note)
++    row = QtWidgets.QHBoxLayout()
++    enabled = QtWidgets.QCheckBox(_("Limit to"))
++    spin = QtWidgets.QDoubleSpinBox()
++    spin.setRange(-60.0, 12.0)
++    spin.setDecimals(1)
++    spin.setSingleStep(0.5)
++    spin.setSuffix(" dB")
++    current = track.data.get(LIMIT_KEY)
++    enabled.setChecked(current is not None)
++    spin.setValue(float(current) if current is not None else 0.0)
++    percent = QtWidgets.QLabel()
++    row.addWidget(enabled)
++    row.addWidget(spin, 1)
++    row.addWidget(percent)
++    col.addLayout(row)
++
++    def sync():
++        spin.setEnabled(enabled.isChecked())
++        percent.setText("= %d %%" % round(db_to_gain(spin.value()) * 100) if enabled.isChecked() else "")
++    enabled.toggled.connect(lambda _on: sync())
++    spin.valueChanged.connect(lambda _v: sync())
++    sync()
++    buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
++    buttons.accepted.connect(dialog.accept)
++    buttons.rejected.connect(dialog.reject)
++    col.addWidget(buttons)
++    if dialog.exec_() == QtWidgets.QDialog.Accepted:
++        set_limit(track.id, spin.value() if enabled.isChecked() else None)
++
++
++# ------------------------------------------------------------------------------------------------ magnet
++def is_magnetic(layer_number, project_data):
++    for layer in (project_data or {}).get("layers") or []:
++        if isinstance(layer, dict) and int(layer.get("number", -1)) == int(layer_number):
++            return bool(layer.get(MAGNET_KEY))
++    return False
++
++
++def set_magnetic(track_id, on):
++    """Turn a track's magnet on (closing its gaps now) or off, as one undo step."""
++    import uuid
++    from classes.app import get_app
++    track = _layer(track_id)
++    if track is None:
++        return
++    updates = get_app().updates
++    previous = updates.transaction_id
++    updates.transaction_id = str(uuid.uuid4())
++    try:
++        track.data[MAGNET_KEY] = bool(on)
++        track.save()
++        if on:
++            close_gaps(int(track.data.get("number", 0)))
++    finally:
++        updates.transaction_id = previous
++
++
++def close_gaps(layer_number):
++    """Slide the clips of a track left so they sit end to end from the start of the timeline. Returns how many moved."""
++    from classes.query import Clip, Transition
++    clips = sorted(Clip.filter(layer=layer_number), key=lambda c: float(c.data.get("position", 0.0)))
++    transitions = list(Transition.filter(layer=layer_number))
++    cursor = 0.0
++    moved = []
++    shifts = []    # (old start, old end, how far it moved) of every clip that moves
++    for clip in clips:
++        length = float(clip.data.get("end", 0.0)) - float(clip.data.get("start", 0.0))
++        position = float(clip.data.get("position", 0.0))
++        if abs(position - cursor) > 1e-4:
++            shifts.append((position, position + max(0.0, length), cursor - position))
++            clip.data["position"] = round(cursor, 6)
++            moved.append(clip)
++        cursor += max(0.0, length)
++    # A transition goes with the clip it starts on (a fade at a clip's start or end stays on that clip)
++    moved_transitions = []
++    for transition in transitions:
++        start = float(transition.data.get("position", 0.0))
++        for old_start, old_end, delta in shifts:
++            if old_start - 1e-4 <= start < old_end - 1e-4:
++                transition.data["position"] = round(max(0.0, start + delta), 6)
++                moved_transitions.append(transition)
++                break
++    for clip in moved:
++        clip.data.pop("reader", None)
++        clip.save()
++    for transition in moved_transitions:
++        transition.save()
++    return len(moved)
++
++
++class MagnetWatcher:
++    """Listens for changes and packs magnetic tracks after the user's change, inside the same undo step."""
++
++    def __init__(self, app):
++        self.app = app
++        self._busy = False
++        app.updates.add_listener(self)
++
++    def changed(self, action):
++        if self._busy or action is None or not action.key or action.key[0] not in ("clips", "layers"):
++            return
++        updates = self.app.updates
++        # Undo / redo put back exactly what was there; live drags are packed when they are committed
++        if action.type == "load" or getattr(updates, "_is_processing_history", False) or updates.ignore_history:
++            return
++        data = self.app.project._data
++        if not any(isinstance(l, dict) and l.get(MAGNET_KEY) for l in data.get("layers") or []):
++            return
++        from qt_api import QTimer
++        QTimer.singleShot(0, self._pack)
++
++    def _pack(self):
++        if self._busy:
++            return
++        updates = self.app.updates
++        from qt_api import QApplication, QTimer, Qt
++        # wait while a drag or live edit is still going on
++        if QApplication.mouseButtons() != Qt.NoButton or updates.ignore_history:
++            QTimer.singleShot(150, self._pack)
++            return
++        data = self.app.project._data
++        layers = [int(l.get("number", 0)) for l in data.get("layers") or [] if isinstance(l, dict) and l.get(MAGNET_KEY)]
++        if not layers:
++            return
++        self._busy = True
++        try:
++            # join the last undo step, so one Ctrl+Z takes back the edit and the packing together
++            history = getattr(updates, "actionHistory", None) or []
++            previous = updates.transaction_id
++            last = history[-1] if history else None
++            joined = getattr(last, "transaction", None) if last is not None else None
++            if joined:
++                updates.transaction_id = joined
++            try:
++                for number in layers:
++                    close_gaps(number)
++            finally:
++                updates.transaction_id = previous
++        except Exception:    # pylint: disable=broad-except
++            log.warning("Could not close the gaps on a magnetic track", exc_info=True)
++        finally:
++            self._busy = False
+diff --git a/src/tests/test_timeline_helpers.py b/src/tests/test_timeline_helpers.py
+index 6d9932a..0d30e89 100644
+--- a/src/tests/test_timeline_helpers.py
++++ b/src/tests/test_timeline_helpers.py
+@@ -269,24 +269,30 @@ class TimelineHelperTests(unittest.TestCase):
+                     mixin._projectResizeEdgeTick(helper)
+                     helper._project_resize_timer.stop.assert_called_once()
+ 
+-    def test_project_duration_only_grows_when_content_exceeds_chosen_end(self):
++    def test_project_duration_follows_content_with_twenty_seconds_of_room(self):
++        # The timeline is always about 20 s longer than its last clip: it grows and shrinks with the content
++        # (export ends at the last clip, so the room is never rendered), and a small difference is left alone.
+         for current, furthest, expected in (
+-            (60.0, 40.0, None), (40.0, 40.0, None),
+-            (400.0, 395.0, None), (40.0, 40.1, 50.1),
++            (60.0, 40.0, None), (40.0, 40.0, 60.0),
++            (400.0, 395.0, 415.0), (420.0, 400.2, None), (40.0, 40.1, 60.1), (300.0, 8.0, 28.0), (0.0, 0.0, 20.0),
+         ):
+             with self.subTest(current=current, furthest=furthest):
+                 resize = MagicMock()
+                 helper = types.SimpleNamespace(
+                     win=types.SimpleNamespace(timeline=types.SimpleNamespace(resizeTimeline=resize)),
+                     _furthest_timeline_edge=lambda: furthest,
++                    _resize_timeline_quietly=self.qwidget_base_module.TimelineWidgetBase._resize_timeline_quietly,
+                 )
+-                app = types.SimpleNamespace(project={"duration": current})
++                project = types.SimpleNamespace(get=lambda key, current=current: current if key == "duration" else None,
++                                                has_unsaved_changes=False)
++                app = types.SimpleNamespace(project=project)
+                 with patch.object(self.qwidget_base_module, "get_app", return_value=app):
+                     self.qwidget_base_module.TimelineWidgetBase._update_project_duration(helper)
+                 if expected is None:
+                     resize.assert_not_called()
+                 else:
+                     resize.assert_called_once_with(expected)
++                self.assertFalse(project.has_unsaved_changes)
+ 
+     def test_dense_top_clip_border_is_not_overpainted_by_cache_lane(self):
+         for theme_class in (self.humanity_theme_module.HumanityDarkTimelineTheme,
+diff --git a/src/tests/test_video_widget_transform.py b/src/tests/test_video_widget_transform.py
+index a0c858c..3b8ca2a 100644
+--- a/src/tests/test_video_widget_transform.py
++++ b/src/tests/test_video_widget_transform.py
+@@ -213,7 +213,13 @@ class VideoWidgetTransformTests(unittest.TestCase):
+                         transforming_effect=(types.SimpleNamespace(data={"class_name": effect_type})
+                                              if effect_type else None),
+                         setCursor=lambda cursor: None, update=lambda: None,
+-                        _is_playing=lambda: playing[0])
++                        _is_playing=lambda: playing[0],
++                        # the preview's mask drawing tool (not drawing) and the single clip used for crop edges
++                        mask_editor=types.SimpleNamespace(
++                            active=False, handle_press=lambda e: False, handle_move=lambda e: False,
++                            handle_release=lambda e: False, handle_double_click=lambda e: False),
++                        transforming_clip=None,
++                        EDGE_MODES=VideoWidget.EDGE_MODES, CORNER_MODES=VideoWidget.CORNER_MODES)
+                     widget._restore_transform_playback_cache = types.MethodType(
+                         VideoWidget._restore_transform_playback_cache, widget)
+                     event = types.SimpleNamespace(
+diff --git a/src/themes/cosmic/tokens.py b/src/themes/cosmic/tokens.py
+index 83668f7..5bf7b69 100644
+--- a/src/themes/cosmic/tokens.py
++++ b/src/themes/cosmic/tokens.py
+@@ -288,10 +288,10 @@ QToolBar#filesToolbar QToolButton, QToolBar#effectsToolbar QToolButton, QToolBar
+ QToolBar#filesToolbar QToolButton:checked, QToolBar#effectsToolbar QToolButton:checked, QToolBar#transitionsToolbar QToolButton:checked {
+     color: %(text)s; background-color: %(bg.selected)s; border: 1px solid %(bg.selected)s; font-weight: 600; }
+ QWidget#shellChipRow { background: transparent; }
+-QTabBar#timelineTabs { background: transparent; }
+-QTabBar#timelineTabs::tab { color: %(text.muted)s; background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 3px 10px; margin: 0px 1px; }
+-QTabBar#timelineTabs::tab:hover:!selected { background-color: %(bg.field)s; }
+-QTabBar#timelineTabs::tab:selected { color: %(text)s; background-color: %(bg.selected)s; border: 1px solid %(accent.edge)s; }
++QTabBar#timelineTabs, QTabBar#pageSetTabs { background: transparent; }
++QTabBar#timelineTabs::tab, QTabBar#pageSetTabs::tab { color: %(text.muted)s; background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 3px 10px; margin: 0px 1px; }
++QTabBar#timelineTabs::tab:hover:!selected, QTabBar#pageSetTabs::tab:hover:!selected { background-color: %(bg.field)s; }
++QTabBar#timelineTabs::tab:selected, QTabBar#pageSetTabs::tab:selected { color: %(text)s; background-color: %(bg.selected)s; border: 1px solid %(accent.edge)s; }
+ QToolBar#timelineToolbar QToolButton#timelineTabAdd { color: %(text.muted)s; background: transparent; border: 1px solid %(line)s; border-radius: 6px; padding: 2px 8px; }
+ QToolBar#timelineToolbar QToolButton#timelineTabAdd:hover { color: %(text)s; background-color: %(bg.field)s; }
+ QToolBar#timelineToolbar QToolButton#timelineTabAdd::menu-indicator { image: none; width: 0px; }
+diff --git a/src/windows/export.py b/src/windows/export.py
+index 78d0d4c..6a325a5 100644
+--- a/src/windows/export.py
++++ b/src/windows/export.py
+@@ -54,6 +54,9 @@ from classes import ui_util
+ from classes import openshot_rc  # noqa
+ from classes.logger import log
+ from classes.app import get_app
++from classes import track_audio
++
++EVERY_TIMELINE = "__every_timeline__"     # "Every timeline" in the timeline picker
+ from classes.metrics import track_metric_screen, track_metric_error
+ from classes.query import File
+ from windows.confetti import celebrate_export
+@@ -1041,7 +1044,64 @@ class Export(QDialog):
+         return sorted(widgets, key=_pos_key)
+ 
+     def accept(self):
+-        """ Start exporting video """
++        """ Start exporting video (every timeline in turn when "Every timeline" is picked) """
++        if getattr(self, "export_every_timeline", False) and not getattr(self, "_batch_active", False):
++            return self._accept_every_timeline()
++        return self._accept_one()
++
++    def _accept_every_timeline(self):
++        """Export each timeline of the project with the same settings, one file each, named
++        "<name> - <timeline>". Stops when one fails or is cancelled. One LocalSend offer at the end."""
++        from classes import timelines as project_timelines
++        _ = get_app()._tr
++        ids = [entry.get("id") for entry in project_timelines.entries() if entry.get("id")]
++        # the name in the box, without a " - <timeline>" a single-timeline export may have added
++        base = self.txtFileName.text().strip() or getattr(self, "_project_file_name", "") or "Untitled Project"
++        for entry in project_timelines.entries():
++            suffix = " - %s" % (entry.get("name") or "")
++            if base.endswith(suffix) and len(base) > len(suffix):
++                base = base[:-len(suffix)]
++                break
++        host = getattr(self, "host", None)
++        batch = host.begin_offer_batch() if host is not None and hasattr(host, "begin_offer_batch") else None
++        self._batch_active = True
++        finished = []
++        try:
++            for number, timeline_id in enumerate(ids, 1):
++                self.export_timeline_id = timeline_id
++                try:
++                    self.timeline.Close()
++                except Exception:    # pylint: disable=broad-except
++                    pass
++                if not self.load_export_timeline():
++                    break
++                self.updateFrameRate(set_limits=True)    # the whole of this timeline
++                self.txtFileName.setText("%s - %s" % (base, project_timelines.name_of(timeline_id)))
++                try:
++                    get_app().window.statusBar.showMessage(
++                        _("Exporting timeline %(n)d of %(total)d: %(name)s") % {
++                            "n": number, "total": len(ids), "name": project_timelines.name_of(timeline_id)}, 8000)
++                except Exception:    # pylint: disable=broad-except
++                    pass
++                self._last_export_ok = False
++                self._accept_one()
++                if not getattr(self, "_last_export_ok", False):
++                    break
++                finished.append(timeline_id)
++        finally:
++            self._batch_active = False
++            self.txtFileName.setText(base)
++            if batch is not None:
++                host.finish_offer_batch(batch)
++        try:
++            get_app().window.statusBar.showMessage(
++                _("Exported %(done)d of %(total)d timelines") % {"done": len(finished), "total": len(ids)}, 12000)
++        except Exception:    # pylint: disable=broad-except
++            pass
++        return finished
++
++    def _accept_one(self):
++        """ Export the chosen timeline """
+         # Don't start an export that FFmpeg would reject
+         validation = getattr(self, "validation", None)
+         if validation:
+@@ -1181,7 +1241,7 @@ class Export(QDialog):
+             self.project.apply_profile(profile)
+ 
+             # Update the timeline with rescaled keyframes and adjusted profile's FPS precision
+-            self.timeline.SetJson(json.dumps(self.project._data))
++            self.timeline.SetJson(json.dumps(track_audio.engine_project(self.project._data)))
+ 
+         # Re-update the timeline FPS again (since the timeline just got clobbered)
+         self.updateFrameRate(set_limits=False)
+@@ -1351,6 +1411,9 @@ class Export(QDialog):
+                 msg.setText(_("Sorry, there was an error exporting your video: \n%s") % friendly_error)
+                 msg.exec_()
+ 
++        # Remember how it went (exporting every timeline stops at the first that does not finish)
++        self._last_export_ok = bool(export_succeeded) and not export_error
++
+         # Notify window of export started
+         self.ExportEnded.emit(export_file_path)
+ 
+@@ -1371,8 +1434,8 @@ class Export(QDialog):
+         get_app().window.timeline_sync.timeline.SetCache(self.old_cache_object)
+         get_app().window.cache_object = self.old_cache_object
+ 
+-        # Handle end of export (for non-canceled exports)
+-        if self.s.get("show_finished_window") and self.exporting:
++        # Handle end of export (for non-canceled exports). While exporting every timeline the dialog stays open.
++        if (self.s.get("show_finished_window") or getattr(self, "_batch_active", False)) and self.exporting:
+             # Done replaces Cancel; Export stays, for another run with different settings
+             self.cancel_button.setVisible(False)
+             self.close_button.setVisible(True)
+@@ -1435,7 +1498,7 @@ class Export(QDialog):
+         settings = openshot.Settings.Instance()
+         start, end = video_settings.get("start_frame"), video_settings.get("end_frame")
+         job = Path(tempfile.mkdtemp(prefix="openshot-export-"))
+-        spec = {"project": json.loads(json.dumps(self.project._data)), "output": export_file_path,
++        spec = {"project": json.loads(json.dumps(track_audio.engine_project(self.project._data))), "output": export_file_path,
+                 "job_id": job.name.split("-")[-1], "start": start, "end": end,
+                 "max_size": [video_settings.get("width"), video_settings.get("height")],
+                 "video": video_settings, "audio": audio_settings,
+@@ -1555,6 +1618,9 @@ class Export(QDialog):
+         self.cboTimeline = QComboBox(self)
+         for item in items:
+             self.cboTimeline.addItem(item.get("name") or "Timeline", item.get("id"))
++        if len(items) > 1:
++            self.cboTimeline.addItem(get_app()._tr("Every timeline (a file each)"), EVERY_TIMELINE)
++        self.export_every_timeline = False
+         self.cboTimeline.setCurrentIndex(max(0, self.cboTimeline.findData(self.export_timeline_id)))
+         self.cboTimeline.currentIndexChanged.connect(self._timeline_picked)
+         row = QWidget(self)
+@@ -1592,6 +1658,14 @@ class Export(QDialog):
+ 
+     def _timeline_picked(self, _index):
+         timeline_id = self.cboTimeline.currentData()
++        if timeline_id == EVERY_TIMELINE:
++            # each timeline is loaded in turn when the export starts; the name gets " - <timeline>" then
++            self.export_every_timeline = True
++            base = getattr(self, "_project_file_name", "")
++            if base:
++                self.txtFileName.setText(base)
++            return
++        self.export_every_timeline = False
+         if not timeline_id or timeline_id == self.export_timeline_id or self.exporting:
+             return
+         self.export_timeline_id = timeline_id
+@@ -1643,7 +1717,7 @@ class Export(QDialog):
+ 
+         # Load the "export" Timeline reader with the JSON from the real timeline
+         try:
+-            json_timeline = json.dumps(self.project._data)
++            json_timeline = json.dumps(track_audio.engine_project(self.project._data))  # track volume limits applied
+             self.timeline.SetJson(json_timeline)
+         except Exception as ex:
+             msg = QMessageBox()
+diff --git a/src/windows/export_center.py b/src/windows/export_center.py
+index d76b03b..c2adbad 100644
+--- a/src/windows/export_center.py
++++ b/src/windows/export_center.py
+@@ -17,6 +17,7 @@ from classes.task_hub import get_hub
+ from windows.task_center import TaskList
+ 
+ Qt = QtCore.Qt
++EVERY_SET = -1     # "Every set" in the page set list
+ 
+ 
+ class PicturesPart(QtWidgets.QWidget):
+@@ -30,6 +31,14 @@ class PicturesPart(QtWidgets.QWidget):
+         self.note = QtWidgets.QLabel()
+         self.note.setWordWrap(True)
+         col.addWidget(self.note)
++        # Which page set (the photo editor can hold several, e.g. one per city)
++        set_row = QtWidgets.QHBoxLayout()
++        self.set_label = QtWidgets.QLabel("Page set")
++        self.set_pick = QtWidgets.QComboBox()
++        self.set_pick.currentIndexChanged.connect(lambda _i: self._set_changed())
++        set_row.addWidget(self.set_label)
++        set_row.addWidget(self.set_pick, 1)
++        col.addLayout(set_row)
+         pages_row = QtWidgets.QHBoxLayout()
+         self.pages = QtWidgets.QListWidget()
+         self.pages.setViewMode(QtWidgets.QListView.IconMode)
+@@ -75,30 +84,84 @@ class PicturesPart(QtWidgets.QWidget):
+     def editor(self):
+         return getattr(get_app().window, "thumbnail_editor", None)
+ 
++    def chosen_set(self):
++        """Index of the page set to export, or EVERY_SET for all of them."""
++        data = self.set_pick.currentData()
++        return EVERY_SET if data is None else int(data)
++
++    def _fill_sets(self, editor):
++        names = editor.set_names() if hasattr(editor, "set_names") else ["Main"]
++        current = self.set_pick.currentData()
++        self.set_pick.blockSignals(True)
++        self.set_pick.clear()
++        for index, name in enumerate(names):
++            self.set_pick.addItem(name + (" (open)" if index == getattr(editor, "set_index", 0) else ""), index)
++        if len(names) > 1:
++            self.set_pick.addItem("Every set (a folder for each)", EVERY_SET)
++        wanted = current if current is not None else getattr(editor, "set_index", 0)
++        found = self.set_pick.findData(wanted)
++        self.set_pick.setCurrentIndex(found if found >= 0 else 0)
++        self.set_pick.blockSignals(False)
++        many = len(names) > 1
++        self.set_label.setVisible(many)
++        self.set_pick.setVisible(many)
++
++    def _set_changed(self):
++        self._filling = True
++        try:
++            self._list_pages()
++        finally:
++            self._filling = False
++
+     def refresh(self):
+         """List the pages of the photo editor design, keeping what was ticked."""
+         editor = self.editor()
++        if editor is None:
++            self.pages.clear()
++            self.note.setText("The photo editor has not been opened yet, so there are no pages to export.")
++            self.pages.setEnabled(False)
++            self.set_label.setVisible(False)
++            self.set_pick.setVisible(False)
++            return
++        editor.snapshot_page()
++        self._fill_sets(editor)
++        self._list_pages()
++
++    def _list_pages(self):
++        editor = self.editor()
++        if editor is None:
++            return
+         ticked = {self.pages.item(row).data(Qt.UserRole) for row in range(self.pages.count())
+                   if self.pages.item(row).checkState() == Qt.Checked}
+         first = self.pages.count() == 0
+         self.pages.clear()
+-        if editor is None:
+-            self.note.setText("The photo editor has not been opened yet, so there are no pages to export.")
++        chosen = self.chosen_set()
++        if chosen == EVERY_SET:
++            total = sum(len(editor.set_pages(i)) for i in range(len(editor.sets)))
++            self.note.setText("Every page of every set (%d pages in %d sets). Each set gets its own folder, "
++                              "named after the set." % (total, len(editor.sets)))
+             self.pages.setEnabled(False)
+             return
+         self.pages.setEnabled(True)
+-        editor.snapshot_page()
+-        self.note.setText("Tick the pages to export (%d in the photo editor)." % len(editor.pages))
+-        for index in range(len(editor.pages)):
+-            uid = editor._page_uid(index)
++        open_set = chosen == getattr(editor, "set_index", 0)
++        pages = editor.set_pages(chosen) if hasattr(editor, "set_pages") else editor.pages
++        self.note.setText("Tick the pages to export (%d in this set)." % len(pages))
++        for index in range(len(pages)):
++            uid = editor._page_uid(index) if open_set else (pages[index].get("uid") or "p%d" % index)
+             item = QtWidgets.QListWidgetItem("Page %d" % (index + 1))
+             item.setData(Qt.UserRole, uid)
+             try:
+-                item.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(editor._page_image(index, 56))))
++                if open_set:
++                    image = editor._page_image(index, 56)
++                else:
++                    full = editor.render_set_page(chosen, index)
++                    image = full.scaled(56, 56, Qt.KeepAspectRatio, Qt.SmoothTransformation)
++                item.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(image)))
+             except Exception:    # pylint: disable=broad-except
+                 pass
+             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+-            item.setCheckState(Qt.Checked if (uid in ticked or (first and index == editor.current)) else Qt.Unchecked)
++            item.setCheckState(Qt.Checked if (uid in ticked or (first and open_set and index == editor.current))
++                               else Qt.Unchecked)
+             self.pages.addItem(item)
+ 
+     def check_all(self, on):
+@@ -127,6 +190,27 @@ class PicturesPart(QtWidgets.QWidget):
+     def start(self):
+         """Begin the picture export. Returns False when there is nothing to do or it cannot start."""
+         editor = self.editor()
++        if editor is not None and self.chosen_set() == EVERY_SET:
++            folder = self.folder.text().strip()
++            try:
++                os.makedirs(folder, exist_ok=True)
++            except OSError as ex:
++                QtWidgets.QMessageBox.warning(self, "Export", "Cannot use that folder: %s" % ex)
++                return False
++            name = self.name.text().strip() or "page"
++            batch = {"paths": [], "left": len(editor.set_names())}
++            for set_index, set_name in enumerate(editor.set_names()):
++                safe = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in set_name).strip() or "set"
++                pages = list(range(len(editor.set_pages(set_index))))
++                if self.how.currentData() == "pdf":
++                    self.center.export_pictures(editor, pages, "pdf", folder, "%s-%s" % (name, safe),
++                                                self.fmt.currentText(), set_index=set_index, batch=batch)
++                else:
++                    target = os.path.join(folder, safe)
++                    os.makedirs(target, exist_ok=True)
++                    self.center.export_pictures(editor, pages, "images", target, name, self.fmt.currentText(),
++                                                set_index=set_index, batch=batch)
++            return True
+         indexes = self.selected_indexes()
+         if editor is None or not indexes:
+             QtWidgets.QMessageBox.information(self, "Export", "Tick at least one page to export.")
+@@ -138,7 +222,8 @@ class PicturesPart(QtWidgets.QWidget):
+             QtWidgets.QMessageBox.warning(self, "Export", "Cannot use that folder: %s" % ex)
+             return False
+         self.center.export_pictures(editor, indexes, self.how.currentData(), folder,
+-                                    self.name.text().strip() or "page", self.fmt.currentText())
++                                    self.name.text().strip() or "page", self.fmt.currentText(),
++                                    set_index=self.chosen_set())
+         return True
+ 
+ 
+@@ -192,6 +277,7 @@ class ExportCenter(QtWidgets.QDialog):
+         col.addWidget(self.status)
+         self.video = None
+         self._jobs = []
++        self._offer_batch = None
+         self.new_video_dialog()
+         self._pictures_toggled(False)
+ 
+@@ -267,16 +353,19 @@ class ExportCenter(QtWidgets.QDialog):
+             self.video.accept()
+ 
+     # ---- pictures
+-    def export_pictures(self, editor, indexes, kind, folder, name, fmt):
++    def export_pictures(self, editor, indexes, kind, folder, name, fmt, set_index=None, batch=None):
+         editor.snapshot_page()
++        if set_index is None:
++            set_index = getattr(editor, "set_index", 0)
+         hub = get_hub()
+         target = os.path.join(folder, "%s.pdf" % name) if kind == "pdf" else folder
+         title = "%d page%s to %s" % (len(indexes), "" if len(indexes) == 1 else "s", os.path.basename(target) or target)
+         task = hub.add("pictures", title, on_open=lambda: self.show_tab("pictures"))
+         job = {"task": task, "editor": editor, "indexes": list(indexes), "kind": kind, "folder": folder, "name": name,
+-               "fmt": fmt, "images": [], "done": 0, "cancel": False, "target": target, "written": []}
++               "fmt": fmt, "images": [], "done": 0, "cancel": False, "target": target, "written": [],
++               "set_index": set_index, "batch": batch}
+         task.on_cancel = lambda j=job: j.__setitem__("cancel", True)
+-        task.on_retry = lambda: self.export_pictures(editor, indexes, kind, folder, name, fmt)
++        task.on_retry = lambda: self.export_pictures(editor, indexes, kind, folder, name, fmt, set_index)
+         hub.update(task, state="running", progress=0.0, path=target)
+         self._jobs.append(job)
+         QtCore.QTimer.singleShot(0, lambda: self._step(job))
+@@ -286,12 +375,16 @@ class ExportCenter(QtWidgets.QDialog):
+         if job["cancel"]:
+             hub.update(task, state="cancelled", detail="Cancelled")
+             self._jobs.remove(job)
++            self._batch_job_ended(job.get("batch"))
+             return
+         try:
+             total = len(job["indexes"])
+             if job["done"] < total:
+                 index = job["indexes"][job["done"]]
+-                image = editor.render_page_image(index)
++                if hasattr(editor, "render_set_page"):
++                    image = editor.render_set_page(job.get("set_index", 0), index)
++                else:
++                    image = editor.render_page_image(index)
+                 if job["kind"] == "pdf":
+                     job["images"].append(image)
+                 else:
+@@ -313,12 +406,18 @@ class ExportCenter(QtWidgets.QDialog):
+             task.on_send = lambda files=list(job["written"]): self.send_files(files)
+             self._jobs.remove(job)
+             self._finished_message(task)
+-            self.export_done(job["written"])
++            batch = job.get("batch")
++            if batch is not None:
++                batch["paths"].extend(job["written"])
++                self._batch_job_ended(batch)
++            else:
++                self.export_done(job["written"])
+             return
+         except Exception as ex:    # pylint: disable=broad-except
+             hub.update(task, state="failed", detail=str(ex))
+         self._jobs.remove(job)
+         self._finished_message(task)
++        self._batch_job_ended(job.get("batch"))
+ 
+     def _finished_message(self, task):
+         try:
+@@ -327,8 +426,32 @@ class ExportCenter(QtWidgets.QDialog):
+             pass
+ 
+     # ---- carrying on with LocalSend
++    # ---- one LocalSend offer for a whole multi-file export (every timeline / every page set)
++    def begin_offer_batch(self, jobs=None):
++        """Collect finished files instead of offering each; `jobs` (when known) finishes the batch by itself
++        once that many picture jobs have ended."""
++        batch = {"paths": [], "left": jobs}
++        self._offer_batch = batch
++        return batch
++
++    def finish_offer_batch(self, batch):
++        if getattr(self, "_offer_batch", None) is batch:
++            self._offer_batch = None
++        self.export_done(batch["paths"])
++
++    def _batch_job_ended(self, batch):
++        if batch is None or batch.get("left") is None:
++            return
++        batch["left"] -= 1
++        if batch["left"] <= 0:
++            self.finish_offer_batch(batch)
++
+     def export_done(self, paths):
+         """An export finished: offer to send it on (when asked to)."""
++        batch = getattr(self, "_offer_batch", None)
++        if batch is not None:
++            batch["paths"].extend(paths)
++            return
+         paths = [p for p in paths if p and os.path.isfile(p)]
+         if not paths or not self.offer_send.isChecked():
+             return
+diff --git a/src/windows/localsend_dialog.py b/src/windows/localsend_dialog.py
+index 29035bd..4972b38 100644
+--- a/src/windows/localsend_dialog.py
++++ b/src/windows/localsend_dialog.py
+@@ -520,6 +520,10 @@ class LocalSendDialog(QtWidgets.QDialog):
+         # 99% at most until the other device has confirmed every file
+         percent = 100 if transfer.state == "done" else (min(99, int(100 * transfer.sent / transfer.total)) if transfer.total else 0)
+         bar.setValue(percent)
++        # Green when the transfer worked, red when it failed, grey when cancelled
++        from windows.task_center import color_bar
++        color_bar(bar, transfer.state)
++        bar.setFormat({"failed": _("Failed"), "cancelled": _("Cancelled")}.get(transfer.state, "%p%"))
+         attempt = _(" (attempt %d)") % transfer.attempt if transfer.attempt > 1 else ""
+         if transfer.state == "waiting":
+             text = _("Waiting for %s to accept...") % alias
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index 4e22efe..091643b 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -1418,6 +1418,17 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+             log.info("Couldn't find current file for preview window")
+             return
+ 
++        # A file from Project Files opens in the Source viewer beside the main viewer (mark a range, put it on the
++        # timeline or save it as its own clip). Clips on the timeline keep the preview window.
++        if (clip_id is None and source_clip_id is None and f.data.get("media_type") in ("video", "audio", "image")
++                and get_app().get_settings().get("source-viewer-docked") is not False):
++            try:
++                from windows import source_viewer
++                source_viewer.show_file(self, f)
++                return
++            except Exception:    # pylint: disable=broad-except
++                log.error("Source viewer failed; using the preview window", exc_info=True)
++
+         # show dialog
+         from windows.cutting import Cutting
+         for win in QApplication.topLevelWidgets():
+diff --git a/src/windows/mask_editor.py b/src/windows/mask_editor.py
+index 9848b72..68acff3 100644
+--- a/src/windows/mask_editor.py
++++ b/src/windows/mask_editor.py
+@@ -55,6 +55,8 @@ class MaskEditor(QObject):
+         self.pen_down = None
+         self.pen_free = False
+         self.pen_cursor = None
++        self.curve_nodes = []       # curve pen: nodes placed so far ({"p", "i", "o"} in 0..1)
++        self.curve_pulling = False  # the button is held after placing a node: dragging out its handles
+         self.drag = None
+         self._filter_installed = False
+ 
+@@ -62,7 +64,7 @@ class MaskEditor(QObject):
+     def start(self, clip_id, effect_id=None, tool=None):
+         """Begin editing the mask of a clip (cut-out) or of one of its effects."""
+         self.clip_id, self.effect_id = clip_id, effect_id
+-        self.mask = ops.get_mask(clip_id, effect_id) or ops.empty_mask()
++        self.mask = ops.mask_or_settings(clip_id, effect_id)
+         self.sel = len(self.mask["shapes"]) - 1 if self.mask["shapes"] else -1
+         self.active = True
+         self._geom_key = None
+@@ -131,6 +133,8 @@ class MaskEditor(QObject):
+         self.pen_down = None
+         self.pen_free = False
+         self.pen_cursor = None
++        self.curve_nodes = []
++        self.curve_pulling = False
+         self.drag = None
+ 
+     def _cursor(self):
+@@ -197,9 +201,20 @@ class MaskEditor(QObject):
+                 "br": (x + w, y + h), "b": (x + w / 2, y + h), "bl": (x, y + h), "l": (x, y + h / 2)}
+ 
+     def _hit_handle(self, shape, pos):
+-        """Handle of the selected shape under `pos`: ("rect", name) or ("point", index)."""
++        """Handle of the selected shape under `pos`: ("rect", name), ("point", index), or for a curve
++        ("in" | "out" | "anchor", index)."""
+         if shape is None:
+             return None
++        if shape["type"] == "curve":
++            nodes = shape.get("nodes") or []
++            for index, node in enumerate(nodes):       # handles first: they sit on top of the anchors
++                for which in ("o", "i"):
++                    if node[which] != node["p"] and self._dist(self.to_screen(*node[which]), pos) <= PICK:
++                        return ("out" if which == "o" else "in", index)
++            for index, node in enumerate(nodes):
++                if self._dist(self.to_screen(*node["p"]), pos) <= PICK:
++                    return ("anchor", index)
++            return None
+         if shape["type"] == "rect":
+             for name, (nx, ny) in self._rect_handle_points(shape).items():
+                 if self._dist(self.to_screen(nx, ny), pos) <= PICK:
+@@ -227,6 +242,56 @@ class MaskEditor(QObject):
+                 return i + 1
+         return None
+ 
++    @staticmethod
++    def _bezier(p0, p1, p2, p3, t):
++        u = 1.0 - t
++        return [u * u * u * p0[k] + 3 * u * u * t * p1[k] + 3 * u * t * t * p2[k] + t * t * t * p3[k] for k in (0, 1)]
++
++    def _hit_curve_edge(self, shape, pos):
++        """(segment index, t) of the curve edge under `pos`, or None."""
++        nodes = shape.get("nodes") or []
++        count = len(nodes)
++        best = None
++        for index in range(count):
++            a, b = nodes[index], nodes[(index + 1) % count]
++            for step in range(25):
++                t = step / 24.0
++                point = self._bezier(a["p"], a["o"], b["i"], b["p"], t)
++                dist = self._dist(self.to_screen(*point), pos)
++                if dist <= 6.0 and (best is None or dist < best[0]):
++                    best = (dist, index, t)
++        return (best[1], best[2]) if best else None
++
++    @staticmethod
++    def _split_curve(shape, index, t):
++        """Add a node on segment `index` at `t` without changing the curve's shape (de Casteljau)."""
++        nodes = shape["nodes"]
++        a, b = nodes[index], nodes[(index + 1) % len(nodes)]
++        lerp = lambda u, v: [u[0] + (v[0] - u[0]) * t, u[1] + (v[1] - u[1]) * t]
++        p01, p12, p23 = lerp(a["p"], a["o"]), lerp(a["o"], b["i"]), lerp(b["i"], b["p"])
++        p012, p123 = lerp(p01, p12), lerp(p12, p23)
++        point = lerp(p012, p123)
++        a["o"], b["i"] = p01, p23
++        nodes.insert(index + 1, {"p": point, "i": p012, "o": p123})
++        return index + 1
++
++    @staticmethod
++    def _toggle_corner(shape, index):
++        """Double-click on a curve anchor: a corner gets smooth handles, a smooth node becomes a corner."""
++        nodes = shape["nodes"]
++        node = nodes[index]
++        if node["i"] != node["p"] or node["o"] != node["p"]:
++            node["i"], node["o"] = list(node["p"]), list(node["p"])
++            return
++        prev, nxt = nodes[index - 1]["p"], nodes[(index + 1) % len(nodes)]["p"]
++        dx, dy = nxt[0] - prev[0], nxt[1] - prev[1]
++        length = math.hypot(dx, dy) or 1.0
++        reach = min(math.hypot(nxt[0] - node["p"][0], nxt[1] - node["p"][1]),
++                    math.hypot(prev[0] - node["p"][0], prev[1] - node["p"][1])) / 3.0
++        ux, uy = dx / length * reach, dy / length * reach
++        node["o"] = [node["p"][0] + ux, node["p"][1] + uy]
++        node["i"] = [node["p"][0] - ux, node["p"][1] - uy]
++
+     def _shape_at(self, nx, ny):
+         for index in range(len(self.mask["shapes"]) - 1, -1, -1):
+             path = shape_masks.shape_path(self.mask["shapes"][index], 1.0, 1.0)
+@@ -263,6 +328,19 @@ class MaskEditor(QObject):
+             self.commit()
+         self.vw.update()
+ 
++    def _finish_curve(self):
++        nodes = [copy.deepcopy(n) for n in self.curve_nodes]
++        self.curve_nodes = []
++        self.curve_pulling = False
++        self.pen_cursor = None
++        if len(nodes) >= 2:
++            self.mask["shapes"].append({"type": "curve", "nodes": nodes})
++            self.sel = len(self.mask["shapes"]) - 1
++            self.tool = None
++            self._cursor()
++            self.commit()
++        self.vw.update()
++
+     # ------------------------------------------------------------------ mouse
+     def handle_press(self, event):
+         if not self.active or not self._geometry():
+@@ -277,6 +355,10 @@ class MaskEditor(QObject):
+                 del shape["points"][hit[1]]
+                 self.commit()
+                 self.vw.update()
++            elif hit and hit[0] == "anchor" and len(shape["nodes"]) > 2:
++                del shape["nodes"][hit[1]]
++                self.commit()
++                self.vw.update()
+             return True
+         if event.button() != Qt.LeftButton:
+             return True
+@@ -291,11 +373,26 @@ class MaskEditor(QObject):
+             self.pen_points.append((nxc, nyc))
+             self.pen_down = QPointF(pos)
+             self.pen_free = False
++        elif self.tool == "curve":
++            if len(self.curve_nodes) >= 2 and self._dist(self.to_screen(*self.curve_nodes[0]["p"]), pos) <= PICK:
++                self._finish_curve()
++                return True
++            self.curve_nodes.append({"p": [nxc, nyc], "i": [nxc, nyc], "o": [nxc, nyc]})
++            self.curve_pulling = True
+         else:
+             shape = self._selected()
+             hit = self._hit_handle(shape, pos)
++            # On the selected shape's edge: add a point there (checked before "inside", since the edge is inside too)
++            curve_edge = self._hit_curve_edge(shape, pos) if not hit and shape and shape["type"] == "curve" else None
++            edge = self._hit_edge(shape, pos) if not hit and shape and shape["type"] == "pen" else None
+             if hit:
+                 self.drag = {"kind": hit[0], "which": hit[1], "start": (nxc, nyc), "orig": copy.deepcopy(shape)}
++            elif curve_edge is not None:
++                index = self._split_curve(shape, *curve_edge)
++                self.drag = {"kind": "anchor", "which": index, "start": (nxc, nyc), "orig": copy.deepcopy(shape)}
++            elif edge is not None:
++                shape["points"].insert(edge, [nxc, nyc])
++                self.drag = {"kind": "point", "which": edge, "start": (nxc, nyc), "orig": copy.deepcopy(shape)}
+             else:
+                 index = self._shape_at(nx, ny)
+                 if index >= 0:
+@@ -303,14 +400,8 @@ class MaskEditor(QObject):
+                     self.drag = {"kind": "move", "start": (nxc, nyc), "orig": copy.deepcopy(self.mask["shapes"][index])}
+                     self.changed.emit()
+                 else:
+-                    shape = self._selected()
+-                    edge = self._hit_edge(shape, pos) if shape and shape["type"] == "pen" else None
+-                    if edge is not None:
+-                        shape["points"].insert(edge, [nxc, nyc])
+-                        self.drag = {"kind": "point", "which": edge, "start": (nxc, nyc), "orig": copy.deepcopy(shape)}
+-                    else:
+-                        self.sel = -1
+-                        self.changed.emit()
++                    self.sel = -1
++                    self.changed.emit()
+         self.vw.update()
+         return True
+ 
+@@ -334,12 +425,21 @@ class MaskEditor(QObject):
+                     last = self.to_screen(*self.pen_points[-1])
+                     if self._dist(last, pos) >= FREEHAND_STEP:
+                         self.pen_points.append((nxc, nyc))
++        elif self.tool == "curve":
++            self.pen_cursor = (nxc, nyc)
++            if self.curve_pulling and self.curve_nodes and (buttons & Qt.LeftButton):
++                # Dragging after a click pulls out the node's handles, mirrored on both sides
++                node = self.curve_nodes[-1]
++                px, py = node["p"]
++                if self._dist(self.to_screen(px, py), pos) > 2.0:
++                    node["o"] = [nx, ny]
++                    node["i"] = [2 * px - nx, 2 * py - ny]
+         elif self.drag is not None and (buttons & Qt.LeftButton):
+-            self._apply_drag(nxc, nyc)
++            self._apply_drag(nxc, nyc, nx, ny, event.modifiers())
+         else:
+             hit = self._hit_handle(self._selected(), pos) if self.tool is None else None
+             if hit:
+-                self.vw.setCursor(QCursor(Qt.SizeAllCursor if hit[0] == "point" else Qt.PointingHandCursor))
++                self.vw.setCursor(QCursor(Qt.PointingHandCursor if hit[0] == "rect" else Qt.SizeAllCursor))
+             elif self.tool is None and self._shape_at(nx, ny) >= 0:
+                 self.vw.setCursor(QCursor(Qt.SizeAllCursor))
+             else:
+@@ -359,6 +459,8 @@ class MaskEditor(QObject):
+                 self._finish_pen(smooth=True)
+             self.pen_down = None
+             self.pen_free = False
++        elif self.tool == "curve":
++            self.curve_pulling = False
+         elif self.drag is not None:
+             self.drag = None
+             self.commit()
+@@ -371,16 +473,34 @@ class MaskEditor(QObject):
+         if self.tool == "pen" and len(self.pen_points) >= 3:
+             self.pen_points.pop()      # the second click of the double-click added a duplicate point
+             self._finish_pen(smooth=False)
++        elif self.tool == "curve":
++            nodes = self.curve_nodes
++            if len(nodes) >= 2 and self._dist(self.to_screen(*nodes[-1]["p"]), self.to_screen(*nodes[-2]["p"])) <= PICK:
++                nodes.pop()            # the second click of the double-click added the same node again
++            self._finish_curve()
++        elif self.tool is None and self._geometry():
++            shape = self._selected()
++            hit = self._hit_handle(shape, event.pos())
++            if hit and hit[0] == "anchor":
++                self.drag = None
++                self._toggle_corner(shape, hit[1])
++                self.commit()
++                self.vw.update()
+         return True
+ 
+     # ------------------------------------------------------------------ dragging existing shapes
+-    def _apply_drag(self, nx, ny):
++    def _apply_drag(self, nx, ny, raw_x=None, raw_y=None, modifiers=Qt.NoModifier):
+         drag = self.drag
+         shape = self._selected()
+         if shape is None:
+             return
+         orig = drag["orig"]
++        raw_x = nx if raw_x is None else raw_x
++        raw_y = ny if raw_y is None else raw_y
+         dx, dy = nx - drag["start"][0], ny - drag["start"][1]
++        if orig["type"] == "curve" and drag["kind"] in ("move", "anchor", "in", "out"):
++            self._drag_curve(shape, orig, drag, nx, ny, raw_x, raw_y, dx, dy, modifiers)
++            return
+         if drag["kind"] == "move":
+             if orig["type"] == "rect":
+                 shape["x"] = _clamp(orig["x"] + dx, 0.0, 1.0 - orig["w"])
+@@ -407,6 +527,42 @@ class MaskEditor(QObject):
+                 bottom = _clamp(ny, top + MIN_SIZE, 1.0)
+             shape.update(x=left, y=top, w=right - left, h=bottom - top)
+ 
++    @staticmethod
++    def _drag_curve(shape, orig, drag, nx, ny, raw_x, raw_y, dx, dy, modifiers):
++        """Move a whole curve, one anchor (its handles come along) or one handle. A handle keeps the opposite one
++        in line (a smooth curve) unless Alt is held, which breaks them apart for a sharp turn."""
++        shift = lambda point, ax, ay: [point[0] + ax, point[1] + ay]
++        nodes = orig["nodes"]
++        if drag["kind"] == "move":
++            xs = [n["p"][0] for n in nodes]
++            ys = [n["p"][1] for n in nodes]
++            dx = _clamp(dx, -min(xs), 1.0 - max(xs))
++            dy = _clamp(dy, -min(ys), 1.0 - max(ys))
++            shape["nodes"] = [{k: shift(v, dx, dy) for k, v in n.items()} for n in nodes]
++            return
++        index = drag["which"]
++        if index >= len(nodes) or index >= len(shape["nodes"]):
++            return
++        node = nodes[index]
++        target = shape["nodes"][index]
++        if drag["kind"] == "anchor":
++            ax, ay = nx - node["p"][0], ny - node["p"][1]
++            shape["nodes"][index] = {k: shift(v, ax, ay) for k, v in node.items()}
++            return
++        mine, other = ("o", "i") if drag["kind"] == "out" else ("i", "o")
++        px, py = node["p"]
++        target[mine] = [raw_x, raw_y]
++        if not (modifiers & Qt.AltModifier):
++            ox, oy = node[other][0] - px, node[other][1] - py
++            other_len = math.hypot(ox, oy)
++            if other_len > 1e-6:
++                vx, vy = raw_x - px, raw_y - py
++                length = math.hypot(vx, vy)
++                if length > 1e-6:
++                    target[other] = [px - vx / length * other_len, py - vy / length * other_len]
++            else:
++                target[other] = list(node[other])
++
+     # ------------------------------------------------------------------ keyboard (installed app-wide while editing)
+     def _install_filter(self, on):
+         app = QApplication.instance()
+@@ -428,11 +584,18 @@ class MaskEditor(QObject):
+         if key in (Qt.Key_Return, Qt.Key_Enter):
+             if self.tool == "pen" and len(self.pen_points) >= 3:
+                 self._finish_pen(smooth=False)
++            elif self.tool == "curve" and len(self.curve_nodes) >= 2:
++                self._finish_curve()
+             else:
+                 self.stop()
+             return True
++        if key == Qt.Key_Backspace and self.tool == "curve" and self.curve_nodes:
++            self.curve_nodes.pop()
++            self.curve_pulling = False
++            self.vw.update()
++            return True
+         if key == Qt.Key_Escape:
+-            if self.rect_start is not None or self.pen_points:
++            if self.rect_start is not None or self.pen_points or self.curve_nodes:
+                 self._cancel_gesture()
+                 self.vw.update()
+             elif self.tool:
+@@ -497,6 +660,18 @@ class MaskEditor(QObject):
+                 painter.drawLine(a, b)
+             if self.pen_cursor is not None and self.pen_down is None:
+                 painter.drawLine(pts[-1], QPointF(self.pen_cursor[0] * sw, self.pen_cursor[1] * sh))
++        if self.curve_nodes:
++            painter.setPen(dash)
++            painter.setBrush(QBrush(QColor(47, 140, 255, 40)) if len(self.curve_nodes) >= 2 else Qt.NoBrush)
++            painter.drawPath(shape_masks.curve_path(self.curve_nodes, sw, sh, closed=False))
++            if self.pen_cursor is not None and not self.curve_pulling:
++                last = self.curve_nodes[-1]
++                rubber = QPainterPath(QPointF(last["p"][0] * sw, last["p"][1] * sh))
++                rubber.cubicTo(QPointF(last["o"][0] * sw, last["o"][1] * sh),
++                               QPointF(self.pen_cursor[0] * sw, self.pen_cursor[1] * sh),
++                               QPointF(self.pen_cursor[0] * sw, self.pen_cursor[1] * sh))
++                painter.setBrush(Qt.NoBrush)
++                painter.drawPath(rubber)
+ 
+         # handles and point markers are drawn in screen space so they keep their size
+         painter.resetTransform()
+@@ -504,7 +679,9 @@ class MaskEditor(QObject):
+         painter.setBrush(QBrush(QColor("white")))
+         shape = self._selected()
+         if shape is not None and self.tool is None:
+-            if shape["type"] == "rect":
++            if shape["type"] == "curve":
++                self._paint_curve_handles(painter, shape.get("nodes") or [], accent)
++            elif shape["type"] == "rect":
+                 for nx, ny in self._rect_handle_points(shape).values():
+                     p = self.to_screen(nx, ny)
+                     painter.drawRect(QRectF(p.x() - HANDLE, p.y() - HANDLE, 2 * HANDLE, 2 * HANDLE))
+@@ -517,18 +694,46 @@ class MaskEditor(QObject):
+                 p = self.to_screen(nx, ny)
+                 painter.setBrush(QBrush(accent if i == 0 else QColor("white")))
+                 painter.drawEllipse(p, HANDLE if i == 0 else HANDLE - 1.5, HANDLE if i == 0 else HANDLE - 1.5)
++        if self.curve_nodes:
++            self._paint_curve_handles(painter, self.curve_nodes, accent, first_marked=True,
++                                      only=[len(self.curve_nodes) - 1])
+         self._paint_hint(painter)
+         painter.restore()
+ 
++    def _paint_curve_handles(self, painter, nodes, accent, first_marked=False, only=None):
++        """Anchors as squares, handles as dots on thin lines (only the nodes in `only` show their handles)."""
++        line = QPen(QColor(255, 255, 255, 200), 1.0)
++        line.setCosmetic(True)
++        for index, node in enumerate(nodes):
++            anchor = self.to_screen(*node["p"])
++            if only is None or index in only:
++                for which in ("i", "o"):
++                    if node[which] != node["p"]:
++                        handle = self.to_screen(*node[which])
++                        painter.setPen(line)
++                        painter.drawLine(anchor, handle)
++                        painter.setPen(QPen(accent, 1.5))
++                        painter.setBrush(QBrush(accent))
++                        painter.drawEllipse(handle, HANDLE - 1.5, HANDLE - 1.5)
++            painter.setPen(QPen(accent, 1.5))
++            painter.setBrush(QBrush(accent if (first_marked and index == 0) else QColor("white")))
++            size = HANDLE - 0.5
++            painter.drawRect(QRectF(anchor.x() - size, anchor.y() - size, 2 * size, 2 * size))
++
+     def _hint(self):
+         _ = get_app()._tr
+         if self.tool == "rect":
+             return _("Square: drag on the picture. Esc cancels.")
+         if self.tool == "pen":
+             return _("Pen: click to add points, or drag to draw freehand. Click the first point, double-click or press Enter to close. Backspace removes a point. Esc cancels.")
++        if self.tool == "curve":
++            return _("Curve: click for a corner, click and drag to pull out handles. Click the first point, double-click or press Enter to close. Backspace removes a point. Esc cancels.")
++        shape = self._selected()
++        if shape is not None and shape.get("type") == "curve":
++            return _("Drag points or handles to reshape (Alt breaks a handle pair). Click the edge to add a point, double-click a point for corner / smooth, right-click to delete it.")
+         if self.mask["shapes"]:
+             return _("Drag a handle to reshape, drag inside a shape to move it, right-click a pen point to delete it. Delete removes the shape. Esc or Enter when finished.")
+-        return _("Choose Square or Pen to draw the mask.")
++        return _("Choose Square, Pen or Curve to draw the mask.")
+ 
+     def _paint_hint(self, painter):
+         text = self._hint()
+diff --git a/src/windows/shell/__init__.py b/src/windows/shell/__init__.py
+index 24cfe83..8a55a76 100644
+--- a/src/windows/shell/__init__.py
++++ b/src/windows/shell/__init__.py
+@@ -81,6 +81,13 @@ class Shell(QObject):
+         except Exception:    # pylint: disable=broad-except
+             log.error("Smart startup could not start", exc_info=True)
+ 
++        # Magnetic tracks close their gaps after every change
++        try:
++            from classes.track_audio import MagnetWatcher
++            window.magnet_watcher = MagnetWatcher(get_app())
++        except Exception:    # pylint: disable=broad-except
++            log.error("The track magnet could not start", exc_info=True)
++
+     def _fit_levels(self):
+         w = self.window
+         levels = getattr(w, "dockAudio", None)
+diff --git a/src/windows/shell/tracks.py b/src/windows/shell/tracks.py
+index d985ad4..c1b2284 100644
+--- a/src/windows/shell/tracks.py
++++ b/src/windows/shell/tracks.py
+@@ -65,6 +65,12 @@ def track_kinds():
+     return result
+ 
+ 
++def is_muted(layer_number):
++    """True when every clip on the track has its sound switched off (works for video tracks too)."""
++    clips = [c for c in get_app().project.get("clips") or [] if c.get("layer") == layer_number]
++    return bool(clips) and all(_is_off(c.get("has_audio")) for c in clips)
++
++
+ def _off_keyframe():
+     return {"Points": [{"co": {"X": 1.0, "Y": 0.0}, "interpolation": 2}]}
+ 
+diff --git a/src/windows/source_viewer.py b/src/windows/source_viewer.py
+new file mode 100644
+index 0000000..c99a091
+--- /dev/null
++++ b/src/windows/source_viewer.py
+@@ -0,0 +1,193 @@
++"""
++ @file
++ @brief Source viewer: watch a project file next to the timeline viewer before it goes on the timeline
++
++ Double-click a file in Project Files (video, audio or a picture; or right-click > Preview File) and it opens here, beside the main viewer,
++ with its own player: play it, scrub the ruler, mark Start and End (I / O or the Set buttons). Then
++
++ * Put on Timeline places that part at the playhead, on the selected track (or the nearest track that takes it);
++ * Create saves that part as its own item in Project Files (a split file you can reuse and drag anywhere).
++
++ Watching a source is lighter than playing the timeline: only that one file is decoded, so it plays smoothly even when
++ the edit is heavy. The panel's player is the Split File dialog's, embedded; closing the panel stops it.
++"""
++
++import copy
++import json
++
++import openshot
++
++from qt_api import Qt, QTimer, QtWidgets
++
++from classes.app import get_app
++from classes.logger import log
++from classes.query import Clip, File, Track
++
++
++class SourceViewer(QtWidgets.QDockWidget):
++    def __init__(self, window):
++        _ = get_app()._tr
++        super().__init__(_("Source"), window)
++        self.window = window
++        self.setObjectName("dockSource")
++        self.setAllowedAreas(Qt.AllDockWidgetAreas)
++        self.cutting = None
++        body = QtWidgets.QWidget()
++        col = QtWidgets.QVBoxLayout(body)
++        col.setContentsMargins(4, 4, 4, 4)
++        col.setSpacing(6)
++        self.empty = QtWidgets.QLabel(_("Double-click a file in Project Files to watch it here. Mark a Start and End "
++                                        "(I and O), then put that part on the timeline or save it as its own clip."))
++        self.empty.setWordWrap(True)
++        self.empty.setAlignment(Qt.AlignCenter)
++        self.empty.setEnabled(False)
++        col.addWidget(self.empty, 1)
++        self.holder = QtWidgets.QVBoxLayout()
++        self.holder.setContentsMargins(0, 0, 0, 0)
++        col.addLayout(self.holder, 100)
++        row = QtWidgets.QHBoxLayout()
++        self.status = QtWidgets.QLabel()
++        self.status.setEnabled(False)
++        row.addWidget(self.status, 1)
++        self.put = QtWidgets.QPushButton(_("Put on Timeline"))
++        self.put.setObjectName("acceptButton")
++        self.put.setToolTip(_("Place the marked part at the playhead, on the selected track"))
++        self.put.clicked.connect(self.put_on_timeline)
++        self.put.setEnabled(False)
++        row.addWidget(self.put)
++        col.addLayout(row)
++        self.setWidget(body)
++        self.visibilityChanged.connect(self._visibility)
++
++    # ------------------------------------------------------------------ showing a file
++    def show_file(self, file):
++        if file is None:
++            return
++        if self.cutting is not None and getattr(self.cutting, "file", None) is not None \
++                and self.cutting.file.id == file.id:
++            self._place()
++            return
++        self.close_source()
++        from windows.cutting import Cutting
++        try:
++            cutting = Cutting(file, preview=False)
++        except Exception:    # pylint: disable=broad-except
++            log.error("Could not open the source viewer for %s", file.id, exc_info=True)
++            return
++        if not getattr(cutting, "initialized", False):
++            return
++        cutting.setWindowFlags(Qt.Widget)
++        cutting.setSizeGripEnabled(False)
++        # Its Close button closes the source here, not a window
++        try:
++            cutting.buttonBox.rejected.disconnect()
++        except (TypeError, RuntimeError):
++            pass
++        cutting.buttonBox.rejected.connect(self.close_source)
++        cutting.finished.connect(cutting.deleteLater)
++        self.holder.addWidget(cutting)
++        cutting.show()
++        self.cutting = cutting
++        self.empty.hide()
++        self.put.setEnabled(True)
++        self.status.setText(file.data.get("name") or "")
++        self._place()
++
++    def _place(self):
++        """Dock beside the main viewer (half and half) the first time, then just bring it forward."""
++        window = self.window
++        if window.dockWidgetArea(self) == Qt.NoDockWidgetArea or not self.isVisible():
++            video = getattr(window, "dockVideo", None)
++            window.addDockWidget(Qt.TopDockWidgetArea, self)
++            if video is not None and video.isVisible():
++                window.splitDockWidget(video, self, Qt.Horizontal)
++                width = max(400, video.width())
++                QTimer.singleShot(0, lambda: window.resizeDocks([video, self], [width // 2, width // 2],
++                                                                Qt.Horizontal))
++        self.show()
++        self.raise_()
++
++    def close_source(self):
++        cutting, self.cutting = self.cutting, None
++        if cutting is not None:
++            try:
++                self.holder.removeWidget(cutting)
++                cutting.reject()     # stops its player; deletes itself when finished
++            except RuntimeError:
++                pass
++        self.empty.show()
++        self.put.setEnabled(False)
++        self.status.setText("")
++
++    def _visibility(self, visible):
++        if not visible and self.cutting is not None and not self.window.isMinimized():
++            # closed or hidden by a workspace change: free the player
++            QTimer.singleShot(0, lambda: (not self.isVisible()) and self.close_source())
++
++    # ------------------------------------------------------------------ to the timeline
++    def _target_layer(self, clip_data):
++        window = self.window
++        layer = None
++        for track_id in list(getattr(window, "selected_tracks", []) or []):
++            track = Track.get(id=track_id)
++            if track is not None:
++                layer = int(track.data.get("number", 0))
++                break
++        if layer is None:
++            layers = sorted(int(l.get("number", 0)) for l in get_app().project.get("layers") or [])
++            layer = layers[-1] if layers else 1
++        from windows import track_types
++        return track_types.route(clip_data, layer)
++
++    def put_on_timeline(self):
++        cutting = self.cutting
++        if cutting is None:
++            return
++        app = get_app()
++        file = File.get(id=cutting.file.id)
++        if file is None:
++            return
++        fps = float(cutting.fps or 30.0)
++        start = max(0.0, (int(cutting.start_frame) - 1) / fps)
++        end = max(start + 1.0 / fps, int(cutting.end_frame) / fps)
++        if file.data.get("media_type") == "image":
++            # a still picture: the usual picture length (Preferences > Default image length)
++            try:
++                length = float(app.get_settings().get("default-image-length") or 10.0)
++            except (TypeError, ValueError):
++                length = 10.0
++            start, end = 0.0, max(1.0 / fps, length)
++        try:
++            native = openshot.Clip(file.absolute_path())
++            try:
++                data = json.loads(native.Json())
++            finally:
++                native.Close()
++        except Exception:    # pylint: disable=broad-except
++            log.error("Could not read %s for the timeline", file.id, exc_info=True)
++            return
++        project_fps = app.project.get("fps") or {"num": 30, "den": 1}
++        frame = max(1, int(getattr(self.window.preview_thread, "current_frame", 1) or 1))
++        position = (frame - 1) * float(project_fps["den"]) / float(project_fps["num"])
++        data.update(file_id=file.id, reader=copy.deepcopy(file.data), position=round(position, 6),
++                    start=start, end=end, duration=end - start)
++        data["layer"] = self._target_layer(data)
++        data.pop("id", None)
++        clip = Clip()
++        clip.data = data
++        clip.save()
++        try:
++            self.window.addSelection(clip.id, "clip", clear_existing=True)
++            self.window.refreshFrameSignal.emit()    # the viewer shows the new clip under the playhead
++        except Exception:    # pylint: disable=broad-except
++            pass
++        self.status.setText(app._tr("Placed %.2f s at %.2f s") % (end - start, position))
++
++
++def show_file(window, file):
++    """Open a project file in the source viewer (created the first time)."""
++    viewer = getattr(window, "source_viewer", None)
++    if viewer is None:
++        viewer = window.source_viewer = SourceViewer(window)
++    viewer.show_file(file)
++    return viewer
+diff --git a/src/windows/task_center.py b/src/windows/task_center.py
+index 1a18bb7..49c70d9 100644
+--- a/src/windows/task_center.py
++++ b/src/windows/task_center.py
+@@ -15,6 +15,28 @@ from classes.task_hub import get_hub
+ Qt = QtCore.Qt
+ STATE_TEXT = {"queued": "Waiting", "running": "Running", "done": "Finished", "failed": "Failed", "cancelled": "Cancelled"}
+ STATE_COLOR = {"done": "#1fa855", "failed": "#e5484d", "cancelled": "#8a8f98", "running": "#2a82da", "queued": "#8a8f98"}
++# Progress bar fill once a task has ended: green when it worked, red when it failed, grey when cancelled
++BAR_COLOR = {"done": "#22A861", "failed": "#E5484D", "cancelled": "#6B7385"}
++
++
++def color_bar(bar, state):
++    """Paint a progress bar's fill for a finished task (green / red / grey); running bars keep the theme's look.
++    A failed or cancelled bar is filled all the way so its colour is easy to see."""
++    color = BAR_COLOR.get(state)
++    key = color or ""
++    if bar.property("resultColor") == key:
++        return
++    bar.setProperty("resultColor", key)
++    if not color:
++        bar.setStyleSheet("")
++        return
++    if state in ("failed", "cancelled"):
++        bar.setRange(0, 100)
++        bar.setValue(100)
++    bar.setStyleSheet(
++        "QProgressBar { border: 1px solid %s; border-radius: 4px; background-color: #18202D; color: #FFFFFF;"
++        " text-align: center; }"
++        "QProgressBar::chunk { background-color: %s; border-radius: 3px; }" % (color, color))
+ 
+ 
+ class TaskRow(QtWidgets.QFrame):
+@@ -75,6 +97,14 @@ class TaskRow(QtWidgets.QFrame):
+         else:
+             self.bar.setRange(0, 100)
+             self.bar.setValue(task.percent())
++        if task.state == "done":
++            self.bar.setRange(0, 100)
++            self.bar.setValue(100)
++        color_bar(self.bar, task.state)
++        if task.state in ("failed", "cancelled"):
++            self.bar.setFormat(STATE_TEXT.get(task.state, task.state))
++        else:
++            self.bar.setFormat("%p%")
+         self.detail.setText(task.detail)
+         self.open_button.setVisible(task.on_open is not None and task.active)
+         self.cancel_button.setVisible(task.on_cancel is not None and task.active)
+diff --git a/src/windows/thumbnail_editor.py b/src/windows/thumbnail_editor.py
+index 92b66aa..53a0d86 100644
+--- a/src/windows/thumbnail_editor.py
++++ b/src/windows/thumbnail_editor.py
+@@ -2107,6 +2107,10 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self.width_px, self.height_px = CANVAS_PRESETS[0][1], CANVAS_PRESETS[0][2]
+         self.pages = [{"bg": "#ffffff", "items": []}]
+         self.current = 0
++        # Page sets: separate collections of pages in one design (say one per city), sharing the canvas size,
++        # pictures and templates. self.pages is always the open set's pages; the others wait in self.sets.
++        self.sets = [{"id": uuid.uuid4().hex[:8], "name": "Main", "pages": None}]
++        self.set_index = 0
+         self.frame_keys = []
+         self._loading = False
+         self._restoring = False
+@@ -2155,12 +2159,12 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         centre_split.setChildrenCollapsible(False)
+         centre_split.addWidget(self.view)
+         strip = self._build_pages_strip()
+-        strip.setMinimumHeight(60)
++        strip.setMinimumHeight(118)    # the page-set tabs plus the three page buttons
+         centre_split.addWidget(strip)
+         centre_split.setStretchFactor(0, 1)
+         centre_split.setStretchFactor(1, 0)
+         centre.addWidget(centre_split, 1)
+-        centre_split.setSizes([700, 112])
++        centre_split.setSizes([700, 142])
+         self.centre_splitter = centre_split
+         # the left panel, the canvas and the right panel can be resized by dragging the dividers
+         splitter = QtWidgets.QSplitter(Qt.Horizontal)
+@@ -2471,7 +2475,13 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         return panel
+ 
+     def _build_pages_strip(self):
++        outer = QtWidgets.QWidget()
++        outer_col = QtWidgets.QVBoxLayout(outer)
++        outer_col.setContentsMargins(0, 0, 0, 0)
++        outer_col.setSpacing(2)
++        outer_col.addWidget(self._build_set_bar())
+         strip = QtWidgets.QWidget()
++        outer_col.addWidget(strip, 1)
+         row = QtWidgets.QHBoxLayout(strip)
+         row.setContentsMargins(0, 0, 0, 0)
+         self.pages_list = PageStrip()
+@@ -2493,7 +2503,170 @@ class ThumbnailEditor(QtWidgets.QWidget):
+             button.clicked.connect(slot)
+             col.addWidget(button)
+         row.addLayout(col)
+-        return strip
++        return outer
++
++    # ------------------------------------------------------------------ page sets
++    def _build_set_bar(self):
++        bar = QtWidgets.QWidget()
++        row = QtWidgets.QHBoxLayout(bar)
++        row.setContentsMargins(0, 0, 0, 0)
++        row.setSpacing(4)
++        label = QtWidgets.QLabel("Page sets")
++        label.setEnabled(False)
++        row.addWidget(label)
++        self.set_tabs = QtWidgets.QTabBar()
++        self.set_tabs.setObjectName("pageSetTabs")
++        self.set_tabs.setDrawBase(False)
++        self.set_tabs.setExpanding(False)
++        self.set_tabs.setMovable(True)
++        self.set_tabs.setToolTip("Each set is its own group of pages (for example one per city), with the same "
++                                 "canvas size and pictures. Double-click to rename, right-click for more.")
++        self.set_tabs.currentChanged.connect(self._set_tab_picked)
++        self.set_tabs.tabMoved.connect(self._set_tab_moved)
++        self.set_tabs.tabBarDoubleClicked.connect(self.rename_set)
++        self.set_tabs.setContextMenuPolicy(Qt.CustomContextMenu)
++        self.set_tabs.customContextMenuRequested.connect(self._set_tab_menu)
++        row.addWidget(self.set_tabs)
++        add = QtWidgets.QToolButton()
++        add.setText("+")
++        add.setToolTip("New page set")
++        add.setPopupMode(QtWidgets.QToolButton.InstantPopup)
++        menu = QtWidgets.QMenu(add)
++        menu.addAction("New empty set", lambda: self.add_set(duplicate=False))
++        menu.addAction("Duplicate this set", lambda: self.add_set(duplicate=True))
++        add.setMenu(menu)
++        row.addWidget(add)
++        row.addStretch(1)
++        self._refresh_set_tabs()
++        return bar
++
++    def set_pages(self, index):
++        """The pages of a set (the open one is always self.pages)."""
++        if index == self.set_index:
++            return self.pages
++        return self.sets[index].get("pages") or [{"bg": "#ffffff", "items": []}]
++
++    def set_names(self):
++        return [entry.get("name") or "Set %d" % (number + 1) for number, entry in enumerate(self.sets)]
++
++    def _store_set(self):
++        self.snapshot_page()
++        self.sets[self.set_index]["pages"] = self.pages
++
++    def _refresh_set_tabs(self):
++        tabs = getattr(self, "set_tabs", None)
++        if tabs is None:
++            return
++        tabs.blockSignals(True)
++        while tabs.count():
++            tabs.removeTab(0)
++        for name in self.set_names():
++            tabs.addTab(name)
++        tabs.setCurrentIndex(self.set_index)
++        tabs.blockSignals(False)
++
++    def _set_tab_picked(self, index):
++        if 0 <= index < len(self.sets) and index != self.set_index:
++            self.switch_set(index)
++
++    def _set_tab_moved(self, source, target):
++        self._store_set()
++        entry = self.sets.pop(source)
++        self.sets.insert(target, entry)
++        self.set_index = self.set_tabs.currentIndex()
++
++    def switch_set(self, index):
++        """Open another page set (its own undo list starts fresh, like switching timelines)."""
++        if not (0 <= index < len(self.sets)) or index == self.set_index:
++            return
++        self.commit()
++        self._store_set()
++        self.set_index = index
++        self.pages = self.sets[index].get("pages") or [{"bg": "#ffffff", "items": []}]
++        self.sets[index]["pages"] = self.pages
++        self._restoring = True
++        try:
++            self.current = 0
++            self._load_page(0)
++            self._refresh_pages_list()
++        finally:
++            self._restoring = False
++        self._refresh_set_tabs()
++        self._reset_history()
++
++    def _unique_set_name(self, base):
++        names = set(self.set_names())
++        if base not in names:
++            return base
++        number = 2
++        while "%s %d" % (base, number) in names:
++            number += 1
++        return "%s %d" % (base, number)
++
++    def add_set(self, duplicate=False, name=None):
++        self._store_set()
++        if duplicate:
++            pages = json.loads(json.dumps(self.pages))
++            for page in pages:
++                page["uid"] = uuid.uuid4().hex[:10]
++            base = name or "%s copy" % self.set_names()[self.set_index]
++        else:
++            pages = [{"bg": self.pages[self.current]["bg"], "items": []}]
++            base = name or "Set %d" % (len(self.sets) + 1)
++        self.sets.append({"id": uuid.uuid4().hex[:8], "name": self._unique_set_name(base), "pages": pages})
++        self._refresh_set_tabs()
++        self.switch_set(len(self.sets) - 1)
++        return self.set_index
++
++    def rename_set(self, index, name=None):
++        if not (0 <= index < len(self.sets)):
++            return
++        if name is None:
++            name, ok = QtWidgets.QInputDialog.getText(self, "Rename page set", "Name:",
++                                                      text=self.set_names()[index])
++            if not ok:
++                return
++        name = (name or "").strip()
++        if name:
++            self.sets[index]["name"] = name
++            self._refresh_set_tabs()
++
++    def delete_set(self, index):
++        if len(self.sets) < 2 or not (0 <= index < len(self.sets)):
++            return
++        if index == self.set_index:
++            self.switch_set(index - 1 if index > 0 else 1)
++        self._store_set()
++        del self.sets[index]
++        if index < self.set_index:
++            self.set_index -= 1
++        self._refresh_set_tabs()
++
++    def _set_tab_menu(self, pos):
++        index = self.set_tabs.tabAt(pos)
++        if index < 0:
++            return
++        menu = QtWidgets.QMenu(self)
++        menu.addAction("Open", lambda: self.switch_set(index))
++        menu.addAction("Rename...", lambda: self.rename_set(index))
++
++        def duplicate():
++            self.switch_set(index)
++            self.add_set(duplicate=True)
++        menu.addAction("Duplicate", duplicate)
++        remove = menu.addAction("Delete", lambda: self.delete_set(index))
++        remove.setEnabled(len(self.sets) > 1)
++        menu.exec_(self.set_tabs.mapToGlobal(pos))
++
++    def render_set_page(self, set_index, index):
++        """One page of any set as an image."""
++        if set_index == self.set_index:
++            return self.render_page_image(index)
++        scene = PageScene(self.width_px, self.height_px, self.store)
++        fill_scene(scene, self.set_pages(set_index)[index])
++        image = render_scene(scene)
++        scene.deleteLater()
++        return image
+ 
+     def _build_side_panel(self):
+         from windows import editor_widgets as ew
+@@ -3888,6 +4061,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         try:
+             self.pages = [{"bg": "#ffffff", "items": []}]
+             self.current = 0
++            self.sets = [{"id": uuid.uuid4().hex[:8], "name": "Main", "pages": None}]
++            self.set_index = 0
++            self._refresh_set_tabs()
+             self.set_canvas_size(CANVAS_PRESETS[0][1], CANVAS_PRESETS[0][2])
+             self._sync_preset_combo()
+             self._load_page(0)
+@@ -4213,7 +4389,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
+     def design_dict(self):
+         self.snapshot_page()
+         self.import_used_pictures()
+-        used = {i["key"] for page in self.pages for i in page["items"] if i.get("key")}
++        self._store_set()
++        used = {i["key"] for entry in self.sets for page in (entry.get("pages") or []) for i in page["items"]
++                if i.get("key")}
+         frames = {}
+         for key in used:
+             if key.startswith("frame:") and key in self.store.images:
+@@ -4221,8 +4399,10 @@ class ThumbnailEditor(QtWidgets.QWidget):
+                 buffer.open(QtCore.QIODevice.WriteOnly)
+                 self.store.images[key].save(buffer, "PNG")
+                 frames[key] = base64.b64encode(bytes(buffer.data())).decode("ascii")
++        sets = [{"id": entry["id"], "name": entry.get("name") or "Set", "pages": entry.get("pages") or []}
++                for entry in self.sets]
+         return {"version": 1, "width": self.width_px, "height": self.height_px, "pages": self.pages,
+-                "frames": frames}
++                "frames": frames, "sets": sets, "active_set": self.set_index}
+ 
+     def load_design(self, data):
+         for key, encoded in data.get("frames", {}).items():
+@@ -4232,7 +4412,18 @@ class ThumbnailEditor(QtWidgets.QWidget):
+                 self.store.pixmaps.pop(key, None)
+         self._restoring = True
+         try:
+-            self.pages = data.get("pages") or [{"bg": "#ffffff", "items": []}]
++            sets = [dict(entry) for entry in data.get("sets") or [] if isinstance(entry, dict)]
++            if sets:
++                active = max(0, min(int(data.get("active_set", 0) or 0), len(sets) - 1))
++                self.sets = [{"id": entry.get("id") or uuid.uuid4().hex[:8], "name": entry.get("name") or "Set",
++                              "pages": entry.get("pages") or [{"bg": "#ffffff", "items": []}]} for entry in sets]
++                self.set_index = active
++                self.pages = self.sets[active]["pages"]
++            else:
++                self.pages = data.get("pages") or [{"bg": "#ffffff", "items": []}]
++                self.sets = [{"id": uuid.uuid4().hex[:8], "name": "Main", "pages": self.pages}]
++                self.set_index = 0
++            self._refresh_set_tabs()
+             self.set_canvas_size(data.get("width", self.width_px), data.get("height", self.height_px))
+             self._sync_preset_combo()
+             self.current = 0
+@@ -4240,11 +4431,12 @@ class ThumbnailEditor(QtWidgets.QWidget):
+             self._refresh_pages_list()
+         finally:
+             self._restoring = False
+-        for page in self.pages:
+-            for data in page.get("items", []):
+-                key = data.get("key")
+-                if key and os.path.exists(key):
+-                    self._add_library(key)
++        for entry in self.sets:
++            for page in entry.get("pages") or []:
++                for item_data in page.get("items", []):
++                    key = item_data.get("key")
++                    if key and os.path.exists(key):
++                        self._add_library(key)
+         self._reset_history()
+ 
+     def mark_saved(self):
+diff --git a/src/windows/video_widget.py b/src/windows/video_widget.py
+index 5d6f413..092ef97 100644
+--- a/src/windows/video_widget.py
++++ b/src/windows/video_widget.py
+@@ -987,7 +987,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
+         renderer.present.connect(self.present)
+ 
+     def mouseDoubleClickEvent(self, event):
+-        if self.mask_editor.handle_double_click(event):
++        if getattr(self, "mask_editor", None) is not None and self.mask_editor.handle_double_click(event):
+             event.accept()
+             return
+         text = getattr(getattr(self, "win", None), "direct_text", None)
+@@ -1005,7 +1005,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
+     def mousePressEvent(self, event):
+         """Capture mouse press event on video preview window"""
+         event.accept()
+-        if self.mask_editor.handle_press(event):
++        if getattr(self, "mask_editor", None) is not None and self.mask_editor.handle_press(event):
+             return
+         text = getattr(getattr(self, "win", None), "direct_text", None)
+         if text and text.draft is not None:
+@@ -1157,7 +1157,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
+     def mouseReleaseEvent(self, event):
+         event.accept()
+         """Capture mouse release event on video preview window"""
+-        if self.mask_editor.handle_release(event):
++        if getattr(self, "mask_editor", None) is not None and self.mask_editor.handle_release(event):
+             return
+         if getattr(self, "middle_pan_active", False):
+             self.mouse_pressed = False
+@@ -1437,7 +1437,7 @@ class VideoWidget(QWidget, updates.UpdateInterface):
+ 
+     def mouseMoveEvent(self, event):
+         """Capture mouse events on video preview window """
+-        if self.mask_editor.handle_move(event):
++        if getattr(self, "mask_editor", None) is not None and self.mask_editor.handle_move(event):
+             event.accept()
+             return
+         text = getattr(getattr(self, "win", None), "direct_text", None)
+@@ -1837,8 +1837,13 @@ class VideoWidget(QWidget, updates.UpdateInterface):
+ 
+                     mods_now = QCoreApplication.instance().keyboardModifiers()
+                     is_corner = self.transform_mode in self.CORNER_MODES
+-                    if is_corner and modifiers_has(mods_now, Qt.ShiftModifier):
+-                        # Shift: keep the aspect ratio (follow whichever axis moved more)
++                    # Corners follow the X / Y link of the inspector's Scale: linked keeps the aspect ratio.
++                    # Shift does the opposite of the link for this drag (free when linked, locked when not).
++                    panel = getattr(getattr(self, "win", None), "inspectorPanel", None)
++                    linked = bool(getattr(panel, "_link_scale", False))
++                    keep_ratio = linked != modifiers_has(mods_now, Qt.ShiftModifier)
++                    if is_corner and keep_ratio and not modifiers_has(mods_now, Qt.ControlModifier):
++                        # keep the aspect ratio (follow whichever axis moved more)
+                         rel_x = scale_x / start_x - 1.0
+                         rel_y = scale_y / start_y - 1.0
+                         rel = rel_x if abs(rel_x) >= abs(rel_y) else rel_y
+diff --git a/src/windows/views/inspector_panel.py b/src/windows/views/inspector_panel.py
+index 77be01f..054b283 100644
+--- a/src/windows/views/inspector_panel.py
++++ b/src/windows/views/inspector_panel.py
+@@ -10,7 +10,7 @@
+ import math
+ 
+ from qt_api import Qt, QRectF, QRect, QPointF, QTimer, QLocale, pyqtSignal
+-from qt_api import QColor, QPen, QBrush, QPainter, QPalette, QPolygonF, QFontMetrics, QCursor
++from qt_api import QColor, QPen, QBrush, QPainter, QPalette, QPolygonF, QFontMetrics, QCursor, QPainterPath
+ from qt_api import (
+     QWidget, QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QComboBox,
+     QToolButton, QLineEdit, QFrame, QSizePolicy, QPushButton,
+@@ -55,6 +55,8 @@ SPECS = {
+     "position": _spec(1, " s", 0, 99999, 60, 0.01, 2, None),
+     "start": _spec(1, " s", 0, 99999, 60, 0.01, 2, None),
+     "end": _spec(1, " s", 0, 99999, 60, 0.01, 2, None),
++    # Duration is not stored: it is End - Start, and typing one moves End
++    "clip_duration": _spec(1, " s", 0, 99999, 60, 0.01, 2, None),
+     # Crop / margin style effect edges are stored as 0..1 fractions
+     "left": _spec(100, "%", 0, 100, 100, 0.5, 1, 0.0),
+     "right": _spec(100, "%", 0, 100, 100, 0.5, 1, 0.0),
+@@ -92,7 +94,7 @@ CLIP_LAYOUT = [
+     ]),
+     ("Timing", [
+         ("pair", "", [("position", "Position"), ("start", "Start")], False),
+-        ("pair", "", [("end", "End")], False),
++        ("pair", "", [("end", "End"), ("clip_duration", "Duration")], False),
+     ]),
+ ]
+ 
+@@ -102,6 +104,22 @@ SKIP_KEYS = {"id", "layer", "parentObjectId", "parent_effect_id", "class_name",
+ # The engine calls the scale dropdown just "Scale", which reads like Scale X / Y
+ CAPTION_OVERRIDES = {"scale": "Scale mode", "display": "Frame number", "mixing": "Volume mixing"}
+ 
++# Clearer names for some engine choices (the value stays the same). The engine's "Crop" fills the frame.
++CHOICE_NAMES = {"scale": {"Crop": "Fill (crop the edges)", "Best Fit": "Fit (whole picture)",
++                          "Stretch": "Stretch", "None": "Original size"}}
++
++
++def _named_choices(key, choices):
++    names = CHOICE_NAMES.get(key)
++    if not names:
++        return choices
++    out = []
++    for choice in choices or []:
++        choice = dict(choice)
++        choice["name"] = names.get(choice.get("name"), choice.get("name"))
++        out.append(choice)
++    return out
++
+ _SECTION_OPEN = {"Transform": True, "Layout": True, "Appearance": True,
+                  "Audio & Video": True, "Timing": False, "Settings": True, "Effects": True, "Mask": True}
+ 
+@@ -836,7 +854,7 @@ class ToolChip(QToolButton):
+         self.setToolTip(tip)
+         self.setCursor(QCursor(Qt.PointingHandCursor))
+         self.setFixedHeight(30)
+-        self.setMinimumWidth(96)
++        self.setMinimumWidth(76)
+         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+ 
+     def paintEvent(self, event):
+@@ -856,6 +874,18 @@ class ToolChip(QToolButton):
+         cx, cy = 20.0, self.height() / 2.0
+         if self.kind == "rect":
+             p.drawRoundedRect(QRectF(cx - 7, cy - 6, 14, 12), 2, 2)
++        elif self.kind == "curve":
++            # a bent edge with its two handles
++            path = QPainterPath(QPointF(cx - 8, cy + 5))
++            path.cubicTo(QPointF(cx - 6, cy - 8), QPointF(cx + 6, cy + 8), QPointF(cx + 8, cy - 5))
++            p.drawPath(path)
++            thin = QPen(color, 1.0)
++            p.setPen(thin)
++            p.drawLine(QPointF(cx - 4, cy - 6), QPointF(cx + 4, cy + 6))
++            p.setBrush(QBrush(color))
++            p.drawEllipse(QPointF(cx - 4, cy - 6), 1.8, 1.8)
++            p.drawEllipse(QPointF(cx + 4, cy + 6), 1.8, 1.8)
++            p.drawRect(QRectF(cx - 1.6, cy - 1.6, 3.2, 3.2))
+         else:
+             pts = [QPointF(cx - 7, cy + 5), QPointF(cx - 5, cy - 5), QPointF(cx + 3, cy - 6), QPointF(cx + 7, cy + 3)]
+             p.drawPolygon(QPolygonF(pts))
+@@ -1161,6 +1191,13 @@ class InspectorPanel(QScrollArea):
+             fields = []
+             keys = []
+             for key, prefix in pairs:
++                if key == "clip_duration":
++                    if "start" in rows and "end" in rows and self._is_numeric(rows["end"][1]):
++                        fields.append(self._make_field(key, _tr(prefix), rows["end"][1]))
++                        keys.append(key)
++                        used.add(key)
++                        used.add("duration")    # the read-only engine row it replaces
++                    continue
+                 if key in rows and self._is_numeric(rows[key][1]):
+                     fields.append(self._make_field(key, _tr(prefix), rows[key][1]))
+                     keys.append(key)
+@@ -1209,7 +1246,7 @@ class InspectorPanel(QScrollArea):
+     def _make_choice(self, key, meta):
+         gravity = key == "gravity"
+         caption = _tr(CAPTION_OVERRIDES.get(key) or meta.get("name", key))
+-        cell = ChoiceCell(caption, meta.get("choices", []), gravity=gravity)
++        cell = ChoiceCell(caption, _named_choices(key, meta.get("choices", [])), gravity=gravity)
+         cell.activatedValue.connect(lambda v, k=key: self._choice(k, v))
+         self.cells[key] = cell
+         return cell
+@@ -1239,9 +1276,15 @@ class InspectorPanel(QScrollArea):
+                 field.set_key_state("anim")
+             else:
+                 field.set_key_state("none")
++        duration = self.fields.get("clip_duration")
++        if duration is not None and "start" in rows and "end" in rows:
++            start = self._text_value(rows["start"][2], rows["start"][1])
++            end = self._text_value(rows["end"][2], rows["end"][1])
++            duration.set_value(max(0.0, end - start))
++            duration.set_key_state("none")
+         for key, cell in self.cells.items():
+             if key in rows:
+-                cell.set_choices(rows[key][1].get("choices", []))
++                cell.set_choices(_named_choices(key, rows[key][1].get("choices", [])))
+         for section, keys in self.sections:
+             edited = False
+             for k in keys:
+@@ -1497,10 +1540,11 @@ class InspectorPanel(QScrollArea):
+         if editing:
+             mask = editor.mask
+         else:
+-            mask = mask_ops.get_mask(clip_id, editor_effect_id)
++            mask = mask_ops.mask_or_settings(clip_id, editor_effect_id)
+         shapes = len(mask["shapes"]) if mask else 0
+         sig = (clip_id, effect_id, editing, getattr(editor, "tool", None) if editing else None,
+-               (editor.sel >= 0) if editing else False, shapes, bool(mask and mask.get("invert")))
++               (editor.sel >= 0) if editing else False, shapes, bool(mask and mask.get("invert")),
++               float(mask.get("feather", 8)) if mask else 8.0)
+         if sig == self._mask_sig:
+             return
+         self._mask_sig = sig
+@@ -1519,15 +1563,20 @@ class InspectorPanel(QScrollArea):
+         tools.setSpacing(8)
+         square = ToolChip("rect", _tr("Square"), _tr("Draw a square mask"))
+         pen = ToolChip("pen", _tr("Pen"), _tr("Draw a mask of any shape: click points or drag freehand"))
++        curve = ToolChip("curve", _tr("Curve"), _tr("Curve pen: click points and drag out handles to bend the "
++                                                    "edges, like the pen tool in a drawing program"))
+         square.setChecked(editing and editor.tool == "rect")
+         pen.setChecked(editing and editor.tool == "pen")
++        curve.setChecked(editing and editor.tool == "curve")
+         square.clicked.connect(lambda: self._mask_tool("rect", clip_id, editor_effect_id))
+         pen.clicked.connect(lambda: self._mask_tool("pen", clip_id, editor_effect_id))
++        curve.clicked.connect(lambda: self._mask_tool("curve", clip_id, editor_effect_id))
+         tools.addWidget(square, 1)
+         tools.addWidget(pen, 1)
++        tools.addWidget(curve, 1)
+         section.add_row(tools)
+ 
+-        if mask and shapes:
++        if mask:    # shown before anything is drawn too, so Invert / Soft edge can be set first and are kept
+             feather = ScrubField(_tr("Feather"), _spec(1, "%", 0, 100, 100, 1, 0, 8))
+             feather.value = float(mask.get("feather", 8))
+             feather.valueCommitted.connect(lambda v: self._mask_set(clip_id, editor_effect_id, "feather", v))
+@@ -1594,10 +1643,9 @@ class InspectorPanel(QScrollArea):
+             else:
+                 editor.set_invert(value)
+             return
+-        mask = mask_ops.get_mask(clip_id, effect_id)
+-        if mask:
+-            mask[key] = value
+-            mask_ops.apply_mask(clip_id, effect_id, mask)
++        mask = mask_ops.mask_or_settings(clip_id, effect_id)
++        mask[key] = value
++        mask_ops.apply_mask(clip_id, effect_id, mask)
+         self._mask_sig = None
+         QTimer.singleShot(0, self.on_model_refreshed)
+ 
+@@ -1607,7 +1655,9 @@ class InspectorPanel(QScrollArea):
+             editor.remove_mask()
+             editor.stop()
+         else:
+-            mask_ops.apply_mask(clip_id, effect_id, mask_ops.empty_mask())
++            mask = mask_ops.mask_or_settings(clip_id, effect_id)
++            mask["shapes"] = []
++            mask_ops.apply_mask(clip_id, effect_id, mask)    # keeps this mask's Invert / Soft edge
+         self._mask_sig = None
+         self._fx_sig = None
+         if effect_id is None:
+@@ -1616,10 +1666,15 @@ class InspectorPanel(QScrollArea):
+ 
+     # --- writes ---------------------------------------------------------------
+     def _item(self, key):
+-        row = self._rows().get(key)
++        row = self._rows().get("end" if key == "clip_duration" else key)
+         return row[2] if row else None
+ 
+     def _model_value(self, key, display):
++        if key == "clip_duration":
++            # writes End: Start + the duration typed or dragged
++            rows = self._rows()
++            start = self._text_value(rows["start"][2], rows["start"][1]) if "start" in rows else 0.0
++            return start + max(0.0, display)
+         spec = self.fields[key].spec
+         v = display / spec["factor"]
+         return int(round(v)) if spec["integer"] else v
+diff --git a/src/windows/views/timeline.py b/src/windows/views/timeline.py
+index 7cd4d58..83adc97 100644
+--- a/src/windows/views/timeline.py
++++ b/src/windows/views/timeline.py
+@@ -4092,6 +4092,23 @@ class TimelineView(updates.UpdateInterface, ViewClass):
+             type_action.setCheckable(True)
+             type_action.setChecked(key == current_type)
+             type_action.triggered.connect(partial(track_types.set_type, track, key))
++        # Sound, magnet and volume ceiling for the whole track
++        from windows.shell import tracks as shell_tracks
++        from classes import track_audio
++        menu.addSeparator()
++        mute_action = menu.addAction(_("Mute track"))
++        mute_action.setCheckable(True)
++        mute_action.setChecked(shell_tracks.is_muted(layer_number))
++        mute_action.setEnabled(bool(Clip.filter(layer=layer_number)))
++        mute_action.triggered.connect(lambda _c=False, t=track: shell_tracks.toggle(t.id, "audio"))
++        magnet_action = menu.addAction(_("Magnetic: no gaps between clips"))
++        magnet_action.setCheckable(True)
++        magnet_action.setChecked(bool(track.data.get(track_audio.MAGNET_KEY)))
++        magnet_action.triggered.connect(lambda on, t=track: track_audio.set_magnetic(t.id, on))
++        limit = track.data.get(track_audio.LIMIT_KEY)
++        limit_text = _("Volume limit...") if limit is None else _("Volume limit: %s dB...") % limit
++        menu.addAction(limit_text).triggered.connect(lambda _c=False, t=track: track_audio.ask_limit(self, t))
++        menu.addSeparator()
+         if found_gap:
+             # Add 'Remove Gap' Menu
+             log.info(f"Found gap at {first_gap_start}")
+diff --git a/src/windows/views/timeline_backend/paint/clip.py b/src/windows/views/timeline_backend/paint/clip.py
+index a34da53..2032ba6 100644
+--- a/src/windows/views/timeline_backend/paint/clip.py
++++ b/src/windows/views/timeline_backend/paint/clip.py
+@@ -2133,6 +2133,35 @@ class ClipPainter(ItemHeaderMixin, BasePainter):
+             includes_start=includes_start,
+             includes_end=includes_end,
+         )
++        if selected and not getattr(clip, "is_recording_preview", False):
++            self._paint_selected_marks(painter, segment_rect)
++
++    # White, because every colour is already taken by a clip kind (video blue, image teal, title purple,
++    # audio orange) or the playhead (yellow)
++    SELECTED_GLOW = QColor(255, 255, 255, 90)    # soft ring outside a selected clip
++    SELECTED_TINT = QColor(255, 255, 255, 38)    # lightens the selected clip's body
++
++    def _paint_selected_marks(self, painter, rect):
++        """Make a selected clip stand out: a lighter body, a thick white edge and a soft white ring around it."""
++        if rect.width() <= 1.0 or rect.height() <= 1.0:
++            return
++        painter.save()
++        painter.setRenderHint(QPainter.Antialiasing, True)
++        radius = min(float(self.border_radius or 0.0), min(rect.width(), rect.height()) / 2.0)
++        painter.setPen(Qt.NoPen)
++        painter.setBrush(QBrush(self.SELECTED_TINT))
++        painter.drawRoundedRect(rect, radius, radius)
++        painter.setBrush(Qt.NoBrush)
++        glow = QPen(self.SELECTED_GLOW, 4.0)
++        painter.setPen(glow)
++        outer = QRectF(rect).adjusted(-2.0, -2.0, 2.0, 2.0)
++        painter.drawRoundedRect(outer, radius + 2.0, radius + 2.0)
++        edge = QPen(QColor(255, 255, 255, 245), 3.0)
++        painter.setPen(edge)
++        inner = QRectF(rect).adjusted(1.5, 1.5, -1.5, -1.5)
++        if inner.width() > 0 and inner.height() > 0:
++            painter.drawRoundedRect(inner, max(0.0, radius - 1.5), max(0.0, radius - 1.5))
++        painter.restore()
+ 
+     def _stroke_visible_border(
+         self,
+diff --git a/src/windows/views/timeline_backend/qwidget/base.py b/src/windows/views/timeline_backend/qwidget/base.py
+index 38b5e67..1860ab4 100644
+--- a/src/windows/views/timeline_backend/qwidget/base.py
++++ b/src/windows/views/timeline_backend/qwidget/base.py
+@@ -47,6 +47,8 @@ from qt_api import (
+ )
+ from qt_api import QSizePolicy, QWidget
+ 
++TIMELINE_ROOM = 20.0    # seconds of empty timeline kept after the last clip
++
+ from ..geometry import Geometry
+ from ..paint import (
+     BackgroundPainter,
+@@ -75,6 +77,7 @@ from classes.clip_utils import is_single_image_media
+ from .thumbnails import TimelineThumbnailManager
+ from .timecode import TimecodeLineEdit
+ from .razor import RazorMixin
++from .touch import TouchPanMixin
+ 
+ 
+ class TimelineEvents(QObject):
+@@ -154,7 +157,7 @@ def _resize_hit_at(widget, pos):
+     return None
+ 
+ 
+-class TimelineWidgetBase(RazorMixin, QWidget):
++class TimelineWidgetBase(TouchPanMixin, RazorMixin, QWidget):
+     def __init__(self, parent=None, *, snapshot=False):
+         super().__init__(parent)
+         # Read-only offscreen instances reuse the actual painters without wiring
+@@ -419,6 +422,9 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+ 
+         # Set mouse tracking
+         self.setMouseTracking(True)
++        # Touch screen: two fingers pan the view, one finger acts as the mouse
++        if not snapshot:
++            self._init_touch()
+ 
+         if not snapshot:
+             # Get a reference to the window object
+@@ -1026,6 +1032,16 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+         # Mirror some attributes for compatibility
+         self.track_list = self.geometry.track_list
+ 
++        # Keep the timeline about 20 s longer than its last clip (after the change has been applied)
++        if action is not None and (action.type == "load" or (action.key and action.key[0] in ("clips", "effects"))):
++            timer = getattr(self, "_auto_length_timer", None)
++            if timer is None:
++                timer = self._auto_length_timer = QTimer(self)
++                timer.setSingleShot(True)
++                timer.setInterval(120)
++                timer.timeout.connect(self._update_project_duration)
++            timer.start()
++
+         # Schedule repaint unless updates are currently suspended
+         if self._suspend_changed_update <= 0:
+             self.update()
+@@ -1424,11 +1440,21 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+             coords = self._event_seconds_track(event)
+             if coords is None:
+                 self._reset_drag_preview()
++                self._edge_scroll_stop()
+                 return
+             pos_seconds, track_num, _ = coords
+             if not self._ensure_drag_preview(pos_seconds, track_num):
+                 return
+             self._update_drag_preview_position(pos_seconds, track_num)
++            # Near the left / right edge the view scrolls, and the dropped item follows the pointer
++            point = QPointF(_event_posf(event))
++            fake = SimpleNamespace(position=lambda p=point: p)
++
++            def follow(fake=fake):
++                again = self._event_seconds_track(fake)
++                if again is not None and self._drag_preview_items:
++                    self._update_drag_preview_position(again[0], again[1])
++            self._edge_scroll_check(point.x(), follow, external=True, y=point.y())
+         else:
+             if payload and payload.get("type") == "effect":
+                 return
+@@ -1438,6 +1464,7 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+ 
+     def dropEvent(self, event):
+         event.accept()
++        self._edge_scroll_stop()
+ 
+         if self._drag_preview_items:
+             self._finalize_drag_preview()
+@@ -1560,6 +1587,7 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+ 
+     def dragLeaveEvent(self, event):
+         event.accept()
++        self._edge_scroll_stop()
+         self._reset_drag_preview()
+ 
+     def _ensure_drag_payload_from_event(self, event):
+@@ -2407,6 +2435,13 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+         if not view_ratio:
+             return
+ 
++        # Scrolling on past the end: give the timeline more room (it shrinks back to its clips on the next edit)
++        if delta > 0 and self.scrollbar_position[1] >= 1.0 - 1e-4:
++            if self._extend_for_scroll(10.0):
++                self._pending_hscroll_delta += delta
++                self._hscroll_timer.start(30)
++                return
++
+         new_left = self.scrollbar_position[0] + delta * view_ratio * 0.1
+         new_left = max(0.0, min(new_left, 1.0 - view_ratio))
+         self.scrollbar_position[0] = new_left
+@@ -2912,13 +2947,125 @@ class TimelineWidgetBase(RazorMixin, QWidget):
+         if not timeline:
+             return
+ 
++        # The timeline is always about TIMELINE_ROOM seconds longer than its last clip, shrinking as well as
++        # growing, so the scrollbar covers the edit and not minutes of empty track. Scrolling or dragging a clip
++        # past the end adds room as needed (see _extend_for_scroll). Not while the end is being dragged by hand
++        # or a clip is being dragged.
++        if getattr(self, "_project_duration_override", None) is not None or getattr(self, "mouse_dragging", False):
++            return
+         furthest = self._furthest_timeline_edge()
+         current = float(get_app().project.get("duration") or 0.0)
+-        # Respect a manually shortened timeline, including one ending exactly at
+-        # the last clip. Add working room only when content exceeds its boundary.
+-        if furthest > current + 1e-3:
+-            desired = furthest + 10.0
+-            timeline.resizeTimeline(desired)
++        desired = round(max(TIMELINE_ROOM, furthest + TIMELINE_ROOM), 2)
++        if abs(desired - current) > 0.5:
++            self._resize_timeline_quietly(timeline, desired)
++
++    @staticmethod
++    def _resize_timeline_quietly(timeline, seconds):
++        """Change the timeline's length without marking the project unsaved: the length follows the clips
++        automatically (export uses the last clip, not this), so opening a project must not ask to save it."""
++        project = get_app().project
++        was_dirty = bool(getattr(project, "has_unsaved_changes", False))
++        timeline.resizeTimeline(seconds)
++        if not was_dirty:
++            project.has_unsaved_changes = False
++
++    # ------------------------------------------------------------------ scroll while dragging near an edge
++    EDGE_ZONE = 40.0          # pixels from the left / right edge where a drag starts scrolling the view
++    EDGE_STEP = 16.0          # pixels scrolled per tick at full speed (ticks every 30 ms)
++
++    def _edge_scroll_check(self, x, on_tick, external=False, y=None):
++        """While dragging, a pointer near the left / right edge scrolls through time, and near the top / bottom of
++        the tracks scrolls through the tracks, faster the closer it is to the edge; `on_tick` re-places the
++        dragged items after each scroll step."""
++        left = float(self.track_name_width)
++        right = float(self.width() - self.scroll_bar_thickness)
++        speed = 0.0
++        if x < left + self.EDGE_ZONE:
++            speed = -min(1.5, ((left + self.EDGE_ZONE) - x) / self.EDGE_ZONE)
++        elif x > right - self.EDGE_ZONE:
++            speed = min(1.5, (x - (right - self.EDGE_ZONE)) / self.EDGE_ZONE)
++        vspeed = 0.0
++        if y is not None:
++            top = float(self.ruler_height)
++            bottom = float(self.height() - self.scroll_bar_thickness)
++            zone = self.EDGE_ZONE * 0.75
++            if top <= y < top + zone:
++                vspeed = -min(1.5, ((top + zone) - y) / zone)
++            elif y > bottom - zone:
++                vspeed = min(1.5, (y - (bottom - zone)) / zone)
++        self._edge_scroll_vspeed = vspeed
++        self._edge_scroll_speed = speed
++        self._edge_scroll_tick_cb = on_tick
++        self._edge_scroll_external = external
++        timer = getattr(self, "_edge_scroll_timer", None)
++        if timer is None:
++            timer = self._edge_scroll_timer = QTimer(self)
++            timer.setInterval(30)
++            timer.timeout.connect(self._edge_scroll_tick)
++        if (speed or vspeed) and not timer.isActive():
++            timer.start()
++        elif not (speed or vspeed) and timer.isActive():
++            timer.stop()
++
++    def _edge_scroll_stop(self):
++        timer = getattr(self, "_edge_scroll_timer", None)
++        if timer is not None:
++            timer.stop()
++        self._edge_scroll_speed = 0.0
++        self._edge_scroll_vspeed = 0.0
++
++    def _edge_scroll_tick(self):
++        speed = float(getattr(self, "_edge_scroll_speed", 0.0) or 0.0)
++        vspeed = float(getattr(self, "_edge_scroll_vspeed", 0.0) or 0.0)
++        button_down = bool(QApplication.mouseButtons() & Qt.LeftButton) or bool(
++            getattr(self, "_touch_mouse_down", False))
++        still_dragging = (bool(getattr(self, "_edge_scroll_external", False))
++                          or (bool(getattr(self, "dragging_items", None)) and button_down))
++        if not (speed or vspeed) or not still_dragging:
++            self._edge_scroll_stop()
++            return
++        moved = bool(speed) and self._scroll_view_by(speed * self.EDGE_STEP)
++        moved = (bool(vspeed) and self._scroll_tracks_by(vspeed * self.EDGE_STEP * 0.6)) or moved
++        if moved:
++            callback = getattr(self, "_edge_scroll_tick_cb", None)
++            if callback is not None:
++                callback()
++
++    def _scroll_view_by(self, pixels):
++        """Scroll the view sideways by `pixels`, adding timeline room at the right end. True when it moved."""
++        view_w = float(self.scrollbar_position[3] or 0.0)
++        if view_w <= 0.0:
++            return False
++        timeline_w = float(self.scrollbar_position[2] or view_w)
++        offset = float(getattr(self, "h_scroll_offset", 0.0) or 0.0)
++        max_offset = max(0.0, timeline_w - view_w)
++        if pixels > 0 and offset >= max_offset - 0.5:
++            self._extend_for_scroll(5.0)
++            timeline_w = float(self.scrollbar_position[2] or view_w)
++            max_offset = max(0.0, timeline_w - view_w)
++        new_offset = max(0.0, min(offset + pixels, max_offset))
++        if abs(new_offset - offset) < 0.01 or timeline_w <= 0.0:
++            return False
++        self.h_scroll_offset = new_offset
++        self.scrollbar_position[0] = new_offset / timeline_w
++        self.scrollbar_position[1] = min(1.0, (new_offset + view_w) / timeline_w)
++        self.is_auto_center = False
++        self.geometry.mark_dirty()
++        self._update_scrollbar_handles()
++        get_app().window.TimelineScrolled.emit(list(self.scrollbar_position))
++        self._schedule_viewport_thumbnail_reset()
++        self.update()
++        return True
++
++    def _extend_for_scroll(self, seconds=10.0):
++        """Scrolled (or dragged a clip) right up to the end: make the timeline a little longer. The extra room
++        lasts until the next edit, which sizes the timeline to its clips again."""
++        timeline = getattr(self.win, "timeline", None)
++        if not timeline:
++            return False
++        current = float(get_app().project.get("duration") or 0.0)
++        self._resize_timeline_quietly(timeline, current + seconds)
++        return True
+ 
+     def _clip_menu_rect(self, rect):
+         if not self.clip_painter.menu_pix:
+diff --git a/src/windows/views/timeline_backend/qwidget/clip.py b/src/windows/views/timeline_backend/qwidget/clip.py
+index 03f61f2..e475856 100644
+--- a/src/windows/views/timeline_backend/qwidget/clip.py
++++ b/src/windows/views/timeline_backend/qwidget/clip.py
+@@ -817,6 +817,8 @@ class ClipInteractionMixin:
+         # Horizontal offset from cursor to bbox-left
+         self.drag_clip_offset = e.position().x() if hasattr(e, "position") else e.pos().x()
+         self.drag_clip_offset -= self.drag_bbox.x()
++        # The view may scroll during the drag (pointer at an edge); positions follow the scrolled amount
++        self._drag_scroll_origin = float(getattr(self, "h_scroll_offset", 0.0) or 0.0)
+ 
+         # Starting track index
+         start_idx = self._track_index_at_viewport_y(
+@@ -853,7 +855,9 @@ class ClipInteractionMixin:
+             delta_sec = 0.0
+         else:
+             new_bbox_x = (e.position().x() if hasattr(e, "position") else e.pos().x()) - self.drag_clip_offset
+-            delta_sec = (new_bbox_x - self.drag_bbox.x()) / pps
++            scrolled = float(getattr(self, "h_scroll_offset", 0.0) or 0.0) - float(
++                getattr(self, "_drag_scroll_origin", 0.0) or 0.0)
++            delta_sec = (new_bbox_x - self.drag_bbox.x() + scrolled) / pps
+ 
+             # Snap horizontally ±1.5 s (pure x-axis)
+             if self.enable_snapping:
+@@ -965,8 +969,15 @@ class ClipInteractionMixin:
+         self._keyframes_dirty = True
+         self.update()
+ 
++        # Dragging at the left / right edge scrolls the view (and keeps moving the clips with it)
++        if e is not None and hasattr(self, "_edge_scroll_check"):
++            point = e.position() if hasattr(e, "position") else e.pos()
++            self._edge_scroll_check(point.x(), self._dragMove, y=point.y())
++
+     def _finishClipDrag(self):
+         """Persist all moved clips/transitions and refresh geometry."""
++        if hasattr(self, "_edge_scroll_stop"):
++            self._edge_scroll_stop()
+         items = list(getattr(self, "dragging_items", None) or [])
+         moved = bool(getattr(self, "_drag_moved", False))
+         collapse_selection = bool(getattr(self, "_collapse_selection_on_release", False))
+diff --git a/src/windows/views/timeline_backend/qwidget/touch.py b/src/windows/views/timeline_backend/qwidget/touch.py
+new file mode 100644
+index 0000000..bd1f325
+--- /dev/null
++++ b/src/windows/views/timeline_backend/qwidget/touch.py
+@@ -0,0 +1,152 @@
++"""
++ @file
++ @brief Touch screen on the timeline: two fingers (or thumbs) pan the view, one finger works like the mouse
++
++ Without this, Windows turns the first finger of a two-finger swipe into a mouse drag, which moves the playhead
++ (or a clip) instead of the view. The timeline now takes touch itself:
++
++ * two or more fingers: the timeline follows them, sideways through time and up / down through the tracks;
++ * one finger: after a short moment (so a second finger can still land) it acts as the mouse, so tapping, dragging
++   clips and moving the playhead by touch still work as before.
++"""
++
++from qt_api import QEvent, QMouseEvent, QPointF, QTimer, Qt
++
++PAN_WAIT_MS = 90        # a second finger landing within this time makes it a two-finger pan, not a mouse press
++MOVE_SLOP = 8.0         # a single finger moving this far before the wait ends starts the mouse drag at once
++TOUCH_EVENTS = (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.TouchCancel)
++
++
++def _centroid(points):
++    x = sum(p.pos().x() for p in points) / len(points)
++    y = sum(p.pos().y() for p in points) / len(points)
++    return QPointF(x, y)
++
++
++class TouchPanMixin:
++    """Mixed into the timeline widget (before QWidget): call `_init_touch()` once."""
++
++    def _init_touch(self):
++        self.setAttribute(Qt.WA_AcceptTouchEvents, True)
++        self._touch = None
++        self._touch_mouse_down = False
++        self._touch_timer = QTimer(self)
++        self._touch_timer.setSingleShot(True)
++        self._touch_timer.setInterval(PAN_WAIT_MS)
++        self._touch_timer.timeout.connect(self._touch_start_mouse)
++
++    def event(self, event):
++        if event.type() in TOUCH_EVENTS and getattr(self, "_touch_timer", None) is not None:
++            self._touch_event(event)
++            event.accept()
++            return True
++        return super().event(event)
++
++    # ------------------------------------------------------------------ touch sequence
++    def _touch_event(self, event):
++        kind = event.type()
++        points = [p for p in event.touchPoints() if p.state() != Qt.TouchPointReleased]
++        state = self._touch
++        if kind == QEvent.TouchBegin or state is None:
++            state = self._touch = {"mode": "pending", "start": QPointF(event.touchPoints()[0].pos()),
++                                   "last": QPointF(event.touchPoints()[0].pos())}
++            if len(points) >= 2:
++                self._touch_begin_pan(points)
++            else:
++                self._touch_timer.start()
++            if kind == QEvent.TouchBegin:
++                return
++
++        if kind in (QEvent.TouchEnd, QEvent.TouchCancel):
++            self._touch_timer.stop()
++            mode = state["mode"]
++            if mode == "pending" and kind == QEvent.TouchEnd:
++                # a quick tap: a click where the finger was
++                self._touch_mouse("press", state["start"])
++                self._touch_mouse("release", state["start"])
++            elif mode == "mouse":
++                self._touch_mouse("release", state["last"])
++            self._touch = None
++            return
++
++        # TouchUpdate
++        if state["mode"] == "pending":
++            if len(points) >= 2:
++                self._touch_timer.stop()
++                self._touch_begin_pan(points)
++                return
++            if points:
++                pos = QPointF(points[0].pos())
++                moved = pos - state["start"]
++                if abs(moved.x()) + abs(moved.y()) > MOVE_SLOP:
++                    self._touch_timer.stop()
++                    self._touch_start_mouse()
++                    if self._touch is not None:
++                        self._touch["last"] = pos
++                        self._touch_mouse("move", pos)
++            return
++        if state["mode"] == "mouse":
++            if points:
++                pos = QPointF(points[0].pos())
++                state["last"] = pos
++                self._touch_mouse("move", pos)
++            return
++        if state["mode"] == "pan" and len(points) >= 2:
++            centre = _centroid(points)
++            delta = centre - state["pan_last"]
++            state["pan_last"] = centre
++            self._touch_pan_by(delta.x(), delta.y())
++
++    def _touch_begin_pan(self, points):
++        self._touch["mode"] = "pan"
++        self._touch["pan_last"] = _centroid(points)
++        self.is_auto_center = False
++
++    def _touch_start_mouse(self):
++        state = self._touch
++        if state is None or state["mode"] != "pending":
++            return
++        state["mode"] = "mouse"
++        self._touch_mouse("press", state["start"])
++
++    def _touch_mouse(self, what, pos):
++        """Hand a finger to the timeline's own mouse handling."""
++        local = QPointF(pos)
++        screen = QPointF(self.mapToGlobal(local.toPoint()))
++        if what == "press":
++            self._touch_mouse_down = True
++            event = QMouseEvent(QEvent.MouseButtonPress, local, screen, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
++            self.mousePressEvent(event)
++        elif what == "move":
++            event = QMouseEvent(QEvent.MouseMove, local, screen, Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
++            self.mouseMoveEvent(event)
++        else:
++            event = QMouseEvent(QEvent.MouseButtonRelease, local, screen, Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
++            try:
++                self.mouseReleaseEvent(event)
++            finally:
++                self._touch_mouse_down = False
++
++    # ------------------------------------------------------------------ panning
++    def _touch_pan_by(self, dx, dy):
++        """The content follows the fingers: moving them right shows earlier time, down shows higher tracks."""
++        if dx:
++            self._scroll_view_by(-dx)
++        if dy:
++            self._scroll_tracks_by(-dy)
++
++    def _scroll_tracks_by(self, pixels):
++        pos = self.v_scrollbar_position
++        view_h = float(pos[3] or 0.0)
++        total_h = float(pos[2] or 0.0)
++        if view_h <= 0.0 or total_h <= view_h:
++            return False
++        ratio = pos[1] - pos[0]
++        top = max(0.0, min(pos[0] + pixels / total_h, 1.0 - ratio))
++        if abs(top - pos[0]) < 1e-9:
++            return False
++        pos[0], pos[1] = top, top + ratio
++        self.geometry.mark_dirty()
++        self._update_scrollbar_handles()
++        self.update()
++        return True
+diff --git a/src/windows/views/timeline_backend/qwidget/track.py b/src/windows/views/timeline_backend/qwidget/track.py
+index 8a75c48..f39e953 100644
+--- a/src/windows/views/timeline_backend/qwidget/track.py
++++ b/src/windows/views/timeline_backend/qwidget/track.py
+@@ -355,6 +355,20 @@ class TrackInteractionMixin:
+             tag = track_types.tag(track.data.get("track_type"))
+             if tag:
+                 label = "%s · %s" % (label, tag)
++            # what the track menu has switched on, so it can be seen at a glance
++            try:
++                from windows.shell.tracks import is_muted, track_kinds
++                from classes import track_audio
++                number = track.data.get("number")
++                kind = track_kinds().get(number, ("video",))[0]
++                if kind == "video" and is_muted(number):
++                    label += " · Muted"
++                if track.data.get(track_audio.MAGNET_KEY):
++                    label += " · Magnet"
++                if track.data.get(track_audio.LIMIT_KEY) is not None:
++                    label += " · ≤%s dB" % track.data.get(track_audio.LIMIT_KEY)
++            except Exception:    # pylint: disable=broad-except
++                pass
+         return label
+ 
+     def _track_base_label(self, track):
+-- 
+2.36.0.windows.1
+

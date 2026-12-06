@@ -1,0 +1,76 @@
+From c13f93cbe171309f420346a82864a731dfb96c38 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Wed, 28 Oct 2026 19:54:13 +0000
+Subject: [PATCH 01/35] Support cx_Freeze 8 and MSYS2 UCRT64 frozen builds
+
+- freeze.py: use snake_case Executable options and the 'gui' base
+- info.py: use the exe folder as the app root when frozen, since cx_Freeze 8
+  places modules under lib/ while data files stay beside the exe
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ freeze.py           | 12 ++++++------
+ src/classes/info.py |  6 +++++-
+ 2 files changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/freeze.py b/freeze.py
+index 44e12ca..a8f4de8 100644
+--- a/freeze.py
++++ b/freeze.py
+@@ -359,7 +359,7 @@ if sys.platform == "win32":
+     extra_exe = {"base": None, "name": exe_name + "-cmd.exe"}
+ 
+     # Standard graphical Win32 launcher
+-    base = "Win32GUI"
++    base = "gui"
+     build_exe_options["include_msvcr"] = True
+     exe_name += ".exe"
+ 
+@@ -729,14 +729,14 @@ build_options["build_exe"] = build_exe_options
+ exes = [Executable("openshot_qt/launch.py",
+                    base=base,
+                    icon=os.path.join(PATH, "xdg", iconFile),
+-                   shortcutName="%s" % info.PRODUCT_NAME,
+-                   shortcutDir="ProgramMenuFolder",
+-                   targetName=exe_name,
++                   shortcut_name="%s" % info.PRODUCT_NAME,
++                   shortcut_dir="ProgramMenuFolder",
++                   target_name=exe_name,
+                    copyright=info.COPYRIGHT)]
+ 
+ # Agent CLI needs a console entry point, including in GUI-only Windows bundles.
+ exes.append(Executable("openshot_qt/cli.py", base=None,
+-                       targetName="openshot-cli.exe" if sys.platform == "win32" else "openshot-cli",
++                       target_name="openshot-cli.exe" if sys.platform == "win32" else "openshot-cli",
+                        copyright=info.COPYRIGHT))
+ 
+ try:
+@@ -744,7 +744,7 @@ try:
+     exes.append(Executable("openshot_qt/launch.py",
+                 base=extra_exe['base'],
+                 icon=os.path.join(PATH, "xdg", iconFile),
+-                targetName=extra_exe['name'],
++                target_name=extra_exe['name'],
+                 copyright=info.COPYRIGHT))
+ except NameError:
+     pass
+diff --git a/src/classes/info.py b/src/classes/info.py
+index b62bec9..6f9a0a4 100644
+--- a/src/classes/info.py
++++ b/src/classes/info.py
+@@ -43,7 +43,11 @@ COPYRIGHT = "(c) 2008-{} {}".format(strftime("%Y"), COMPANY_NAME)
+ CWD = os.getcwd()
+ 
+ # Application paths
+-PATH = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # Primary openshot folder
++if getattr(sys, "frozen", False):
++    # cx_Freeze 8+ places modules under lib/, while data files stay beside the exe
++    PATH = os.path.dirname(os.path.realpath(sys.executable))
++else:
++    PATH = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # Primary openshot folder
+ RESOURCES_PATH = os.path.join(PATH, "resources")
+ PROFILES_PATH = os.path.join(PATH, "profiles")
+ IMAGES_PATH = os.path.join(PATH, "images")
+-- 
+2.36.0.windows.1
+

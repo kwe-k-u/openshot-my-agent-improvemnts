@@ -1,0 +1,1433 @@
+From bb7940ae452f43f29e35221d7b1e63e576e940be Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Wed, 11 Nov 2026 20:19:49 +0000
+Subject: [PATCH 23/35] Color tab: filters on your footage, light/color/effects
+ sliders, hue, curves and shape masks
+
+Rebuilt the Color tab in the style of mainstream editors. Filters are cards drawn on the selected clip, Adjust has colour-coded sliders (exposure, contrast, highlights, shadows, fade, temperature, tint, hue, saturation, vibrance, sharpen, grain), Curves has draggable RGB curves, and Mask limits the adjustments to a linear, mirror, circle, rectangle, heart or star shape with feather, size, rotation, position and invert, or shows the clip only inside it.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/classes/color_looks.py   | 118 +++++
+ src/classes/color_presets.py |   8 +-
+ src/classes/shape_masks.py   | 139 +++++
+ src/windows/color_panel.py   | 998 +++++++++++++++++++++++++++++------
+ 4 files changed, 1087 insertions(+), 176 deletions(-)
+ create mode 100644 src/classes/color_looks.py
+ create mode 100644 src/classes/shape_masks.py
+
+diff --git a/src/classes/color_looks.py b/src/classes/color_looks.py
+new file mode 100644
+index 0000000..5a8b104
+--- /dev/null
++++ b/src/classes/color_looks.py
+@@ -0,0 +1,118 @@
++"""
++ @file
++ @brief Ready-made colour looks (the "Filters" of the Color tab) built on the Color Grade effect
++
++ Each look is a set of Color Grade controls. preview() draws roughly what a look does to a picture, so the tab can
++ show every look on the user's own footage before it is applied.
++"""
++
++from classes.color_presets import _set_curve, _set_scalar, _wheel_entry, neutral_grade
++
++S_CURVE = [{"x": 0.0, "y": 0.0}, {"x": 0.25, "y": 0.20}, {"x": 0.75, "y": 0.82}, {"x": 1.0, "y": 1.0}]
++CRUSH = [{"x": 0.0, "y": 0.0}, {"x": 0.2, "y": 0.12}, {"x": 0.8, "y": 0.88}, {"x": 1.0, "y": 1.0}]
++
++# id: (name, controls, wheels {region: (colour, amount)}, curve points for the master curve)
++LOOKS = {
++    "auto": ("Auto", {"contrast": 0.18, "highlights": -0.08, "shadows": 0.08, "vibrance": 0.06}, {}, S_CURVE),
++    "vivid": ("Vivid", {"contrast": 0.12, "saturation": 1.28, "vibrance": 0.25}, {}, None),
++    "warm": ("Warm", {"temperature": 0.22, "tint": 0.04, "saturation": 1.05}, {}, None),
++    "cool": ("Cool", {"temperature": -0.22, "tint": -0.03, "saturation": 1.03}, {}, None),
++    "cinematic": ("Cinematic", {"contrast": 0.16, "saturation": 1.05, "shadows": 0.08},
++                  {"shadows": ("#1f8a9c", 0.30), "highlights": ("#ff9a3c", 0.22)}, S_CURVE),
++    "golden": ("Golden hour", {"temperature": 0.35, "tint": 0.05, "exposure": 0.1, "saturation": 1.1},
++               {"highlights": ("#ffc36b", 0.22)}, None),
++    "vintage": ("Vintage", {"temperature": 0.14, "saturation": 0.8, "contrast": -0.05},
++                {"highlights": ("#ffd9a0", 0.16), "shadows": ("#3a4f6b", 0.12)},
++                [{"x": 0.0, "y": 0.10}, {"x": 1.0, "y": 0.96}]),
++    "matte": ("Matte", {"contrast": -0.1, "saturation": 0.9}, {}, [{"x": 0.0, "y": 0.14}, {"x": 1.0, "y": 0.97}]),
++    "pastel": ("Pastel", {"exposure": 0.15, "contrast": -0.15, "saturation": 0.75}, {},
++               [{"x": 0.0, "y": 0.08}, {"x": 1.0, "y": 1.0}]),
++    "fresh": ("Fresh", {"exposure": 0.1, "saturation": 1.1, "temperature": -0.05, "tint": -0.03, "vibrance": 0.2}, {}, None),
++    "moody": ("Moody", {"exposure": -0.15, "contrast": 0.2, "saturation": 0.8, "temperature": -0.1, "shadows": -0.1},
++              {"shadows": ("#2a5a7a", 0.2)}, None),
++    "dramatic": ("Dramatic", {"contrast": 0.3, "highlights": -0.2, "shadows": -0.1, "saturation": 1.1, "vibrance": 0.1},
++                 {}, S_CURVE),
++    "bw": ("Black & white", {"saturation": 0.0, "contrast": 0.1}, {}, None),
++    "noir": ("Noir", {"saturation": 0.0, "contrast": 0.35, "exposure": -0.1}, {}, CRUSH),
++}
++ORDER = list(LOOKS)
++
++
++def build(effect_json, look_id):
++    """The Color Grade effect set to a look (keeps the effect's id and order)."""
++    _name, controls, wheels, curve = LOOKS[look_id]
++    payload = neutral_grade(effect_json)
++    for key, value in controls.items():
++        _set_scalar(payload, key, value)
++    for region, (colour, amount) in wheels.items():
++        payload["wheels"][region] = _wheel_entry(colour, amount, 0.0)
++    if curve:
++        _set_curve(payload, "curve_all", curve)
++    return payload
++
++
++def _clamp(value):
++    return 0.0 if value < 0 else 1.0 if value > 1 else value
++
++
++def _curve(points, value):
++    """Straight-line interpolation through the curve points."""
++    if not points:
++        return value
++    last = points[0]
++    if value <= last["x"]:
++        return last["y"]
++    for point in points[1:]:
++        if value <= point["x"]:
++            span = (point["x"] - last["x"]) or 1.0
++            return last["y"] + (point["y"] - last["y"]) * (value - last["x"]) / span
++        last = point
++    return last["y"]
++
++
++def preview(image, look_id, strength=1.0):
++    """`image` (a QImage, small) graded roughly the way the look does it. Only for the cards, never for the video."""
++    from qt_api import QtGui
++    _name, controls, wheels, curve = LOOKS[look_id]
++    out = QtGui.QImage(image.size(), QtGui.QImage.Format_RGB32)
++    exposure = 2.0 ** controls.get("exposure", 0.0)
++    contrast = 1.0 + controls.get("contrast", 0.0) * 0.8
++    saturation = controls.get("saturation", 1.0)
++    vibrance = controls.get("vibrance", 0.0)
++    temp, tint = controls.get("temperature", 0.0), controls.get("tint", 0.0)
++    shadows, highlights = controls.get("shadows", 0.0), controls.get("highlights", 0.0)
++    tints = {}
++    for region, (colour, amount) in wheels.items():
++        c = QtGui.QColor(colour)
++        tints[region] = ((c.red() / 255.0 - 0.5) * amount * 0.9, (c.green() / 255.0 - 0.5) * amount * 0.9,
++                         (c.blue() / 255.0 - 0.5) * amount * 0.9)
++    points = [dict(p) for p in curve] if curve else None
++    for y in range(image.height()):
++        for x in range(image.width()):
++            colour = QtGui.QColor(image.pixel(x, y))
++            r, g, b = colour.red() / 255.0, colour.green() / 255.0, colour.blue() / 255.0
++            r, g, b = r * exposure, g * exposure, b * exposure
++            r, g, b = r + temp * 0.12, g - tint * 0.08, b - temp * 0.12
++            luma = 0.299 * r + 0.587 * g + 0.114 * b
++            lift = shadows * (1 - luma) ** 2 * 0.3 + highlights * luma ** 2 * 0.3
++            r, g, b = r + lift, g + lift, b + lift
++            r, g, b = (r - 0.5) * contrast + 0.5, (g - 0.5) * contrast + 0.5, (b - 0.5) * contrast + 0.5
++            luma = _clamp(0.299 * r + 0.587 * g + 0.114 * b)
++            chroma = max(r, g, b) - min(r, g, b)
++            boost = saturation + vibrance * (1 - chroma)
++            r, g, b = luma + (r - luma) * boost, luma + (g - luma) * boost, luma + (b - luma) * boost
++            if "shadows" in tints:
++                weight = (1 - luma) ** 2
++                r, g, b = r + tints["shadows"][0] * weight, g + tints["shadows"][1] * weight, b + tints["shadows"][2] * weight
++            if "highlights" in tints:
++                weight = luma ** 2
++                r, g, b = r + tints["highlights"][0] * weight, g + tints["highlights"][1] * weight, b + tints["highlights"][2] * weight
++            if points:
++                r, g, b = _curve(points, _clamp(r)), _curve(points, _clamp(g)), _curve(points, _clamp(b))
++            if strength < 1.0:
++                src = QtGui.QColor(image.pixel(x, y))
++                r = src.red() / 255.0 * (1 - strength) + r * strength
++                g = src.green() / 255.0 * (1 - strength) + g * strength
++                b = src.blue() / 255.0 * (1 - strength) + b * strength
++            out.setPixel(x, y, QtGui.QColor.fromRgbF(_clamp(r), _clamp(g), _clamp(b)).rgb())
++    return out
+diff --git a/src/classes/color_presets.py b/src/classes/color_presets.py
+index e083513..7894bbb 100644
+--- a/src/classes/color_presets.py
++++ b/src/classes/color_presets.py
+@@ -105,7 +105,8 @@ def _set_curve(effect_json, key, points, enabled=True):
+     }
+ 
+ 
+-def apply_color_grade_preset(effect_json, preset_name):
++def neutral_grade(effect_json):
++    """A copy of the effect with every control back at its neutral value (no wheels, straight curves, no LUT)."""
+     payload = copy.deepcopy(effect_json or {})
+ 
+     for key, value in (
+@@ -128,6 +129,11 @@ def apply_color_grade_preset(effect_json, preset_name):
+     payload["curve_red"] = default_curve_data()
+     payload["curve_green"] = default_curve_data()
+     payload["curve_blue"] = default_curve_data()
++    return payload
++
++
++def apply_color_grade_preset(effect_json, preset_name):
++    payload = neutral_grade(effect_json)
+ 
+     if preset_name == COLOR_PRESET_AUTO_CONTRAST:
+         _set_scalar(payload, "contrast", 0.18)
+diff --git a/src/classes/shape_masks.py b/src/classes/shape_masks.py
+new file mode 100644
+index 0000000..ec15e18
+--- /dev/null
++++ b/src/classes/shape_masks.py
+@@ -0,0 +1,139 @@
++"""
++ @file
++ @brief Shape masks (circle, rectangle, heart, star, linear, mirror) drawn as grayscale pictures
++
++ White is "inside": an effect with this picture as its mask changes the clip only there. The picture is cached in the
++ user folder under a name made from its settings, so the same mask is never drawn twice.
++"""
++
++import hashlib
++import json
++import math
++import os
++
++from qt_api import QtCore, QtGui
++
++from classes import info
++
++SHAPES = [("linear", "Linear"), ("mirror", "Mirror"), ("circle", "Circle"), ("rectangle", "Rectangle"),
++          ("heart", "Heart"), ("star", "Star")]
++
++DEFAULTS = {"shape": "circle", "feather": 15, "width": 60, "height": 60, "rotation": 0, "x": 0, "y": 0,
++            "corner": 0, "invert": False}
++MAX_SIDE = 640
++
++
++def folder():
++    return os.path.join(info.USER_PATH, "masks")
++
++
++def _heart(w, h):
++    path = QtGui.QPainterPath()
++    path.moveTo(0, h * 0.30)
++    path.cubicTo(-w * 0.05, -h * 0.20, -w * 0.50, -h * 0.10, -w * 0.50, h * 0.18)
++    path.cubicTo(-w * 0.50, h * 0.45, -w * 0.10, h * 0.62, 0, h * 0.80)
++    path.cubicTo(w * 0.10, h * 0.62, w * 0.50, h * 0.45, w * 0.50, h * 0.18)
++    path.cubicTo(w * 0.50, -h * 0.10, w * 0.05, -h * 0.20, 0, h * 0.30)
++    path.translate(0, -h * 0.30)
++    return path
++
++
++def _star(w, h):
++    polygon = QtGui.QPolygonF()
++    for point in range(10):
++        radius = 0.5 if point % 2 == 0 else 0.21
++        angle = -math.pi / 2 + point * math.pi / 5
++        polygon.append(QtCore.QPointF(math.cos(angle) * radius * w * 1.05, math.sin(angle) * radius * h * 1.05))
++    path = QtGui.QPainterPath()
++    path.addPolygon(polygon)
++    path.closeSubpath()
++    return path
++
++
++def mask_image(params, width, height):
++    """The mask as a grayscale picture of the given proportions (at most MAX_SIDE wide)."""
++    settings = dict(DEFAULTS)
++    settings.update(params or {})
++    scale = min(1.0, MAX_SIDE / float(max(width, 1)))
++    w, h = max(16, int(width * scale)), max(16, int(height * scale))
++    image = QtGui.QImage(w, h, QtGui.QImage.Format_RGB32)
++    image.fill(QtGui.QColor("black"))
++    painter = QtGui.QPainter(image)
++    painter.setRenderHint(QtGui.QPainter.Antialiasing)
++    painter.setPen(QtCore.Qt.NoPen)
++    painter.setBrush(QtGui.QColor("white"))
++    centre_x = w / 2.0 + settings["x"] / 200.0 * w
++    centre_y = h / 2.0 + settings["y"] / 200.0 * h
++    painter.translate(centre_x, centre_y)
++    painter.rotate(settings["rotation"])
++    shape = settings["shape"]
++    reach = math.hypot(w, h)
++    feather = max(0, min(100, settings["feather"]))
++    if shape == "linear":
++        # everything on one side of a line; the feather is a gradient across the line
++        soft = max(1.0, reach * feather / 200.0)
++        gradient = QtGui.QLinearGradient(-soft, 0, soft, 0)
++        gradient.setColorAt(0, QtGui.QColor("white"))
++        gradient.setColorAt(1, QtGui.QColor("black"))
++        painter.fillRect(QtCore.QRectF(-reach, -reach, reach - soft, 2 * reach), QtGui.QColor("white"))
++        painter.fillRect(QtCore.QRectF(-soft, -reach, 2 * soft, 2 * reach), gradient)
++    elif shape == "mirror":
++        band = max(2.0, h * settings["height"] / 100.0)
++        soft = max(1.0, band * feather / 100.0 / 1.0)
++        gradient = QtGui.QLinearGradient(0, -band / 2 - soft, 0, band / 2 + soft)
++        edge = soft / (band + 2 * soft)
++        gradient.setColorAt(0, QtGui.QColor("black"))
++        gradient.setColorAt(min(0.49, edge), QtGui.QColor("white"))
++        gradient.setColorAt(max(0.51, 1 - edge), QtGui.QColor("white"))
++        gradient.setColorAt(1, QtGui.QColor("black"))
++        painter.fillRect(QtCore.QRectF(-reach, -band / 2 - soft, 2 * reach, band + 2 * soft), gradient)
++    else:
++        base = min(w, h)
++        shape_w, shape_h = base * settings["width"] / 100.0, base * settings["height"] / 100.0
++        if shape == "circle":
++            painter.drawEllipse(QtCore.QRectF(-shape_w / 2, -shape_h / 2, shape_w, shape_h))
++        elif shape == "rectangle":
++            radius = min(shape_w, shape_h) / 2.0 * settings["corner"] / 100.0
++            painter.drawRoundedRect(QtCore.QRectF(-shape_w / 2, -shape_h / 2, shape_w, shape_h), radius, radius)
++        elif shape == "heart":
++            painter.drawPath(_heart(shape_w, shape_h))
++        elif shape == "star":
++            painter.drawPath(_star(shape_w, shape_h))
++    painter.end()
++    if shape not in ("linear", "mirror") and feather > 0:
++        image = _soften(image, feather * min(w, h) / 400.0)
++    return image
++
++
++def _soften(image, radius):
++    """Blur by shrinking and growing, which is cheap and smooth enough for a mask edge."""
++    w, h = image.width(), image.height()
++    steps = max(1, int(radius))
++    result = image
++    for _ in range(2):
++        factor = 1.0 + steps / 2.0
++        result = result.scaled(max(4, int(w / factor)), max(4, int(h / factor)), QtCore.Qt.IgnoreAspectRatio,
++                               QtCore.Qt.SmoothTransformation)
++        result = result.scaled(w, h, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
++    return result
++
++
++def mask_path(params, width, height, negative=False):
++    """Path of the mask picture for these settings (drawn and saved the first time). `negative` swaps black and
++    white, which is what the Mask effect needs to display a mask."""
++    key = json.dumps({k: params.get(k) for k in sorted(DEFAULTS) if k != "invert"}, sort_keys=True)
++    key += "%dx%d%s" % (width, height, "n" if negative else "")
++    path = os.path.join(folder(), hashlib.sha1(key.encode("utf-8")).hexdigest()[:16] + ".png")
++    if not os.path.exists(path):
++        os.makedirs(folder(), exist_ok=True)
++        image = mask_image(params, width, height)
++        if negative:
++            image.invertPixels()
++        image.save(path, "PNG")
++    return path
++
++
++def reader_json(path):
++    """The mask reader record the effects expect for a picture file."""
++    import openshot
++    return json.loads(openshot.Clip(path).Json())["reader"]
+diff --git a/src/windows/color_panel.py b/src/windows/color_panel.py
+index 3e03e80..41b1e81 100644
+--- a/src/windows/color_panel.py
++++ b/src/windows/color_panel.py
+@@ -1,40 +1,69 @@
+ """
+  @file
+- @brief The "Color" tab of the studio side panel: looks and sliders that grade the selected clips
+-
+- It drives the Color Grade effect (the same one the clip's Look menu and the Properties panel use): a slider or a
+- look creates the effect on a clip when it has none, and changes it when it has one. Dragging a slider shows the
+- result live; letting go records one undo step.
++ @brief The "Color" tab of the studio side panel: filters, adjustments, curves and masks for the selected clips
++
++ Tabs, in the spirit of the editing apps people already know:
++   Filters  - a card per look, drawn on the user's own footage, with an intensity slider and LUT loading
++   Adjust   - Light (exposure, contrast, highlights, shadows, fade), Color (temperature, tint, hue, saturation,
++              vibrance) and Effects (sharpen, grain), every slider centred on 0 with a colour-coded track
++   Curves   - master, red, green and blue curves you drag
++   Mask     - a shape (linear, mirror, circle, rectangle, heart, star) with feather, size, rotation, position and
++              invert; the adjustments then apply only inside it, or the clip shows only inside it
++
++ Everything is written to the clip's effects (Color Grade, Hue, Sharpen, Film Grain, Mask), so the Properties panel,
++ the timeline, undo and export all see the same thing. Dragging is live and records one undo step when let go.
+ """
+ 
+ import json
+ 
+-from qt_api import QtCore, QtWidgets
++from qt_api import QtCore, QtGui, QtWidgets
+ 
++from classes import color_looks, shape_masks
+ from classes.app import get_app
+-from classes.color_presets import (COLOR_GRADE_CLASS_NAME, COLOR_PRESET_AUTO_CONTRAST, COLOR_PRESET_BOOST_COLOR,
+-                                   COLOR_PRESET_LIFT_SHADOWS, COLOR_PRESET_WARM_UP, is_color_grade_effect)
++from classes.color_presets import (COLOR_GRADE_CLASS_NAME, _constant_property, _set_curve, default_curve_data,
++                                   is_color_grade_effect)
+ from classes.look_presets import set_effect_property_value
+ from classes.query import Clip
+ 
+-LOOKS = [("Auto contrast", COLOR_PRESET_AUTO_CONTRAST), ("Lift shadows", COLOR_PRESET_LIFT_SHADOWS),
+-         ("Warm up", COLOR_PRESET_WARM_UP), ("Boost color", COLOR_PRESET_BOOST_COLOR)]
+-
+-# key, label, minimum, maximum, neutral value, what it does
+-SLIDERS = [
+-    ("exposure", "Exposure", -2.0, 2.0, 0.0, "Overall brightness"),
+-    ("contrast", "Contrast", -1.0, 1.0, 0.0, "Separation between darks and lights"),
+-    ("highlights", "Highlights", -1.0, 1.0, 0.0, "Bring the brightest parts down or up"),
+-    ("shadows", "Shadows", -1.0, 1.0, 0.0, "Lift or deepen the darkest parts"),
+-    ("temperature", "Temperature", -1.0, 1.0, 0.0, "Cooler (blue) to warmer (orange)"),
+-    ("tint", "Tint", -1.0, 1.0, 0.0, "Green to magenta"),
+-    ("saturation", "Saturation", 0.0, 2.0, 1.0, "How strong the colors are"),
+-    ("vibrance", "Vibrance", -1.0, 1.0, 0.0, "Boost dull colors more than strong ones"),
+-    ("mix", "Strength", 0.0, 1.0, 1.0, "How much of the grade is shown (0 = original)"),
++Qt = QtCore.Qt
++MASKED_EFFECTS = ("ColorGrade", "Hue", "Sharpen", "FilmGrain")    # what a mask limits
++CURVE_KEYS = (("curve_all", "RGB", "#dddddd"), ("curve_red", "R", "#ff5a5a"), ("curve_green", "G", "#4fd16a"),
++              ("curve_blue", "B", "#5a8cff"))
++
++RAINBOW = ["#ff4d4d", "#ffb84d", "#ffff4d", "#4dff6a", "#4dffff", "#4d6aff", "#d24dff", "#ff4d4d"]
++# key: (label, low, high, neutral, track colours, tip)
++LIGHT = [
++    ("exposure", "Exposure", -100, 100, 0, ["#000000", "#808080", "#ffffff"], "Overall brightness"),
++    ("contrast", "Contrast", -100, 100, 0, ["#7a7a7a", "#7a7a7a", "#ffffff"], "Separation between darks and lights"),
++    ("highlights", "Highlights", -100, 100, 0, ["#555555", "#cccccc", "#ffffff"], "Pull the brightest parts down or push them up"),
++    ("shadows", "Shadows", -100, 100, 0, ["#000000", "#444444", "#999999"], "Deepen or lift the darkest parts"),
++    ("fade", "Fade", 0, 100, 0, ["#202020", "#5a5a5a"], "Lift the blacks for a washed-out, filmic look"),
++]
++COLOR = [
++    ("temperature", "Temperature", -100, 100, 0, ["#3d7bff", "#e8e8e8", "#ff9a2e"], "Cooler (blue) to warmer (orange)"),
++    ("tint", "Tint", -100, 100, 0, ["#3ddc6a", "#e8e8e8", "#ff4fd2"], "Green to magenta"),
++    ("hue", "Hue", -180, 180, 0, RAINBOW, "Turn all the colors around the color wheel"),
++    ("saturation", "Saturation", -100, 100, 0, ["#8a8a8a", "#a08a6a", "#ff8a1e"], "How strong the colors are"),
++    ("vibrance", "Vibrance", -100, 100, 0, ["#8a8a8a", "#a08a6a", "#ff7a3a"], "Boost dull colors more than strong ones"),
++]
++EFFECTS = [
++    ("sharpen", "Sharpen", 0, 100, 0, ["#555555", "#ffffff"], "Crisper edges"),
++    ("grain", "Grain", 0, 100, 0, ["#555555", "#d0d0d0"], "Film grain"),
+ ]
+-SCALE = 100
++PARAMS = {row[0]: row for row in LIGHT + COLOR + EFFECTS}
+ 
++# slider value (-100..100) -> Color Grade control
++GRADE = {"exposure": ("exposure", lambda u: u / 100.0 * 1.5), "contrast": ("contrast", lambda u: u / 100.0),
++         "highlights": ("highlights", lambda u: u / 100.0), "shadows": ("shadows", lambda u: u / 100.0),
++         "temperature": ("temperature", lambda u: u / 100.0), "tint": ("tint", lambda u: u / 100.0),
++         "saturation": ("saturation", lambda u: 1.0 + u / 100.0), "vibrance": ("vibrance", lambda u: u / 100.0),
++         "strength": ("mix", lambda u: u / 100.0)}
++GRADE_BACK = {"exposure": lambda v: v / 1.5 * 100.0, "saturation": lambda v: (v - 1.0) * 100.0,
++              "strength": lambda v: v * 100.0}
++FADE_SPAN = 0.25    # the black point rises this far at Fade 100
+ 
++
++# ------------------------------------------------------------------ reading and writing a clip's effects
+ def effect_value(effect_json, key, fallback):
+     """The effect's value for a property (its first keyframe)."""
+     prop = effect_json.get(key) if effect_json else None
+@@ -47,18 +76,401 @@ def effect_value(effect_json, key, fallback):
+     return fallback
+ 
+ 
++def find_effect(data, class_name):
++    for effect_json in data.get("effects") or []:
++        if isinstance(effect_json, dict) and effect_json.get("class_name") == class_name:
++            return effect_json
++    return None
++
++
++def add_effect(data, class_name, create):
++    effect_json = create(class_name)
++    if class_name != COLOR_GRADE_CLASS_NAME:
++        effect_json["ui-menu"] = "adjust"
++    effects = data.get("effects")
++    if not isinstance(effects, list):
++        effects = list(effects) if effects else []
++        data["effects"] = effects
++    effects.append(effect_json)
++    attach_mask(data, effect_json)
++    return effect_json
++
++
++def remove_effect(data, class_name):
++    effects = [e for e in data.get("effects") or [] if not (isinstance(e, dict) and e.get("class_name") == class_name)]
++    changed = len(effects) != len(data.get("effects") or [])
++    data["effects"] = effects
++    return changed
++
++
++def read_ui(data, key):
++    """A slider's value for this clip (neutral when the clip has no such adjustment)."""
++    neutral = 100.0 if key == "strength" else PARAMS[key][4]
++    if key in GRADE:
++        grade = find_effect(data, COLOR_GRADE_CLASS_NAME)
++        prop, _fn = GRADE[key]
++        engine_neutral = {"saturation": 1.0, "mix": 1.0}.get(prop, 0.0)
++        value = effect_value(grade, prop, engine_neutral)
++        return GRADE_BACK.get(key, lambda v: v * 100.0)(value) if grade else neutral
++    if key == "fade":
++        grade = find_effect(data, COLOR_GRADE_CLASS_NAME)
++        nodes = ((grade or {}).get("curve_all") or {}).get("nodes") or []
++        return effect_value(nodes[0], "y", 0.0) / FADE_SPAN * 100.0 if nodes else 0.0
++    if key == "hue":
++        value = effect_value(find_effect(data, "Hue"), "hue", 0.0)
++        degrees = value * 360.0
++        return degrees - 360.0 if degrees > 180.0 else degrees
++    if key == "sharpen":
++        return effect_value(find_effect(data, "Sharpen"), "amount", 0.0) / 20.0 * 100.0
++    if key == "grain":
++        return effect_value(find_effect(data, "FilmGrain"), "amount", 0.0) * 100.0 if find_effect(data, "FilmGrain") else 0.0
++    return neutral
++
++
++def write_ui(data, key, ui, create):
++    """Set one adjustment on a clip's JSON. Neutral Hue, Sharpen and Grain take their effect off the clip again."""
++    if key in GRADE or key == "fade":
++        grade = find_effect(data, COLOR_GRADE_CLASS_NAME) or add_effect(data, COLOR_GRADE_CLASS_NAME, create)
++        if key == "fade":
++            curve = grade.get("curve_all") or default_curve_data()
++            grade["curve_all"] = curve
++            curve["nodes"][0]["y"] = _constant_property(ui / 100.0 * FADE_SPAN)
++        else:
++            prop, fn = GRADE[key]
++            set_effect_property_value(grade, prop, fn(ui))
++    elif key == "hue":
++        if abs(ui) < 0.5:
++            remove_effect(data, "Hue")
++            return
++        effect_json = find_effect(data, "Hue") or add_effect(data, "Hue", create)
++        set_effect_property_value(effect_json, "hue", (ui % 360.0) / 360.0)
++    elif key == "sharpen":
++        if ui < 0.5:
++            remove_effect(data, "Sharpen")
++            return
++        effect_json = find_effect(data, "Sharpen") or add_effect(data, "Sharpen", create)
++        set_effect_property_value(effect_json, "amount", ui / 100.0 * 20.0)
++    elif key == "grain":
++        if ui < 0.5:
++            remove_effect(data, "FilmGrain")
++            return
++        effect_json = find_effect(data, "FilmGrain") or add_effect(data, "FilmGrain", create)
++        set_effect_property_value(effect_json, "amount", ui / 100.0)
++
++
++# ------------------------------------------------------------------ masks
++def mask_size(data):
++    reader = data.get("reader") or {}
++    width, height = reader.get("width") or 1920, reader.get("height") or 1080
++    return int(width), int(height)
++
++
++def attach_mask(data, effect_json):
++    """Give an adjustment effect the clip's mask (when the mask limits the adjustments)."""
++    params = data.get("color_mask")
++    if not params or params.get("mode") != "adjust" or effect_json.get("class_name") not in MASKED_EFFECTS:
++        return
++    width, height = mask_size(data)
++    effect_json["mask_reader"] = shape_masks.reader_json(shape_masks.mask_path(params, width, height))
++    effect_json["mask_invert"] = bool(params.get("invert"))
++
++
++def set_mask(data, params, create, preview=False):
++    """Put a mask on the clip, or take it off when `params` is None. In "adjust" mode every adjustment effect is
++    limited to the shape; in "cutout" mode a Mask effect makes the clip visible only inside it."""
++    effects = [e for e in data.get("effects") or [] if not (isinstance(e, dict) and e.get("ui-menu") in ("color-mask", "mask-preview"))]
++    data["effects"] = effects
++    for effect_json in effects:
++        if isinstance(effect_json, dict) and effect_json.get("class_name") in MASKED_EFFECTS:
++            effect_json["mask_reader"] = {}
++            effect_json["mask_invert"] = False
++    if not params or params.get("shape") in (None, "none"):
++        data["color_mask"] = {}    # (a removed key would be kept when the project merges the clip back in)
++        return
++    data["color_mask"] = dict(params)
++    width, height = mask_size(data)
++    reader = shape_masks.reader_json(shape_masks.mask_path(params, width, height))
++    shown_reader = shape_masks.reader_json(shape_masks.mask_path(params, width, height, negative=not params.get("invert")))
++    if params.get("mode") == "cutout":
++        mask = create("Mask")
++        mask["ui-menu"] = "color-mask"
++        mask["mask_reader"] = reader
++        mask["mask_invert"] = not params.get("invert")
++        effects.append(mask)
++    else:
++        for effect_json in effects:
++            if isinstance(effect_json, dict) and effect_json.get("class_name") in MASKED_EFFECTS:
++                effect_json["mask_reader"] = reader
++                effect_json["mask_invert"] = bool(params.get("invert"))
++    if preview:
++        shown = create("Mask")
++        shown["ui-menu"] = "mask-preview"
++        shown["mask_reader"] = shown_reader    # the Mask effect shows white where its picture is black
++        shown["replace_image"] = True
++        shown["mask_invert"] = bool(params.get("invert"))
++        effects.append(shown)
++
++
++# ------------------------------------------------------------------ widgets
++class GradientSlider(QtWidgets.QSlider):
++    """A slider whose track shows what it does (blue to orange for temperature, a rainbow for hue...)."""
++    reset_asked = QtCore.pyqtSignal()
++
++    def __init__(self, colors, neutral, parent=None):
++        super().__init__(Qt.Horizontal, parent)
++        self.colors, self.neutral = colors, neutral
++        self.setFixedHeight(22)
++        self.setFocusPolicy(Qt.StrongFocus)
++
++    def _x_range(self):
++        return 9, self.width() - 9
++
++    def paintEvent(self, _event):
++        painter = QtGui.QPainter(self)
++        painter.setRenderHint(QtGui.QPainter.Antialiasing)
++        left, right = self._x_range()
++        groove = QtCore.QRectF(left, self.height() / 2.0 - 3, right - left, 6)
++        gradient = QtGui.QLinearGradient(left, 0, right, 0)
++        for index, colour in enumerate(self.colors):
++            gradient.setColorAt(index / float(max(1, len(self.colors) - 1)), QtGui.QColor(colour))
++        painter.setPen(Qt.NoPen)
++        painter.setBrush(gradient)
++        painter.drawRoundedRect(groove, 3, 3)
++        span = float(self.maximum() - self.minimum()) or 1.0
++        mid = left + (self.neutral - self.minimum()) / span * (right - left)
++        painter.setBrush(QtGui.QColor(255, 255, 255, 120))
++        painter.drawRect(QtCore.QRectF(mid - 0.5, self.height() / 2.0 - 6, 1, 12))
++        x = left + (self.value() - self.minimum()) / span * (right - left)
++        painter.setPen(QtGui.QPen(QtGui.QColor(20, 20, 20), 1.5))
++        painter.setBrush(QtGui.QColor("#ffffff"))
++        painter.drawEllipse(QtCore.QPointF(x, self.height() / 2.0), 7.5, 7.5)
++
++    def _value_at(self, x):
++        left, right = self._x_range()
++        ratio = min(1.0, max(0.0, (x - left) / float(max(1, right - left))))
++        return int(round(self.minimum() + ratio * (self.maximum() - self.minimum())))
++
++    def mousePressEvent(self, event):
++        if event.button() == Qt.LeftButton:
++            self.setSliderDown(True)
++            self.setValue(self._value_at(event.x()))
++            event.accept()
++
++    def mouseMoveEvent(self, event):
++        if self.isSliderDown():
++            self.setValue(self._value_at(event.x()))
++            event.accept()
++
++    def mouseReleaseEvent(self, event):
++        if self.isSliderDown():
++            self.setSliderDown(False)
++            event.accept()
++
++    def mouseDoubleClickEvent(self, event):
++        self.reset_asked.emit()
++        event.accept()
++
++    def wheelEvent(self, event):
++        if self.hasFocus():
++            super().wheelEvent(event)
++        else:
++            event.ignore()
++
++
++class ParamRow(QtWidgets.QWidget):
++    """Label and value on one line, the slider under it. Double-click the slider or the label to reset."""
++    moved = QtCore.pyqtSignal(str, float)
++    pressed = QtCore.pyqtSignal()
++    released = QtCore.pyqtSignal()
++
++    def __init__(self, key, label, low, high, neutral, colors, tip="", parent=None):
++        super().__init__(parent)
++        self.key, self.neutral = key, neutral
++        self._filling = False
++        column = QtWidgets.QVBoxLayout(self)
++        column.setContentsMargins(0, 2, 0, 2)
++        column.setSpacing(0)
++        top = QtWidgets.QHBoxLayout()
++        self.title = QtWidgets.QLabel(label)
++        self.spin = QtWidgets.QSpinBox()
++        self.spin.setRange(low, high)
++        self.spin.setValue(neutral)
++        self.spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
++        self.spin.setAlignment(Qt.AlignRight)
++        self.spin.setFixedWidth(52)
++        self.spin.setFrame(False)
++        top.addWidget(self.title, 1)
++        top.addWidget(self.spin)
++        column.addLayout(top)
++        self.slider = GradientSlider(colors, neutral)
++        self.slider.setRange(low, high)
++        self.slider.setValue(neutral)
++        column.addWidget(self.slider)
++        self.setToolTip(tip + ("\n" if tip else "") + "Double-click to reset")
++        self.slider.valueChanged.connect(self._slider_moved)
++        self.slider.sliderPressed.connect(self.pressed)
++        self.slider.sliderReleased.connect(self.released)
++        self.slider.reset_asked.connect(self.reset)
++        self.spin.valueChanged.connect(self._spin_changed)
++        self.title.mouseDoubleClickEvent = lambda _event: self.reset()
++
++    def _slider_moved(self, value):
++        self.spin.blockSignals(True)
++        self.spin.setValue(value)
++        self.spin.blockSignals(False)
++        if not self._filling:
++            self.moved.emit(self.key, float(value))
++
++    def _spin_changed(self, value):
++        self.slider.setValue(value)
++
++    def reset(self):
++        self.slider.setValue(self.neutral)
++
++    def show_value(self, value):
++        """Fill from the clip without sending a change."""
++        self._filling = True
++        try:
++            self.slider.setValue(int(round(value)))
++            self.spin.blockSignals(True)
++            self.spin.setValue(int(round(value)))
++            self.spin.blockSignals(False)
++        finally:
++            self._filling = False
++
++
++class CurveEditor(QtWidgets.QWidget):
++    """Drag points on a curve: click to add one, right-click a point to remove it."""
++    changed = QtCore.pyqtSignal(str, list)    # curve key, points
++    finished = QtCore.pyqtSignal()
++    began = QtCore.pyqtSignal()
++
++    def __init__(self, parent=None):
++        super().__init__(parent)
++        self.setMinimumSize(220, 220)
++        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
++        self.key = "curve_all"
++        self.curves = {key: [(0.0, 0.0), (1.0, 1.0)] for key, _n, _c in CURVE_KEYS}
++        self._drag = None
++
++    def set_curves(self, curves):
++        self.curves = {key: list(curves.get(key) or [(0.0, 0.0), (1.0, 1.0)]) for key, _n, _c in CURVE_KEYS}
++        self.update()
++
++    def set_key(self, key):
++        self.key = key
++        self.update()
++
++    def _box(self):
++        side = min(self.width(), self.height()) - 16
++        return QtCore.QRectF((self.width() - side) / 2.0, (self.height() - side) / 2.0, side, side)
++
++    def _to_widget(self, point):
++        box = self._box()
++        return QtCore.QPointF(box.left() + point[0] * box.width(), box.bottom() - point[1] * box.height())
++
++    def _to_curve(self, pos):
++        box = self._box()
++        return (min(1.0, max(0.0, (pos.x() - box.left()) / box.width())),
++                min(1.0, max(0.0, (box.bottom() - pos.y()) / box.height())))
++
++    def paintEvent(self, _event):
++        painter = QtGui.QPainter(self)
++        painter.setRenderHint(QtGui.QPainter.Antialiasing)
++        box = self._box()
++        painter.fillRect(box, QtGui.QColor(30, 32, 38))
++        painter.setPen(QtGui.QPen(QtGui.QColor(70, 74, 84), 1))
++        for step in (1, 2, 3):
++            painter.drawLine(QtCore.QPointF(box.left() + box.width() * step / 4, box.top()),
++                             QtCore.QPointF(box.left() + box.width() * step / 4, box.bottom()))
++            painter.drawLine(QtCore.QPointF(box.left(), box.top() + box.height() * step / 4),
++                             QtCore.QPointF(box.right(), box.top() + box.height() * step / 4))
++        painter.drawLine(box.bottomLeft(), box.topRight())
++        colour = QtGui.QColor(next(c for k, _n, c in CURVE_KEYS if k == self.key))
++        points = sorted(self.curves[self.key])
++        path = QtGui.QPainterPath(self._to_widget(points[0]))
++        for point in points[1:]:
++            path.lineTo(self._to_widget(point))
++        painter.setPen(QtGui.QPen(colour, 2))
++        painter.setBrush(Qt.NoBrush)
++        painter.drawPath(path)
++        painter.setBrush(colour)
++        painter.setPen(QtGui.QPen(QtGui.QColor(20, 20, 20), 1))
++        for point in points:
++            painter.drawEllipse(self._to_widget(point), 5, 5)
++
++    def _nearest(self, pos):
++        points = self.curves[self.key]
++        best = min(range(len(points)), key=lambda i: (self._to_widget(points[i]) - pos).manhattanLength())
++        return best if (self._to_widget(points[best]) - pos).manhattanLength() < 16 else None
++
++    def mousePressEvent(self, event):
++        points = self.curves[self.key]
++        index = self._nearest(event.pos())
++        if event.button() == Qt.RightButton:
++            if index is not None and 0 < index < len(points) - 1 and points == sorted(points):
++                self.began.emit()
++                del points[index]
++                self.changed.emit(self.key, sorted(points))
++                self.finished.emit()
++                self.update()
++            return
++        self.began.emit()
++        if index is None:
++            points.append(self._to_curve(event.pos()))
++            points.sort()
++            index = self._nearest(event.pos())
++        self._drag = index
++        self.mouseMoveEvent(event)
++
++    def mouseMoveEvent(self, event):
++        if self._drag is None:
++            return
++        points = self.curves[self.key]
++        x, y = self._to_curve(event.pos())
++        if self._drag in (0, len(points) - 1):    # the end points only move up and down
++            x = points[self._drag][0]
++        else:
++            x = min(points[self._drag + 1][0] - 0.01, max(points[self._drag - 1][0] + 0.01, x))
++        points[self._drag] = (x, y)
++        self.changed.emit(self.key, sorted(points))
++        self.update()
++
++    def mouseReleaseEvent(self, _event):
++        if self._drag is not None:
++            self._drag = None
++            self.finished.emit()
++
++
++def _scroll(widget):
++    area = QtWidgets.QScrollArea()
++    area.setWidgetResizable(True)
++    area.setFrameShape(QtWidgets.QFrame.NoFrame)
++    area.setWidget(widget)
++    return area
++
++
++def _group(title):
++    box = QtWidgets.QGroupBox(title)
++    layout = QtWidgets.QVBoxLayout(box)
++    layout.setContentsMargins(10, 22, 10, 8)
++    layout.setSpacing(2)
++    return box, layout
++
++
+ class ColorPanel(QtWidgets.QWidget):
+     def __init__(self, window, parent=None):
+         super().__init__(parent)
+         self.window = window
+-        self._key = None            # which clips the sliders were last filled from
+-        self._filling = False
++        self._key = None            # which clips the controls were last filled from
+         self._originals = None      # clip data from before a drag, for the one undo step
+         self._pending = {}
++        self._base_image = None
++        self._look_buttons = {}
+         self._flush = QtCore.QTimer(self)
+         self._flush.setSingleShot(True)
+         self._flush.setInterval(90)
+-        self._flush.timeout.connect(self._flush_live)
++        self._flush.timeout.connect(lambda: self._write(self._pending, record=False))
+         self._watch = QtCore.QTimer(self)
+         self._watch.setInterval(500)
+         self._watch.timeout.connect(self._follow_selection)
+@@ -68,87 +480,183 @@ class ColorPanel(QtWidgets.QWidget):
+         self.header = QtWidgets.QLabel()
+         self.header.setWordWrap(True)
+         outer.addWidget(self.header)
+-        scroll = QtWidgets.QScrollArea()
+-        scroll.setWidgetResizable(True)
+-        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+-        body = QtWidgets.QWidget()
+-        col = QtWidgets.QVBoxLayout(body)
+-        col.setContentsMargins(0, 0, 0, 0)
+-        scroll.setWidget(body)
+-        outer.addWidget(scroll, 1)
+-
+-        looks = QtWidgets.QGroupBox("Looks")
+-        grid = QtWidgets.QGridLayout(looks)
+-        grid.setContentsMargins(8, 22, 8, 8)
+-        for number, (label, preset) in enumerate(LOOKS):
+-            button = QtWidgets.QPushButton(label)
+-            button.clicked.connect(lambda _=False, p=preset: self.apply_look(p))
+-            grid.addWidget(button, number // 2, number % 2)
+-        col.addWidget(looks)
+-
+-        sliders = QtWidgets.QGroupBox("Adjust")
+-        form = QtWidgets.QGridLayout(sliders)
+-        form.setContentsMargins(8, 22, 8, 8)
+-        self.sliders, self.labels = {}, {}
+-        for row, (key, label, low, high, neutral, tip) in enumerate(SLIDERS):
+-            slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+-            slider.setRange(int(round(low * SCALE)), int(round(high * SCALE)))
+-            slider.setValue(int(round(neutral * SCALE)))
+-            slider.setToolTip(tip + " (double-click to reset)")
+-            value = QtWidgets.QLabel()
+-            value.setMinimumWidth(42)
+-            value.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+-            slider.valueChanged.connect(lambda v, k=key: self._moved(k, v))
+-            slider.sliderPressed.connect(self._begin_drag)
+-            slider.sliderReleased.connect(self._end_drag)
+-            slider.mouseDoubleClickEvent = lambda event, k=key, n=neutral: self._set_slider(k, n)
+-            form.addWidget(QtWidgets.QLabel(label), row, 0)
+-            form.addWidget(slider, row, 1)
+-            form.addWidget(value, row, 2)
+-            self.sliders[key], self.labels[key] = slider, value
+-        form.setColumnStretch(1, 1)
+-        col.addWidget(sliders)
+-
+-        lut = QtWidgets.QGroupBox("LUT (a ready-made color look)")
+-        lut_col = QtWidgets.QGridLayout(lut)
+-        lut_col.setContentsMargins(8, 22, 8, 8)
++        self.tabs = QtWidgets.QTabWidget()
++        outer.addWidget(self.tabs, 1)
++        self.tabs.addTab(_scroll(self._filters_page()), "Filters")
++        self.tabs.addTab(_scroll(self._adjust_page()), "Adjust")
++        self.tabs.addTab(_scroll(self._curves_page()), "Curves")
++        self.tabs.addTab(_scroll(self._mask_page()), "Mask")
++        self.tabs.currentChanged.connect(lambda _i: self._tab_changed())
++        row = QtWidgets.QHBoxLayout()
++        reset = QtWidgets.QPushButton("Reset all")
++        reset.setToolTip("Remove every color adjustment and mask from the selected clips")
++        reset.clicked.connect(self.reset_all)
++        copy_all = QtWidgets.QPushButton("Use on every clip")
++        copy_all.setToolTip("Copy the first selected clip's adjustments and mask to all video clips on the timeline")
++        copy_all.clicked.connect(self.copy_to_all)
++        advanced = QtWidgets.QPushButton("Wheels and scopes...")
++        advanced.setToolTip("Opens the full Color Grade editor with color wheels and the video scopes")
++        advanced.clicked.connect(self.open_advanced)
++        for button in (reset, copy_all, advanced):
++            row.addWidget(button)
++        outer.addLayout(row)
++
++    # ---------------------------------------------------------------- pages
++    def _filters_page(self):
++        page = QtWidgets.QWidget()
++        column = QtWidgets.QVBoxLayout(page)
++        column.setContentsMargins(0, 4, 0, 0)
++        grid_host = QtWidgets.QWidget()
++        grid = QtWidgets.QGridLayout(grid_host)
++        grid.setContentsMargins(0, 0, 0, 0)
++        grid.setSpacing(6)
++        cards = [("none", "Original")] + [(look, color_looks.LOOKS[look][0]) for look in color_looks.ORDER]
++        for number, (look, name) in enumerate(cards):
++            button = QtWidgets.QToolButton()
++            button.setText(name.replace("&", "&&"))
++            button.setCheckable(True)
++            button.setAutoExclusive(True)
++            button.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
++            button.setIconSize(QtCore.QSize(72, 40))
++            button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
++            button.clicked.connect(lambda _=False, l=look: self.apply_look(l))
++            grid.addWidget(button, number // 3, number % 3)
++            self._look_buttons[look] = button
++        column.addWidget(grid_host)
++        self.strength = ParamRow("strength", "Intensity", 0, 100, 100, ["#555555", "#ffffff"], "How much of the filter is shown")
++        self.strength.moved.connect(self._moved)
++        self.strength.pressed.connect(self._begin_drag)
++        self.strength.released.connect(self._end_drag)
++        column.addWidget(self.strength)
++        box, lut = _group("LUT")
+         self.lut_label = QtWidgets.QLabel("None")
+         self.lut_label.setWordWrap(True)
++        buttons = QtWidgets.QHBoxLayout()
+         load = QtWidgets.QPushButton("Load LUT...")
+         load.clicked.connect(self.load_lut)
+         clear = QtWidgets.QPushButton("Remove")
+         clear.clicked.connect(lambda: self.set_lut(""))
+-        self.lut_strength = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+-        self.lut_strength.setRange(0, SCALE)
+-        self.lut_strength.setValue(SCALE)
+-        self.lut_strength.valueChanged.connect(lambda v: self._moved("lut_intensity", v))
+-        self.lut_strength.sliderPressed.connect(self._begin_drag)
+-        self.lut_strength.sliderReleased.connect(self._end_drag)
+-        lut_col.addWidget(self.lut_label, 0, 0, 1, 2)
+-        lut_col.addWidget(load, 1, 0)
+-        lut_col.addWidget(clear, 1, 1)
+-        lut_col.addWidget(QtWidgets.QLabel("LUT strength"), 2, 0)
+-        lut_col.addWidget(self.lut_strength, 2, 1)
+-        col.addWidget(lut)
+-
+-        more = QtWidgets.QGroupBox("Whole project")
+-        more_col = QtWidgets.QVBoxLayout(more)
+-        more_col.setContentsMargins(8, 22, 8, 8)
+-        copy_all = QtWidgets.QPushButton("Use this grade on every clip")
+-        copy_all.setToolTip("Copies the grade of the first selected clip to all video clips on the timeline")
+-        copy_all.clicked.connect(self.copy_to_all)
+-        reset = QtWidgets.QPushButton("Reset grade (selected clips)")
+-        reset.clicked.connect(lambda: self.apply_look("none"))
+-        advanced = QtWidgets.QPushButton("Curves, wheels and scopes...")
+-        advanced.setToolTip("Opens the full Color Grade editor and the video scopes")
+-        advanced.clicked.connect(self.open_advanced)
+-        for button in (copy_all, reset, advanced):
+-            more_col.addWidget(button)
+-        col.addWidget(more)
+-        col.addStretch(1)
+-        self.refresh()
+-
+-    # ---------------------------------------------------------------- clips
++        buttons.addWidget(load)
++        buttons.addWidget(clear)
++        self.lut_strength = ParamRow("lut_intensity", "LUT strength", 0, 100, 100, ["#555555", "#ffffff"])
++        self.lut_strength.moved.connect(self._moved)
++        self.lut_strength.pressed.connect(self._begin_drag)
++        self.lut_strength.released.connect(self._end_drag)
++        lut.addWidget(self.lut_label)
++        lut.addLayout(buttons)
++        lut.addWidget(self.lut_strength)
++        column.addWidget(box)
++        column.addStretch(1)
++        return page
++
++    def _adjust_page(self):
++        page = QtWidgets.QWidget()
++        column = QtWidgets.QVBoxLayout(page)
++        column.setContentsMargins(0, 4, 0, 0)
++        auto = QtWidgets.QPushButton("Auto adjust")
++        auto.setToolTip("Balance contrast, highlights and shadows in one click")
++        auto.clicked.connect(lambda: self.apply_look("auto"))
++        column.addWidget(auto)
++        self.rows = {}
++        for title, rows in (("Light", LIGHT), ("Color", COLOR), ("Effects", EFFECTS)):
++            box, layout = _group(title)
++            for key, label, low, high, neutral, colors, tip in rows:
++                row = ParamRow(key, label, low, high, neutral, colors, tip)
++                row.moved.connect(self._moved)
++                row.pressed.connect(self._begin_drag)
++                row.released.connect(self._end_drag)
++                layout.addWidget(row)
++                self.rows[key] = row
++            column.addWidget(box)
++        column.addStretch(1)
++        return page
++
++    def _curves_page(self):
++        page = QtWidgets.QWidget()
++        column = QtWidgets.QVBoxLayout(page)
++        column.setContentsMargins(0, 4, 0, 0)
++        chips = QtWidgets.QHBoxLayout()
++        self._curve_chips = {}
++        for key, name, colour in CURVE_KEYS:
++            chip = QtWidgets.QToolButton()
++            chip.setText(name)
++            chip.setCheckable(True)
++            chip.setAutoExclusive(True)
++            chip.setStyleSheet("QToolButton { color: %s; font-weight: bold; padding: 3px 12px; }" % colour)
++            chip.clicked.connect(lambda _=False, k=key: self.curve_editor.set_key(k))
++            chips.addWidget(chip)
++            self._curve_chips[key] = chip
++        self._curve_chips["curve_all"].setChecked(True)
++        column.addLayout(chips)
++        self.curve_editor = CurveEditor()
++        self.curve_editor.began.connect(self._begin_drag)
++        self.curve_editor.changed.connect(self._curve_moved)
++        self.curve_editor.finished.connect(self._end_drag)
++        column.addWidget(self.curve_editor, 1)
++        hint = QtWidgets.QLabel("Click the line to add a point, drag to bend it, right-click a point to remove it.")
++        hint.setWordWrap(True)
++        column.addWidget(hint)
++        reset = QtWidgets.QPushButton("Reset curves")
++        reset.clicked.connect(self.reset_curves)
++        column.addWidget(reset)
++        return page
++
++    def _mask_page(self):
++        page = QtWidgets.QWidget()
++        column = QtWidgets.QVBoxLayout(page)
++        column.setContentsMargins(0, 4, 0, 0)
++        grid = QtWidgets.QGridLayout()
++        self._shape_buttons = {}
++        for number, (shape, name) in enumerate([("none", "None")] + shape_masks.SHAPES):
++            button = QtWidgets.QToolButton()
++            button.setText(name)
++            button.setCheckable(True)
++            button.setAutoExclusive(True)
++            button.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
++            button.setIconSize(QtCore.QSize(44, 30))
++            if shape != "none":
++                icon = shape_masks.mask_image(dict(shape_masks.DEFAULTS, shape=shape, feather=0, width=70, height=70), 44, 30)
++                button.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(icon)))
++            button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
++            button.clicked.connect(lambda _=False, s=shape: self.choose_shape(s))
++            grid.addWidget(button, number // 4, number % 4)
++            self._shape_buttons[shape] = button
++        self._shape_buttons["none"].setChecked(True)
++        column.addLayout(grid)
++        self.mask_mode = QtWidgets.QComboBox()
++        self.mask_mode.addItem("Adjustments only inside the shape", "adjust")
++        self.mask_mode.addItem("Show the clip only inside the shape", "cutout")
++        self.mask_mode.currentIndexChanged.connect(lambda _i: self._mask_changed())
++        column.addWidget(self.mask_mode)
++        self.mask_rows = {}
++        for key, label, low, high, neutral, tip in (
++                ("feather", "Feather", 0, 100, shape_masks.DEFAULTS["feather"], "Soft edge"),
++                ("width", "Width", 10, 200, 60, "Width of the shape"),
++                ("height", "Height", 10, 200, 60, "Height of the shape"),
++                ("rotation", "Rotation", -180, 180, 0, "Turn the shape"),
++                ("x", "Position X", -100, 100, 0, "Move left and right"),
++                ("y", "Position Y", -100, 100, 0, "Move up and down"),
++                ("corner", "Corner", 0, 100, 0, "Round the corners (rectangle)")):
++            row = ParamRow("mask:" + key, label, low, high, neutral, ["#3a3d46", "#aab3c5"], tip)
++            row.moved.connect(self._moved)
++            row.pressed.connect(self._begin_drag)
++            row.released.connect(self._end_drag)
++            column.addWidget(row)
++            self.mask_rows[key] = row
++        self.mask_invert = QtWidgets.QCheckBox("Invert (use the outside)")
++        self.mask_invert.toggled.connect(lambda _on: self._mask_changed())
++        self.mask_preview = QtWidgets.QCheckBox("Show the mask on the video")
++        self.mask_preview.setToolTip("Displays the mask in black and white while you place it")
++        self.mask_preview.toggled.connect(lambda _on: self._mask_changed())
++        column.addWidget(self.mask_invert)
++        column.addWidget(self.mask_preview)
++        self.mask_note = QtWidgets.QLabel("Pick a shape, then use Adjust, Filters or Curves: they only change the area inside it.")
++        self.mask_note.setWordWrap(True)
++        column.addWidget(self.mask_note)
++        column.addStretch(1)
++        return page
++
++    # ---------------------------------------------------------------- clips and selection
+     def targets(self):
+         timeline = getattr(self.window, "timeline", None)    # the tab is built before the timeline is
+         found = []
+@@ -158,13 +666,6 @@ class ColorPanel(QtWidgets.QWidget):
+                 found.append(clip)
+         return found
+ 
+-    @staticmethod
+-    def grade_of(clip):
+-        for effect_json in clip.data.get("effects") or []:
+-            if is_color_grade_effect(effect_json):
+-                return effect_json
+-        return None
+-
+     def showEvent(self, event):
+         super().showEvent(event)
+         self.refresh()
+@@ -179,59 +680,103 @@ class ColorPanel(QtWidgets.QWidget):
+         if key != self._key and self._originals is None:
+             self.refresh()
+ 
++    def _create(self, class_name):
++        return self.window.timeline._create_effect_json(class_name)
++
+     def refresh(self):
+-        """Fill the sliders from the selected clip's grade (or neutral values when it has none)."""
++        """Fill every control from the first selected clip."""
+         clips = self.targets()
+         self._key = tuple(c.id for c in clips)
+-        grade = self.grade_of(clips[0]) if clips else None
+-        self._filling = True
+-        try:
+-            for key, _label, _low, _high, neutral, _tip in SLIDERS:
+-                self._show(key, effect_value(grade, key, neutral))
+-            self.lut_strength.setValue(int(round(effect_value(grade, "lut_intensity", 1.0) * SCALE)))
+-            lut = (grade or {}).get("lut_path") or ""
+-            self.lut_label.setText(lut.replace("\\", "/").split("/")[-1] if lut else "None")
+-            self.lut_label.setToolTip(lut)
+-        finally:
+-            self._filling = False
++        data = clips[0].data if clips else {}
++        for key, row in self.rows.items():
++            row.show_value(read_ui(data, key))
++        self.strength.show_value(read_ui(data, "strength"))
++        grade = find_effect(data, COLOR_GRADE_CLASS_NAME)
++        self.lut_strength.show_value(effect_value(grade, "lut_intensity", 1.0) * 100.0)
++        lut = (grade or {}).get("lut_path") or ""
++        self.lut_label.setText(lut.replace("\\", "/").split("/")[-1] if lut else "None")
++        self.lut_label.setToolTip(lut)
++        look = (grade or {}).get("ui-look") or "none"
++        self._look_buttons.get(look, self._look_buttons["none"]).setChecked(True)
++        self._fill_curves(grade)
++        self._fill_mask(data.get("color_mask"))
+         if not clips:
+-            self.header.setText("Select a video clip or picture on the timeline to grade it.")
++            self.header.setText("Select a video clip or picture on the timeline to color it.")
+         elif len(clips) == 1:
+-            self.header.setText("Grading: %s" % (clips[0].data.get("title") or "clip"))
++            self.header.setText("Coloring: %s" % (clips[0].data.get("title") or "clip"))
+         else:
+-            self.header.setText("Grading %d clips together (showing the first one's values)." % len(clips))
+-        for widget in list(self.sliders.values()) + [self.lut_strength]:
+-            widget.setEnabled(bool(clips))
+-
+-    def _show(self, key, value):
+-        slider = self.sliders[key]
+-        slider.setValue(int(round(value * SCALE)))
+-        self.labels[key].setText("%+.2f" % value if key not in ("saturation", "mix") else "%.2f" % value)
+-
+-    def _set_slider(self, key, value):
+-        self.sliders[key].setValue(int(round(value * SCALE)))    # a change made without dragging records itself
+-
+-    # ---------------------------------------------------------------- changing the grade
++            self.header.setText("Coloring %d clips together (showing the first one's values)." % len(clips))
++        self.tabs.setEnabled(bool(clips))
++        self._load_base_image(clips[0] if clips else None)
++        if self.tabs.currentIndex() == 0:
++            self._draw_look_cards()
++
++    def _tab_changed(self):
++        if self.tabs.currentIndex() == 0:
++            self._draw_look_cards()
++
++    # ---------------------------------------------------------------- filter cards drawn on the footage
++    def _load_base_image(self, clip):
++        self._base_image = None
++        self._base_key = None
++        if clip is not None:
++            try:
++                from classes.thumbnail import GetThumbPath
++                path = GetThumbPath(clip.data.get("file_id"), 1)
++                image = QtGui.QImage(path) if path else QtGui.QImage()
++                if not image.isNull():
++                    self._base_image = image.scaled(72, 40, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation).copy(0, 0, 72, 40)
++                    self._base_key = clip.data.get("file_id")
++            except Exception:    # pylint: disable=broad-except
++                self._base_image = None
++        if self._base_image is None:
++            image = QtGui.QImage(88, 50, QtGui.QImage.Format_RGB32)
++            painter = QtGui.QPainter(image)
++            sky = QtGui.QLinearGradient(0, 0, 0, 50)
++            sky.setColorAt(0, QtGui.QColor("#5b8fd6"))
++            sky.setColorAt(0.6, QtGui.QColor("#cfe0f0"))
++            painter.fillRect(image.rect(), sky)
++            painter.setBrush(QtGui.QColor("#4f8a3c"))
++            painter.setPen(Qt.NoPen)
++            painter.drawEllipse(-20, 30, 110, 60)
++            painter.setBrush(QtGui.QColor("#d9a47a"))
++            painter.drawEllipse(60, 12, 18, 18)
++            painter.end()
++            self._base_image = image.scaled(72, 40, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
++
++    def _draw_look_cards(self):
++        """Draw the filter cards one at a time, so the panel stays responsive while it works."""
++        if self._base_image is None:
++            return
++        key = (self._base_key, self._base_image.cacheKey())
++        if getattr(self, "_cards_drawn", None) == key:
++            return
++        self._cards_drawn = key
++        base = self._base_image
++        queue = list(self._look_buttons.items())
++
++        def step():
++            if getattr(self, "_cards_drawn", None) != key or not queue:
++                return
++            look, button = queue.pop(0)
++            image = base if look == "none" else color_looks.preview(base, look)
++            button.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(image)))
++            QtCore.QTimer.singleShot(0, step)
++        step()
++
++    # ---------------------------------------------------------------- changing clips
+     def _begin_drag(self):
+         self._originals = {c.id: json.loads(json.dumps(c.data)) for c in self.targets()}
+ 
+-    def _moved(self, key, raw):
+-        value = raw / float(SCALE)
+-        if key in self.labels:
+-            self.labels[key].setText("%+.2f" % value if key not in ("saturation", "mix") else "%.2f" % value)
+-        if self._filling:
+-            return
++    def _moved(self, key, value):
+         self._pending[key] = value
+         if self._originals is not None:        # being dragged: show it live, one undo step when let go
+             if not self._flush.isActive():
+                 self._flush.start()
+-        else:                                  # a click, key press or wheel step: one step right away
++        else:                                  # a click, key press or typed value: one step right away
+             self._begin_drag()
+             self._commit()
+ 
+-    def _flush_live(self):
+-        self._write(self._pending, record=False)
+-
+     def _end_drag(self):
+         if self._originals is None:
+             self._begin_drag()
+@@ -241,27 +786,30 @@ class ColorPanel(QtWidgets.QWidget):
+     def _commit(self):
+         values, self._pending = dict(self._pending), {}
+         originals, self._originals = self._originals or {}, None
+-        if not values:
+-            return
+-        self._write(values, record=True, originals=originals)
++        if values:
++            self._write(values, record=True, originals=originals)
+ 
+-    def _write(self, values, record, originals=None, lut=None):
+-        timeline = self.window.timeline
++    def _write(self, values, record, originals=None):
++        """Apply slider values (adjustments, filter intensity, LUT strength, mask settings) to the selected clips."""
++        mask_values = {k[5:]: v for k, v in values.items() if k.startswith("mask:")}
+         for clip in self.targets():
+-            if lut is not None and not originals:
+-                originals = {c.id: json.loads(json.dumps(c.data)) for c in self.targets()}
+             before = (originals or {}).get(clip.id) or json.loads(json.dumps(clip.data))
+-            effect_json, _created = timeline._ensure_color_grade_effect(clip)
+-            if effect_json is None:
+-                continue
+-            for key, value in (values or {}).items():
+-                set_effect_property_value(effect_json, key, value)
+-            if lut is not None:
+-                effect_json["lut_path"] = lut
+-            self._update(clip, record, before)
++            for key, value in values.items():
++                if key.startswith("mask:"):
++                    continue
++                if key == "lut_intensity":
++                    grade = find_effect(clip.data, COLOR_GRADE_CLASS_NAME) or add_effect(clip.data, COLOR_GRADE_CLASS_NAME, self._create)
++                    set_effect_property_value(grade, "lut_intensity", value / 100.0)
++                else:
++                    write_ui(clip.data, key, value, self._create)
++            if mask_values:
++                params = dict(clip.data.get("color_mask") or self._mask_params())
++                params.update({k: int(v) for k, v in mask_values.items()})
++                set_mask(clip.data, params, self._create, self.mask_preview.isChecked())
++            self._send(clip, record, before)
+ 
+     @staticmethod
+-    def _update(clip, record, before):
++    def _send(clip, record, before):
+         """Send the clip's changed data to the project. Live changes while dragging are not recorded; the one that
+         ends the drag is, as a single undo step that goes back to `before`."""
+         updates = get_app().updates
+@@ -275,10 +823,30 @@ class ColorPanel(QtWidgets.QWidget):
+             updates.redoHistory.clear()
+             updates.apply_last_action_to_history(before)
+ 
+-    def apply_look(self, preset):
+-        ids = [c.id for c in self.targets()]
+-        if ids:
+-            self.window.timeline.Color_Triggered(preset, ids)
++    def _edit(self, change):
++        """Run change(clip.data) on every selected clip as one undo step each."""
++        for clip in self.targets():
++            before = json.loads(json.dumps(clip.data))
++            change(clip.data)
++            self._send(clip, True, before)
++
++    # ---------------------------------------------------------------- filters
++    def apply_look(self, look):
++        def change(data):
++            existing = find_effect(data, COLOR_GRADE_CLASS_NAME)
++            if look == "none":
++                if existing is not None:
++                    data["effects"] = [e for e in data["effects"] if e is not existing]
++                return
++            base = existing or self._create(COLOR_GRADE_CLASS_NAME)
++            built = color_looks.build(base, look)
++            built["ui-look"] = look
++            if existing is not None:
++                data["effects"][data["effects"].index(existing)] = built
++            else:
++                data.setdefault("effects", []).append(built)
++            attach_mask(data, built)
++        self._edit(change)
+         self.refresh()
+ 
+     def load_lut(self):
+@@ -288,28 +856,108 @@ class ColorPanel(QtWidgets.QWidget):
+             self.set_lut(path)
+ 
+     def set_lut(self, path):
+-        if not self.targets():
++        def change(data):
++            grade = find_effect(data, COLOR_GRADE_CLASS_NAME) or add_effect(data, COLOR_GRADE_CLASS_NAME, self._create)
++            grade["lut_path"] = path
++        self._edit(change)
++        self.refresh()
++
++    # ---------------------------------------------------------------- curves
++    def _fill_curves(self, grade):
++        curves = {}
++        for key, _name, _colour in CURVE_KEYS:
++            nodes = ((grade or {}).get(key) or {}).get("nodes") or []
++            curves[key] = [(effect_value(n, "x", 0.0), effect_value(n, "y", 0.0)) for n in nodes] or None
++        self.curve_editor.set_curves(curves)
++
++    def _curve_moved(self, key, points):
++        for clip in self.targets():
++            grade = find_effect(clip.data, COLOR_GRADE_CLASS_NAME) or add_effect(clip.data, COLOR_GRADE_CLASS_NAME, self._create)
++            _set_curve(grade, key, [{"x": x, "y": y} for x, y in points])
++            self._pending["curve"] = 1
++            self._send(clip, False, None)
++
++    def reset_curves(self):
++        def change(data):
++            grade = find_effect(data, COLOR_GRADE_CLASS_NAME)
++            if grade is not None:
++                for key, _n, _c in CURVE_KEYS:
++                    grade[key] = default_curve_data()
++        self._edit(change)
++        self.refresh()
++
++    # ---------------------------------------------------------------- masks
++    def _mask_params(self):
++        params = {key: row.slider.value() for key, row in self.mask_rows.items()}
++        params["shape"] = next((s for s, b in self._shape_buttons.items() if b.isChecked()), "none")
++        params["invert"] = self.mask_invert.isChecked()
++        params["mode"] = self.mask_mode.currentData()
++        return params
++
++    def _fill_mask(self, params):
++        params = params or {}
++        self._filling_mask = True
++        try:
++            self._shape_buttons.get(params.get("shape", "none"), self._shape_buttons["none"]).setChecked(True)
++            for key, row in self.mask_rows.items():
++                row.show_value(params.get(key, shape_masks.DEFAULTS[key]))
++            self.mask_invert.setChecked(bool(params.get("invert")))
++            self.mask_mode.setCurrentIndex(max(0, self.mask_mode.findData(params.get("mode", "adjust"))))
++        finally:
++            self._filling_mask = False
++
++    def choose_shape(self, shape):
++        self._shape_buttons[shape].setChecked(True)
++        self._mask_changed()
++
++    def _mask_changed(self):
++        if getattr(self, "_filling_mask", False):
+             return
+-        self._write({}, record=True, lut=path)
++        params = self._mask_params()
++
++        def change(data):
++            set_mask(data, None if params["shape"] == "none" else params, self._create, self.mask_preview.isChecked())
++            for effect_json in data.get("effects") or []:
++                if isinstance(effect_json, dict) and effect_json.get("class_name") in MASKED_EFFECTS and params["shape"] != "none":
++                    attach_mask(data, effect_json)
++        self._edit(change)
++
++    # ---------------------------------------------------------------- whole clips
++    def reset_all(self):
++        def change(data):
++            data["effects"] = [e for e in data.get("effects") or [] if not (
++                isinstance(e, dict) and (e.get("class_name") in MASKED_EFFECTS or e.get("ui-menu") in ("color-mask", "mask-preview")))]
++            data["color_mask"] = {}
++        self._edit(change)
+         self.refresh()
+ 
+     def copy_to_all(self):
+         clips = self.targets()
+-        grade = self.grade_of(clips[0]) if clips else None
+-        if grade is None:
+-            self.header.setText("The selected clip has no grade yet. Pick a look or move a slider first.")
++        if not clips:
++            return
++        source = clips[0].data
++        keep = [e for e in source.get("effects") or [] if isinstance(e, dict) and (
++            e.get("class_name") in MASKED_EFFECTS or e.get("ui-menu") in ("color-mask", "mask-preview"))]
++        if not keep and not source.get("color_mask"):
++            self.header.setText("The selected clip has no color changes yet.")
+             return
+         timeline = self.window.timeline
+         for clip in Clip.filter():
+             if clip.id == clips[0].id or not timeline._clip_has_visual(clip):
+                 continue
+             before = json.loads(json.dumps(clip.data))
+-            copy = json.loads(json.dumps(grade))
+-            copy["id"] = get_app().project.generate_id()
+-            effects = [e for e in clip.data.get("effects") or [] if not is_color_grade_effect(e)]
+-            effects.append(copy)
++            effects = [e for e in clip.data.get("effects") or [] if not (isinstance(e, dict) and (
++                e.get("class_name") in MASKED_EFFECTS or e.get("ui-menu") in ("color-mask", "mask-preview")))]
++            for effect_json in keep:
++                copy = json.loads(json.dumps(effect_json))
++                copy["id"] = get_app().project.generate_id()
++                effects.append(copy)
+             clip.data["effects"] = effects
+-            self._update(clip, True, before)
++            if source.get("color_mask"):
++                clip.data["color_mask"] = dict(source["color_mask"])
++            else:
++                clip.data["color_mask"] = {}
++            self._send(clip, True, before)
+ 
+     def open_advanced(self):
+         ids = [c.id for c in self.targets()]
+-- 
+2.36.0.windows.1
+

@@ -1,0 +1,1440 @@
+From 2cbc1873cdfce25e33271fd68cf7060e229ab760 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Mon, 2 Nov 2026 10:53:24 +0000
+Subject: [PATCH 19/35] Worker processes for thumbnails, waveforms, folder
+ scanning, proxies, project saving and recovery, captions and the MCP server
+ front
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/classes/audio_tools.py        |  15 +-
+ src/classes/mcp/manager.py        |  13 +-
+ src/classes/mcp/server.py         | 173 ++++++++------
+ src/classes/project_data.py       |  17 +-
+ src/classes/proxy_service.py      |  40 ++++
+ src/classes/thumbnail.py          |  12 +
+ src/classes/waveform.py           |  36 ++-
+ src/classes/worker_process.py     | 364 ++++++++++++++++++++++++++++++
+ src/classes/workers/__init__.py   |   1 +
+ src/classes/workers/captions.py   |  15 ++
+ src/classes/workers/mcp.py        |  80 +++++++
+ src/classes/workers/media.py      |  99 ++++++++
+ src/classes/workers/project.py    |  69 ++++++
+ src/classes/workers/proxy.py      | 106 +++++++++
+ src/launch.py                     |   8 +
+ src/windows/main_window.py        |  35 ++-
+ src/windows/models/files_model.py |  41 ++++
+ 17 files changed, 1033 insertions(+), 91 deletions(-)
+ create mode 100644 src/classes/worker_process.py
+ create mode 100644 src/classes/workers/__init__.py
+ create mode 100644 src/classes/workers/captions.py
+ create mode 100644 src/classes/workers/mcp.py
+ create mode 100644 src/classes/workers/media.py
+ create mode 100644 src/classes/workers/project.py
+ create mode 100644 src/classes/workers/proxy.py
+
+diff --git a/src/classes/audio_tools.py b/src/classes/audio_tools.py
+index 202c948..eef7176 100644
+--- a/src/classes/audio_tools.py
++++ b/src/classes/audio_tools.py
+@@ -168,7 +168,20 @@ def parse_srt(text):
+ 
+ def transcribe(source, model="ggml-base.bin", language="auto", start=0.0, length=0.0):
+     """[(start, end, text)] spoken in a time range of `source` (times from the start of the range), by the
+-    whisper filter of ffmpeg. Returns None when ffmpeg or the speech model is missing."""
++    whisper filter of ffmpeg. Returns None when ffmpeg or the speech model is missing.
++    Runs in the captions worker process; in this process only if that cannot be started."""
++    from classes.worker_process import WorkerError, get_worker
++    try:
++        return get_worker("captions").call("transcribe", source, model, language, start, length, timeout=3700)
++    except WorkerError as ex:
++        if not ex.unavailable:
++            raise
++        log.warning("Captions worker unavailable (%s); transcribing in the editor process", ex)
++    return transcribe_here(source, model, language, start, length)
++
++
++def transcribe_here(source, model="ggml-base.bin", language="auto", start=0.0, length=0.0):
++    """transcribe(), in the calling process."""
+     ffmpeg = find_ffmpeg()
+     model_path = os.path.join(MODEL_FOLDER, model)
+     if not ffmpeg or not os.path.isfile(model_path):
+diff --git a/src/classes/mcp/manager.py b/src/classes/mcp/manager.py
+index bacf63b..e5d8384 100644
+--- a/src/classes/mcp/manager.py
++++ b/src/classes/mcp/manager.py
+@@ -17,7 +17,7 @@ from qt_api import QtCore, QtWidgets, QObject, pyqtSignal, pyqtSlot
+ from classes import info
+ from classes.logger import log
+ from classes.mcp import permissions
+-from classes.mcp.server import McpServer
++from classes.mcp.server import McpServer, RemoteMcpServer
+ from classes.mcp.tools import Context, Deferred, Image, ToolError, build_tools
+ 
+ WAIT_SECONDS = 3600    # longest a tool call may take (speech to text can be slow)
+@@ -199,7 +199,7 @@ class McpManager(QObject):
+         self.audit = permissions.AuditLog(os.path.join(os.path.dirname(path), "mcp_audit.log"))
+         self.bridge = Bridge()
+         self.gateway = Gateway(get_app(), self.store, self.audit, self.bridge)
+-        self.server = McpServer(self.gateway)
++        self.server = RemoteMcpServer(self.gateway)
+         self.error = ""
+         self.apply()
+ 
+@@ -208,7 +208,14 @@ class McpManager(QObject):
+         self.error = ""
+         try:
+             if self.store.data["enabled"] and not self.server.running:
+-                self.server.start(self.store.data["port"])
++                try:
++                    self.server.start(self.store.data["port"])
++                except OSError as ex:
++                    if isinstance(self.server, McpServer):
++                        raise
++                    log.warning("MCP worker process unavailable (%s); serving from the editor process", ex)
++                    self.server = McpServer(self.gateway)
++                    self.server.start(self.store.data["port"])
+             elif not self.store.data["enabled"] and self.server.running:
+                 self.server.stop()
+         except OSError as ex:
+diff --git a/src/classes/mcp/server.py b/src/classes/mcp/server.py
+index 5c6f9ae..1f24bf2 100644
+--- a/src/classes/mcp/server.py
++++ b/src/classes/mcp/server.py
+@@ -23,6 +23,67 @@ INSTRUCTIONS = (
+     "level the user gave this agent; tools you may not use are not listed. Some actions ask the user first.")
+ 
+ 
++def origin_ok(origin):
++    if not origin:
++        return True
++    return (urlparse(origin).hostname or "") in ("localhost", "127.0.0.1", "::1")
++
++
++def respond(gateway, path, headers, body):
++    """The MCP request logic, independent of where the HTTP server runs. `headers` is a dict (any case).
++    Returns (status, payload or None, extra headers)."""
++    headers = {k.lower(): v for k, v in headers.items()}
++    if urlparse(path).path.rstrip("/") not in ("/mcp", ""):
++        return 404, {"error": "Use /mcp"}, {}
++    if not origin_ok(headers.get("origin")):
++        return 403, {"error": "Origin not allowed"}, {}
++    auth = headers.get("authorization", "")
++    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
++    agent = gateway.store.authenticate(token)
++    if agent is None:
++        gateway.audit.add(None, "(connect)", "rejected: missing or unknown token", "denied")
++        return 401, {"error": "Invalid or missing token"}, {"WWW-Authenticate": 'Bearer realm="openshot-mcp"'}
++    if gateway.store.data.get("paused"):
++        return 503, {"jsonrpc": "2.0", "id": None,
++                     "error": {"code": -32000, "message": "The user has paused all agent access in the editor."}}, {}
++    try:
++        message = json.loads(body.decode("utf-8"))
++    except (ValueError, UnicodeDecodeError):
++        return 400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, {}
++    if isinstance(message, list):
++        replies = [r for r in (handle_message(gateway, agent, m) for m in message) if r is not None]
++        return (200, replies, {}) if replies else (202, None, {})
++    reply = handle_message(gateway, agent, message)
++    return (202, None, {}) if reply is None else (200, reply, {})
++
++
++def handle_message(gateway, agent, message):
++    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
++        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
++    method, ident, params = message.get("method"), message.get("id"), message.get("params") or {}
++    if ident is None:    # a notification: no reply
++        return None
++    try:
++        if method == "initialize":
++            wanted = params.get("protocolVersion")
++            result = {"protocolVersion": wanted if wanted in SUPPORTED else SUPPORTED[1],
++                      "capabilities": {"tools": {"listChanged": False}},
++                      "serverInfo": {"name": "openshot-editor", "version": "1.0"},
++                      "instructions": INSTRUCTIONS}
++        elif method == "ping":
++            result = {}
++        elif method == "tools/list":
++            result = {"tools": gateway.list_tools(agent)}
++        elif method == "tools/call":
++            result = gateway.call_tool(agent, params.get("name"), params.get("arguments") or {})
++        else:
++            return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "Method not found: %s" % method}}
++        return {"jsonrpc": "2.0", "id": ident, "result": result}
++    except Exception as ex:    # pylint: disable=broad-except
++        log.warning("mcp request failed", exc_info=True)
++        return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32603, "message": str(ex)}}
++
++
+ class _Handler(BaseHTTPRequestHandler):
+     gateway = None
+     protocol_version = "HTTP/1.1"
+@@ -41,13 +102,6 @@ class _Handler(BaseHTTPRequestHandler):
+         if body:
+             self.wfile.write(body)
+ 
+-    def _origin_ok(self):
+-        origin = self.headers.get("Origin")
+-        if not origin:
+-            return True
+-        host = urlparse(origin).hostname or ""
+-        return host in ("localhost", "127.0.0.1", "::1")
+-
+     def do_GET(self):
+         self._send(405, {"error": "This server speaks MCP over POST only."}, {"Allow": "POST"})
+ 
+@@ -62,66 +116,53 @@ class _Handler(BaseHTTPRequestHandler):
+             self._send(413, {"error": "Request too large"}, {"Connection": "close"})
+             return
+         body = self.rfile.read(length) if length else b""
+-        if urlparse(self.path).path.rstrip("/") not in ("/mcp", ""):
+-            self._send(404, {"error": "Use /mcp"})
+-            return
+-        if not self._origin_ok():
+-            self._send(403, {"error": "Origin not allowed"})
+-            return
+-        auth = self.headers.get("Authorization", "")
+-        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+-        agent = self.gateway.store.authenticate(token)
+-        if agent is None:
+-            self.gateway.audit.add(None, "(connect)", "rejected: missing or unknown token", "denied")
+-            self._send(401, {"error": "Invalid or missing token"}, {"WWW-Authenticate": 'Bearer realm="openshot-mcp"'})
+-            return
+-        if self.gateway.store.data.get("paused"):
+-            self._send(503, {"jsonrpc": "2.0", "id": None,
+-                             "error": {"code": -32000, "message": "The user has paused all agent access in the editor."}})
+-            return
+-        try:
+-            message = json.loads(body.decode("utf-8"))
+-        except (ValueError, UnicodeDecodeError):
+-            self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+-            return
+-        if isinstance(message, list):
+-            replies = [r for r in (self._handle(agent, m) for m in message) if r is not None]
+-            if replies:
+-                self._send(200, replies)
+-            else:
+-                self._send(202)
+-            return
+-        reply = self._handle(agent, message)
+-        if reply is None:
+-            self._send(202)
+-        else:
+-            self._send(200, reply)
+-
+-    def _handle(self, agent, message):
+-        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+-            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
+-        method, ident, params = message.get("method"), message.get("id"), message.get("params") or {}
+-        if ident is None:    # a notification: no reply
+-            return None
++        status, payload, extra = respond(self.gateway, self.path, dict(self.headers), body)
++        self._send(status, payload, extra)
++
++
++class RemoteMcpServer:
++    """The same server, but its HTTP side runs in the MCP worker process (accepting connections, reading and
++    parsing requests). Each request is handed to this process, where the Gateway checks permissions and runs the
++    tool on the UI thread, exactly as before."""
++
++    def __init__(self, gateway):
++        from classes.worker_process import get_worker
++        self.gateway = gateway
++        self.worker = get_worker("mcp")
++        self.worker.on_request = self._request
++        self.port = None
++        self.running = False
++        self._job = []
++
++    def _request(self, method, args):
++        if method != "http":
++            raise ValueError("unknown request " + method)
++        path, headers, body = args
++        return respond(self.gateway, path, headers, body)
++
++    def start(self, port):
++        from classes.worker_process import WorkerError
+         try:
+-            if method == "initialize":
+-                wanted = params.get("protocolVersion")
+-                result = {"protocolVersion": wanted if wanted in SUPPORTED else SUPPORTED[1],
+-                          "capabilities": {"tools": {"listChanged": False}},
+-                          "serverInfo": {"name": "openshot-editor", "version": "1.0"},
+-                          "instructions": INSTRUCTIONS}
+-            elif method == "ping":
+-                result = {}
+-            elif method == "tools/list":
+-                result = {"tools": self.gateway.list_tools(agent)}
+-            elif method == "tools/call":
+-                result = self.gateway.call_tool(agent, params.get("name"), params.get("arguments") or {})
+-            else:
+-                return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "Method not found: %s" % method}}
+-            return {"jsonrpc": "2.0", "id": ident, "result": result}
+-        except Exception as ex:    # pylint: disable=broad-except
+-            log.warning("mcp request failed", exc_info=True)
+-            return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32603, "message": str(ex)}}
++            self.port = self.worker.call("serve", int(port), timeout=30)
++        except WorkerError as ex:
++            raise OSError(str(ex)) from ex
++        except RuntimeError as ex:
++            raise OSError(str(ex).splitlines()[0]) from ex
++        self.running = True
++        log.info("MCP server (worker process %s) listening on http://127.0.0.1:%s/mcp", self.worker.pid, self.port)
++
++    def stop(self):
++        if self.running:
++            try:
++                self.worker.call("stop", timeout=10)
++            except Exception:    # pylint: disable=broad-except
++                pass
++            self.running, self.port = False, None
++            log.info("MCP server stopped")
++
++    @property
++    def url(self):
++        return "http://127.0.0.1:%s/mcp" % self.port if self.port else ""
+ 
+ 
+ class McpServer:
+diff --git a/src/classes/project_data.py b/src/classes/project_data.py
+index bf516e9..ec48a76 100644
+--- a/src/classes/project_data.py
++++ b/src/classes/project_data.py
+@@ -1098,7 +1098,7 @@ class ProjectDataStore(JsonDataStore, UpdateInterface):
+         save_data = self._data
+         if backup_only:
+             save_data = dict(self._data, runtime_assets_path=os.path.dirname(info.TITLE_PATH))
+-        self.write_to_file(
++        self._write_project(
+             file_path,
+             save_data,
+             path_mode="ignore" if backup_only else "relative",
+@@ -1121,6 +1121,21 @@ class ProjectDataStore(JsonDataStore, UpdateInterface):
+             self.add_to_recent_files(file_path)
+             self.has_unsaved_changes = False
+ 
++    def _write_project(self, file_path, data, path_mode, previous_path):
++        """Write the project file in the project worker process (JSON, relative paths, safe replace). In this
++        process only when that worker cannot be started or the target is not a normal file path."""
++        from qt_api import is_content_uri
++        if not is_content_uri(file_path):
++            from classes.worker_process import WorkerError, get_worker
++            try:
++                get_worker("project").call("write_project", file_path, data, path_mode, previous_path, timeout=600)
++                return
++            except WorkerError as ex:
++                if not ex.unavailable:
++                    raise
++                log.warning("Project worker unavailable (%s); writing in the editor process", ex)
++        self.write_to_file(file_path, data, path_mode=path_mode, previous_path=previous_path)
++
+     @staticmethod
+     def _paths_match(path_a, path_b):
+         """Return True when both paths resolve to the same local filesystem path."""
+diff --git a/src/classes/proxy_service.py b/src/classes/proxy_service.py
+index 98e36b4..2dac81f 100644
+--- a/src/classes/proxy_service.py
++++ b/src/classes/proxy_service.py
+@@ -722,6 +722,9 @@ class ProxyService(QObject):
+          try:
+              self._raise_if_canceled(file_id)
+              max_width, max_height = self._max_optimize_bounds()
++             remote = self._build_proxy_in_worker(file_id, file_data, source_path, output_path, max_width, max_height)
++             if remote is not None:
++                 return remote
+              fast = self._build_proxy_with_ffmpeg(file_id, file_data, source_path, output_path, max_width, max_height)
+              if fast is not None:
+                  return fast
+@@ -817,6 +820,43 @@ class ProxyService(QObject):
+ 
+          return result
+ 
++     def _build_proxy_in_worker(self, file_id, file_data, source_path, output_path, max_width, max_height):
++         """Make the proxy in the proxy worker process. None when that process cannot be used."""
++         from classes.worker_process import WorkerError, get_worker
++         try:
++             width, height = int(file_data.get("width", 0) or 0), int(file_data.get("height", 0) or 0)
++             target = self._scaled_dimensions(width, height, max_width, max_height) if width > 0 and height > 0 else (0, 0)
++         except Exception:
++             target = (0, 0)
++         done, box, ids = threading.Event(), {}, []
++         worker = get_worker("proxy")
++         try:
++             worker.submit("proxy_build", source_path, output_path, target[0], target[1], max_width, max_height,
++                           on_done=lambda result, error: (box.update(result=result, error=error), done.set()),
++                           progress=lambda percent: self._update_progress(file_id, int(percent)), job_ids=ids)
++         except Exception:
++             return None
++         while not done.wait(0.25):
++             try:
++                 self._raise_if_canceled(file_id)
++             except _ProxyJobCanceled:
++                 for job_id in ids:
++                     worker.cancel(job_id)
++                 done.wait(30)
++                 raise
++         error = box.get("error")
++         if isinstance(error, WorkerError) and error.unavailable:
++             log.warning("Proxy worker unavailable (%s); converting in the editor process", error)
++             return None
++         if error is not None:
++             if "canceled" in str(error):
++                 raise _ProxyJobCanceled()
++             raise RuntimeError(str(error).split(chr(10))[0])
++         self._raise_if_canceled(file_id)
++         result = box["result"]
++         result["id"] = str(file_id or "")
++         return result
++
+      def _build_proxy_with_ffmpeg(self, file_id, file_data, source_path, output_path, max_width, max_height):
+          """Convert the file in parallel pieces with ffmpeg; None when that is not possible (use libopenshot)."""
+          from classes import fast_proxy
+diff --git a/src/classes/thumbnail.py b/src/classes/thumbnail.py
+index 5d2fe60..c908178 100644
+--- a/src/classes/thumbnail.py
++++ b/src/classes/thumbnail.py
+@@ -265,6 +265,18 @@ def GenerateThumbnail(file_path, thumb_path, thumbnail_frame, width, height, mas
+     if not os.path.exists(parent_path):
+         os.mkdir(parent_path)
+ 
++    # The media worker process decodes the frame and writes the picture; this process only waits (on a server thread)
++    from classes.worker_process import WorkerError, get_worker
++    try:
++        return get_worker("media").call(
++            "thumbnail", file_path, thumb_path, thumbnail_frame, width, height, mask, overlay, scale,
++            THUMBNAIL_DECODE_SCALE, proxy_source, os.path.join(info.IMAGES_PATH, "NotFound.svg"), timeout=120)
++    except WorkerError as ex:
++        if not ex.unavailable:
++            log.warning("Thumbnail worker failed: %s", ex)
++        else:
++            log.warning("Media worker unavailable (%s); making the thumbnail in the editor process", ex)
++
+     thumb_width = round(width * scale)
+     thumb_height = round(height * scale)
+     decode_width = max(thumb_width, round(thumb_width * THUMBNAIL_DECODE_SCALE))
+diff --git a/src/classes/waveform.py b/src/classes/waveform.py
+index c5a69a8..3f50922 100644
+--- a/src/classes/waveform.py
++++ b/src/classes/waveform.py
+@@ -195,24 +195,36 @@ def get_waveform_thread(file_id, clip_list, transaction_id):
+             )
+ 
+         # Open file and access audio data (if audio data is found, otherwise return)
+-        temp_clip = openshot.Clip(file_data["path"])
+-        if temp_clip.Reader().info.has_audio == False:
+-            log.info(f"file: {file_data['path']} has no audio_data. Skipping")
+-            return
++        # (the media worker process opens the file; only the fallback below opens it here)
+ 
+         # Show waiting cursor on the GUI thread
+         get_app().window.WaitCursorSignal.emit(True)
+         try:
+             # Extract peak and RMS waveform envelopes for all channels.
+-            waveformer = openshot.AudioWaveformer(temp_clip.Reader())
+             sample_rate = configured_waveform_sample_rate()
+-            file_audio_data = waveformer.ExtractSamples(channel, sample_rate, False)
+-            samples_vectors = file_audio_data.vectors()
+-            max_samples_vector = samples_vectors[0]  # max sample value dataset
+-            rms_samples_vector = samples_vectors[1]  # average RMS sample value dataset
+-
+-            # Clear data
+-            file_audio_data.clear()
++            try:
++                # The media worker process decodes the audio; this thread just waits for the envelopes
++                from classes.worker_process import WorkerError, get_worker
++                extracted = get_worker("media").call("waveform", file_data["path"], channel, sample_rate, timeout=3600)
++                if extracted is None:
++                    return
++                max_samples_vector, rms_samples_vector = extracted
++            except WorkerError as ex:
++                if not ex.unavailable:
++                    raise
++                log.warning("Media worker unavailable (%s); reading the audio in the editor process", ex)
++                temp_clip = openshot.Clip(file_data["path"])
++                if temp_clip.Reader().info.has_audio == False:
++                    log.info(f"file: {file_data['path']} has no audio_data. Skipping")
++                    return
++                waveformer = openshot.AudioWaveformer(temp_clip.Reader())
++                file_audio_data = waveformer.ExtractSamples(channel, sample_rate, False)
++                samples_vectors = file_audio_data.vectors()
++                max_samples_vector = samples_vectors[0]  # max sample value dataset
++                rms_samples_vector = samples_vectors[1]  # average RMS sample value dataset
++
++                # Clear data
++                file_audio_data.clear()
+ 
+             # Update file with audio data (only if all channels requested)
+             if channel == -1:
+diff --git a/src/classes/worker_process.py b/src/classes/worker_process.py
+new file mode 100644
+index 0000000..febe0bf
+--- /dev/null
++++ b/src/classes/worker_process.py
+@@ -0,0 +1,364 @@
++"""
++ @file
++ @brief Worker processes: heavy jobs run in their own process, so the editor stays responsive
++
++ The editor starts a worker on first use with
++     <python or exe> [launch.py] --worker <name> <host> <port>
++ and the worker connects back over a local, authenticated multiprocessing connection. A worker is a module in
++ classes/workers/ with a HANDLERS dict {method name: function(job, *args, **kwargs)}. Every call runs on its own
++ thread inside the worker (up to THREADS at once), so a worker can use as many cores as it needs, and several calls
++ can be in flight together.
++
++ Editor side:
++     worker = get_worker("media")
++     result = worker.call("thumbnail", path, ...)               # waits; use from background threads
++     worker.submit("waveform", path, on_done=callback)           # returns at once; callback(result, error) on a thread
++     worker.cancel(job_id)
++ A job's handler gets `job`: job.progress(data) sends progress to the editor, job.cancelled is set by cancel().
++ If a worker dies the calls waiting on it fail with WorkerError and the next call starts a fresh one. Callers fall
++ back to doing the work themselves when a worker cannot be started (see WorkerError.unavailable).
++
++ This module must not import Qt, so workers start fast.
++"""
++
++import importlib
++import itertools
++import os
++import subprocess
++import sys
++import threading
++import traceback
++from concurrent.futures import ThreadPoolExecutor
++from multiprocessing.connection import Client, Listener
++
++KEY_ENV = "OPENSHOT_WORKER_KEY"
++THREADS = max(4, (os.cpu_count() or 2) * 2)
++START_TIMEOUT = 25
++
++
++class WorkerError(Exception):
++    def __init__(self, message, unavailable=False):
++        super().__init__(message)
++        self.unavailable = unavailable      # True: the worker could not be started or died; do the work in-process
++
++
++class Job:
++    """What a handler sees inside the worker."""
++
++    def __init__(self, job_id, post, ask=None):
++        self.id, self._post, self._ask = job_id, post, ask
++        self.cancelled = threading.Event()
++
++    def progress(self, data):
++        self._post(("progress", self.id, data))
++
++    def ask(self, method, *args, timeout=3700):
++        """Ask the editor process something and wait for its answer (the editor sets WorkerProcess.on_request)."""
++        return self._ask(method, args, timeout)
++
++
++# ------------------------------------------------------------------ the editor side
++
++class WorkerProcess:
++    def __init__(self, name, python_path=None):
++        self.name = name
++        self._lock = threading.RLock()
++        self._ids = itertools.count(1)
++        self._calls = {}                    # id -> {"event", "ok", "value", "progress"}
++        self._conn = None
++        self._proc = None
++        self._send = threading.Lock()
++        self.on_event = None                # callback(event name, data), on the reader thread
++        self.on_request = None              # callback(method, args) -> value, answers Job.ask() from the worker
++        self._answers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="worker-answer-" + name)
++        self.failed = False                 # could not start: callers should use their in-process path
++        self.python_path = python_path
++
++    # ---- process
++    @staticmethod
++    def _command(name):
++        if getattr(sys, "frozen", False):
++            return [sys.executable, "--worker", name]
++        from classes import info
++        return [sys.executable, os.path.join(info.PATH, "launch.py"), "--worker", name]
++
++    @staticmethod
++    def _dll_dirs():
++        try:
++            import openshot
++            folder = os.path.dirname(os.path.abspath(openshot.__file__))
++            return [folder, os.path.join(folder, "..", "bin"), os.path.join(folder, "..", "lib")]
++        except (ImportError, AttributeError, TypeError):
++            return []
++
++    def _ensure(self):
++        with self._lock:
++            if self._conn is not None and self._proc is not None and self._proc.poll() is None:
++                return
++            if self.failed:
++                raise WorkerError("the %s worker could not be started" % self.name, True)
++            self._conn = None
++            authkey = os.urandom(16)
++            listener = Listener(("127.0.0.1", 0), authkey=authkey)
++            host, port = listener.address
++            env = os.environ.copy()
++            env[KEY_ENV] = authkey.hex()
++            kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
++            try:
++                self._proc = subprocess.Popen(  # nosec B603 - fixed argv, no shell
++                    self._command(self.name) + [host, str(port)], env=env, stdin=subprocess.DEVNULL,
++                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
++            except OSError as ex:
++                listener.close()
++                self.failed = True
++                raise WorkerError("could not start the %s worker: %s" % (self.name, ex), True) from ex
++            accepted = {}
++            ready = threading.Event()
++
++            def accept():
++                try:
++                    accepted["conn"] = listener.accept()
++                except Exception:    # pylint: disable=broad-except
++                    pass
++                ready.set()
++
++            threading.Thread(target=accept, daemon=True, name="worker-accept-" + self.name).start()
++            if not ready.wait(START_TIMEOUT) or "conn" not in accepted:
++                try:
++                    self._proc.terminate()
++                except OSError:
++                    pass
++                listener.close()
++                self.failed = True
++                raise WorkerError("the %s worker did not start" % self.name, True)
++            listener.close()
++            conn = self._conn = accepted["conn"]
++            conn.send(("init", [p for p in sys.path if p], self._dll_dirs()))
++            threading.Thread(target=self._reader, args=(conn,), daemon=True, name="worker-reader-" + self.name).start()
++
++    def _reader(self, conn):
++        try:
++            while True:
++                message = conn.recv()
++                kind = message[0]
++                if kind == "result":
++                    call = self._calls.get(message[1])
++                    if call is not None:
++                        call["ok"], call["value"] = message[2], message[3]
++                        call["event"].set()
++                elif kind == "progress":
++                    call = self._calls.get(message[1])
++                    if call is not None and call["progress"]:
++                        try:
++                            call["progress"](message[2])
++                        except Exception:    # pylint: disable=broad-except
++                            pass
++                elif kind == "event" and self.on_event:
++                    self.on_event(message[1], message[2])
++                elif kind == "ask":
++                    self._answers.submit(self._answer, conn, message[1], message[2], message[3])
++        except (EOFError, OSError):
++            pass
++        # the worker is gone: release everything waiting on it
++        with self._lock:
++            if self._conn is conn:
++                self._conn = None
++        for call in list(self._calls.values()):
++            if not call["event"].is_set():
++                call["ok"], call["value"] = False, ("WorkerError", "the %s worker stopped" % self.name)
++                call["event"].set()
++
++    def _answer(self, conn, ask_id, method, args):
++        try:
++            if self.on_request is None:
++                raise RuntimeError("no handler for " + method)
++            reply = ("answer", ask_id, True, self.on_request(method, args))
++        except BaseException as ex:    # pylint: disable=broad-except
++            reply = ("answer", ask_id, False, str(ex))
++        try:
++            with self._send:
++                conn.send(reply)
++        except (OSError, ValueError):
++            pass
++
++    # ---- calls
++    def call(self, method, *args, timeout=None, progress=None, job_ids=None, **kwargs):
++        """Run `method` in the worker and wait for its result. Raises WorkerError (unavailable=True when the worker
++        is not there) or RuntimeError with the handler's message. `progress(data)` receives the job's progress."""
++        self._ensure()
++        job_id = next(self._ids)
++        slot = {"event": threading.Event(), "ok": False, "value": None, "progress": progress}
++        self._calls[job_id] = slot
++        if job_ids is not None:
++            job_ids.append(job_id)
++        try:
++            with self._send:
++                self._conn.send(("call", job_id, method, args, kwargs))
++        except (OSError, ValueError, AttributeError) as ex:
++            self._calls.pop(job_id, None)
++            raise WorkerError("the %s worker is not running" % self.name, True) from ex
++        try:
++            if not slot["event"].wait(timeout):
++                self.cancel(job_id)
++                raise WorkerError("the %s worker took too long" % self.name)
++        finally:
++            self._calls.pop(job_id, None)
++        if not slot["ok"]:
++            kind, text = slot["value"]
++            if kind == "WorkerError":
++                raise WorkerError(text, True)
++            raise RuntimeError(text)
++        return slot["value"]
++
++    def submit(self, method, *args, on_done=None, progress=None, job_ids=None, **kwargs):
++        """Like call() on a helper thread. on_done(result, error) runs there when finished."""
++
++        def run():
++            result = error = None
++            try:
++                result = self.call(method, *args, progress=progress, job_ids=job_ids, **kwargs)
++            except Exception as ex:    # pylint: disable=broad-except
++                error = ex
++            if on_done:
++                on_done(result, error)
++
++        threading.Thread(target=run, daemon=True, name="worker-call-" + self.name).start()
++
++    def cancel(self, job_id):
++        try:
++            with self._send:
++                if self._conn is not None:
++                    self._conn.send(("cancel", job_id))
++        except (OSError, ValueError):
++            pass
++
++    def shutdown(self):
++        with self._lock:
++            conn, proc, self._conn = self._conn, self._proc, None
++        try:
++            if conn is not None:
++                conn.send(("bye",))
++                conn.close()
++        except (OSError, ValueError):
++            pass
++        if proc is not None and proc.poll() is None:
++            try:
++                proc.wait(2)
++            except subprocess.TimeoutExpired:
++                try:
++                    proc.terminate()
++                except OSError:
++                    pass
++
++    @property
++    def pid(self):
++        return self._proc.pid if self._proc is not None else None
++
++
++_workers = {}
++_workers_lock = threading.Lock()
++
++
++def get_worker(name):
++    with _workers_lock:
++        if name not in _workers:
++            _workers[name] = WorkerProcess(name)
++        return _workers[name]
++
++
++def shutdown_all():
++    for worker in list(_workers.values()):
++        worker.shutdown()
++
++
++# ------------------------------------------------------------------ the worker side
++
++def serve(argv):
++    """Entry point for `--worker <name> <host> <port>`."""
++    if len(argv) < 3:
++        return 2
++    name, host, port = argv[0], argv[1], int(argv[2])
++    try:
++        authkey = bytes.fromhex(os.environ.pop(KEY_ENV, ""))
++    except ValueError:
++        return 2
++    try:
++        conn = Client((host, port), authkey=authkey)
++    except OSError:
++        return 3
++    send_lock = threading.Lock()
++    jobs = {}
++    asks = {}                                # ask id -> {"event", "ok", "value"}
++    ask_ids = itertools.count(1)
++
++    def post(message):
++        with send_lock:
++            try:
++                conn.send(message)
++            except (OSError, ValueError):
++                os._exit(0)                 # the editor is gone
++
++    try:
++        init = conn.recv()
++        for path in init[1]:
++            if path not in sys.path:
++                sys.path.append(path)
++        from classes.import_worker import _register_dll_dirs
++        _register_dll_dirs(init[2])
++        module = importlib.import_module("classes.workers." + name)
++        handlers = module.HANDLERS
++        if hasattr(module, "start"):
++            module.start(lambda event, data: post(("event", event, data)))
++    except Exception:    # pylint: disable=broad-except
++        traceback.print_exc()
++        return 4
++    pool = ThreadPoolExecutor(max_workers=getattr(module, "THREADS", THREADS), thread_name_prefix="worker-" + name)
++
++    def ask(method, args, timeout):
++        ask_id = next(ask_ids)
++        slot = asks[ask_id] = {"event": threading.Event(), "ok": False, "value": None}
++        post(("ask", ask_id, method, args))
++        try:
++            if not slot["event"].wait(timeout):
++                raise TimeoutError("the editor did not answer")
++        finally:
++            asks.pop(ask_id, None)
++        if not slot["ok"]:
++            raise RuntimeError(slot["value"])
++        return slot["value"]
++
++    def run(job_id, method, args, kwargs):
++        job = jobs[job_id] = Job(job_id, post, ask)
++        try:
++            func = handlers[method]
++            post(("result", job_id, True, func(job, *args, **kwargs)))
++        except BaseException as ex:    # pylint: disable=broad-except
++            post(("result", job_id, False, (ex.__class__.__name__, "%s\n%s" % (ex, traceback.format_exc(limit=3)))))
++        finally:
++            jobs.pop(job_id, None)
++
++    try:
++        while True:
++            message = conn.recv()
++            if message[0] == "call":
++                pool.submit(run, *message[1:])
++            elif message[0] == "cancel":
++                job = jobs.get(message[1])
++                if job is not None:
++                    job.cancelled.set()
++            elif message[0] == "answer":
++                slot = asks.get(message[1])
++                if slot is not None:
++                    slot["ok"], slot["value"] = message[2], message[3]
++                    slot["event"].set()
++            elif message[0] == "bye":
++                break
++    except (EOFError, OSError):
++        pass
++    finally:
++        pool.shutdown(wait=False, cancel_futures=True)
++        try:
++            conn.close()
++        except OSError:
++            pass
++    return 0
+diff --git a/src/classes/workers/__init__.py b/src/classes/workers/__init__.py
+new file mode 100644
+index 0000000..73bbbf2
+--- /dev/null
++++ b/src/classes/workers/__init__.py
+@@ -0,0 +1 @@
++"""Handlers for worker processes (see classes/worker_process.py). One module per worker."""
+diff --git a/src/classes/workers/captions.py b/src/classes/workers/captions.py
+new file mode 100644
+index 0000000..b4cd53c
+--- /dev/null
++++ b/src/classes/workers/captions.py
+@@ -0,0 +1,15 @@
++"""
++ @file
++ @brief Captions worker: speech to text (ffmpeg's whisper filter) away from the editor
++"""
++
++THREADS = 2
++
++
++def transcribe(job, source, model, language, start, length):
++    """[(start, end, text)] spoken in the range, or None when ffmpeg or the speech model is missing."""
++    from classes import audio_tools
++    return audio_tools.transcribe_here(source, model, language, start, length)
++
++
++HANDLERS = {"transcribe": transcribe}
+diff --git a/src/classes/workers/mcp.py b/src/classes/workers/mcp.py
+new file mode 100644
+index 0000000..fdd79c7
+--- /dev/null
++++ b/src/classes/workers/mcp.py
+@@ -0,0 +1,80 @@
++"""
++ @file
++ @brief MCP worker: the HTTP side of the MCP server, in its own process
++
++ It listens on 127.0.0.1, reads each request completely, and asks the editor process for the answer (permissions,
++ agents and tools all stay there). Only requests small enough to be reasonable are passed on.
++"""
++
++import json
++import threading
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++THREADS = 32
++MAX_BODY = 4 * 1024 * 1024
++
++_state = {"httpd": None, "job": None}
++
++
++class _Handler(BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++
++    def log_message(self, fmt, *args):
++        pass
++
++    def _send(self, status, payload=None, headers=None):
++        body = b"" if payload is None else json.dumps(payload).encode("utf-8")
++        self.send_response(status)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(body)))
++        for key, value in (headers or {}).items():
++            self.send_header(key, value)
++        self.end_headers()
++        if body:
++            self.wfile.write(body)
++
++    def do_GET(self):
++        self._send(405, {"error": "This server speaks MCP over POST only."}, {"Allow": "POST"})
++
++    def do_DELETE(self):
++        self._send(405, None, {"Allow": "POST"})
++
++    def do_POST(self):
++        length = int(self.headers.get("Content-Length") or 0)
++        if length > MAX_BODY:
++            self.close_connection = True
++            self._send(413, {"error": "Request too large"}, {"Connection": "close"})
++            return
++        body = self.rfile.read(length) if length else b""
++        try:
++            status, payload, extra = _state["job"].ask("http", self.path, dict(self.headers), body)
++        except Exception as ex:    # pylint: disable=broad-except
++            status, payload, extra = 503, {"error": "The editor did not answer: %s" % ex}, {}
++        self._send(status, payload, extra)
++
++
++def serve(job, port):
++    """Start listening near `port`; returns the port used. The server keeps running after this call returns."""
++    _state["job"] = job
++    last = None
++    for candidate in range(int(port), int(port) + 10):
++        try:
++            httpd = ThreadingHTTPServer(("127.0.0.1", candidate), _Handler)
++        except OSError as ex:
++            last = ex
++            continue
++        httpd.daemon_threads = True
++        _state["httpd"] = httpd
++        threading.Thread(target=httpd.serve_forever, name="mcp-http", daemon=True).start()
++        return candidate
++    raise OSError("no free port near %s: %s" % (port, last))
++
++
++def stop(job):
++    httpd, _state["httpd"] = _state["httpd"], None
++    if httpd is not None:
++        httpd.shutdown()
++        httpd.server_close()
++
++
++HANDLERS = {"serve": serve, "stop": stop}
+diff --git a/src/classes/workers/media.py b/src/classes/workers/media.py
+new file mode 100644
+index 0000000..51cff31
+--- /dev/null
++++ b/src/classes/workers/media.py
+@@ -0,0 +1,99 @@
++"""
++ @file
++ @brief Media worker: thumbnails, waveforms and reading folders off the disk
++
++ Everything here reads media files, which is slow and holds on to the CPU, so it runs away from the editor.
++"""
++
++import os
++import time
++
++THREADS = max(4, (os.cpu_count() or 2) * 2)
++
++
++def thumbnail(job, file_path, thumb_path, frame, width, height, mask, overlay, scale, decode_scale,
++              proxy_source=None, not_found_path=""):
++    """Render one thumbnail PNG. Returns {"frame_ms", "frame", "decode_size", "is_proxy"?} or None when only the
++    placeholder could be made (file missing or unreadable)."""
++    import openshot
++    os.makedirs(os.path.dirname(thumb_path), exist_ok=True)
++    thumb_width, thumb_height = round(width * scale), round(height * scale)
++    decode_width = max(thumb_width, round(thumb_width * decode_scale))
++    decode_height = max(thumb_height, round(thumb_height * decode_scale))
++
++    def render(source_path, source_frame, inspect_reader):
++        reader = None
++        try:
++            reader = openshot.Clip.CreateReader(source_path, inspect_reader)
++            if not reader:
++                raise RuntimeError("No reader available for thumbnail generation")
++            if hasattr(reader, "SetMaxDecodeSize"):
++                reader.SetMaxDecodeSize(decode_width, decode_height)
++            reader.Open()
++            started = time.perf_counter()
++            image = reader.GetFrame(source_frame)
++            elapsed = (time.perf_counter() - started) * 1000.0
++            image.Thumbnail(thumb_path, thumb_width, thumb_height, mask, overlay, "#000", False, "png", 85, 0.0,
++                            openshot.SCALE_CROP)
++            return {"frame_ms": elapsed, "frame": source_frame, "decode_size": [decode_width, decode_height]}
++        finally:
++            if reader:
++                try:
++                    reader.Close()
++                except Exception:    # pylint: disable=broad-except
++                    pass
++
++    sources = [(file_path, frame)]
++    if proxy_source:
++        sources.insert(0, tuple(proxy_source))
++    for source_path, source_frame in sources:
++        for inspect_reader in (False, True):
++            try:
++                result = render(source_path, source_frame, inspect_reader)
++                if proxy_source and source_path == proxy_source[0]:
++                    result["is_proxy"] = True
++                return result
++            except RuntimeError:
++                continue
++    if not_found_path:
++        try:
++            render(not_found_path, 1, False)
++        except RuntimeError:
++            pass
++    return None
++
++
++def waveform(job, path, channel, sample_rate):
++    """(peak samples, rms samples) of a file's audio at `sample_rate` per second, or None when it has no audio."""
++    import openshot
++    clip = openshot.Clip(path)
++    if not clip.Reader().info.has_audio:
++        return None
++    waveformer = openshot.AudioWaveformer(clip.Reader())
++    data = waveformer.ExtractSamples(channel, sample_rate, False)
++    vectors = data.vectors()
++    peaks, rms = list(vectors[0]), list(vectors[1])
++    data.clear()
++    return peaks, rms
++
++
++def scan(job, paths):
++    """Expand files and folders (recursively) into the list of files to import, keeping the order given.
++    Returns (files, project_files, had_folder); project_files holds any .osp that was named directly."""
++    files, projects, had_dir = [], [], False
++    for path in paths:
++        if job.cancelled.is_set():
++            break
++        if not os.path.exists(path):
++            continue
++        if os.path.isdir(path):
++            had_dir = True
++            for root, dirs, names in os.walk(path):
++                dirs.sort()
++                files.extend(os.path.join(root, n) for n in sorted(names))
++        elif os.path.isfile(path):
++            (projects if path.endswith(".osp") else files).append(path)
++    return files, projects, had_dir
++
++
++HANDLERS = {"thumbnail": thumbnail, "waveform": waveform, "scan": scan}
+diff --git a/src/classes/workers/project.py b/src/classes/workers/project.py
+new file mode 100644
+index 0000000..6a583b0
+--- /dev/null
++++ b/src/classes/workers/project.py
+@@ -0,0 +1,69 @@
++"""
++ @file
++ @brief Project worker: writing .osp files, autosave backups and recovery zips
++
++ The editor hands over a snapshot of the project data; the worker turns it into JSON, makes the paths relative,
++ writes the file (to a temporary name first, then moved into place so a crash never leaves half a project) and
++ keeps the recovery zips tidy.
++"""
++
++import json
++import os
++import time
++import zipfile
++from datetime import datetime
++
++THREADS = 4
++
++
++def write_project(job, file_path, data, path_mode, previous_path):
++    """Write `data` (the project dictionary) to `file_path`. Returns the number of bytes written."""
++    contents = json.dumps(data, ensure_ascii=False, indent=1)
++    if path_mode == "relative":
++        from classes.json_data import JsonDataStore
++        contents = JsonDataStore().convert_paths_to_relative(file_path, previous_path, contents)
++    temporary = file_path + ".saving"
++    with open(temporary, "w", encoding="utf-8") as handle:
++        handle.write(contents)
++        handle.flush()
++        os.fsync(handle.fileno())
++    os.replace(temporary, file_path)
++    return len(contents)
++
++
++def recovery_zip(job, file_path, recovery_dir, max_files):
++    """Zip the project as it is on disk into the recovery folder, then trim old zips (70% from today, the rest
++    from earlier days). `max_files` is the setting "recovery-limit"."""
++    if not os.path.exists(file_path):
++        return None
++    daily_limit = int(max_files * 0.7)
++    historical_limit = max_files - daily_limit
++    folder, name = os.path.split(file_path)
++    stem = os.path.splitext(name)[0]
++    os.makedirs(recovery_dir, exist_ok=True)
++    target = os.path.join(recovery_dir, "%d-%s.zip" % (int(time.time()), stem))
++    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
++        archive.write(file_path, name)
++    files = sorted(((f, os.path.getmtime(os.path.join(recovery_dir, f))) for f in os.listdir(recovery_dir)
++                    if f.endswith(".zip") or f.endswith(".osp")), key=lambda x: x[1], reverse=True)
++    mine = [(f, m) for f, m in files if "-%s" % stem in f]
++    daily, days, keep = [], set(), set()
++    now = datetime.now()
++    for f, mtime in mine:
++        day = datetime.fromtimestamp(mtime)
++        if day.date() == now.date() and len(daily) < daily_limit:
++            daily.append(f)
++            keep.add(f)
++        elif day.date() < now.date() and len(days) < historical_limit and day.date() not in days:
++            days.add(day.date())
++            keep.add(f)
++    for f, _m in mine:
++        if f not in keep:
++            try:
++                os.unlink(os.path.join(recovery_dir, f))
++            except OSError:
++                pass
++    return target
++
++
++HANDLERS = {"write_project": write_project, "recovery_zip": recovery_zip}
+diff --git a/src/classes/workers/proxy.py b/src/classes/workers/proxy.py
+new file mode 100644
+index 0000000..63216d1
+--- /dev/null
++++ b/src/classes/workers/proxy.py
+@@ -0,0 +1,106 @@
++"""
++ @file
++ @brief Proxy worker: makes the smaller "optimized preview" copy of a video
++
++ Uses ffmpeg when it is there (fast); otherwise libopenshot's own writer. Progress goes back to the editor as
++ percent; cancel() stops the work and removes the partial file.
++"""
++
++import json
++import os
++
++THREADS = 4
++
++
++class Cancelled(RuntimeError):
++    pass
++
++
++def _reader_json(path):
++    import openshot
++    clip = openshot.Clip(str(path))
++    try:
++        clip.Open()
++        return json.loads(clip.Reader().Json())
++    finally:
++        try:
++            clip.Close()
++        except Exception:    # pylint: disable=broad-except
++            pass
++
++
++def proxy_build(job, source, output, target_width, target_height, max_width, max_height):
++    """Convert `source` to a proxy video at `output`. Returns the new file's reader JSON (a dict)."""
++    import openshot
++    from classes import fast_proxy
++
++    def check():
++        if job.cancelled.is_set():
++            raise Cancelled("canceled")
++
++    try:
++        if fast_proxy.available() and target_width > 0 and target_height > 0:
++            try:
++                ok = fast_proxy.build(source, output, target_width, target_height,
++                                      progress=lambda percent: job.progress(percent), cancelled=check)
++                if ok:
++                    check()
++                    return _reader_json(output)
++            except Cancelled:
++                raise
++            except Exception:    # pylint: disable=broad-except
++                pass            # ffmpeg failed: use the built-in converter below
++        check()
++        clip = openshot.Clip(source)
++        timeline = openshot.Timeline(max_width, max_height, openshot.Fraction(30, 1), 48000, 2, openshot.LAYOUT_STEREO)
++        timeline.preview_width, timeline.preview_height = max_width, max_height
++        clip.ParentTimeline(timeline)
++        clip.Open()
++        try:
++            reader = clip.Reader()
++            info = json.loads(reader.Json())
++            width, height = int(info.get("width", 0) or 0), int(info.get("height", 0) or 0)
++            if width <= 0 or height <= 0:
++                raise RuntimeError("invalid source dimensions")
++            scale = min(1.0, max_width / float(width), max_height / float(height))
++            tw, th = max(2, int(width * scale) // 2 * 2), max(2, int(height * scale) // 2 * 2)
++            fps = info.get("fps", {"num": 30, "den": 1})
++            ratio = info.get("pixel_ratio", {"num": 1, "den": 1})
++            writer = openshot.FFmpegWriter(output)
++            writer.SetVideoOptions(True, "libx264", openshot.Fraction(int(fps.get("num", 30)), int(fps.get("den", 1))),
++                                   tw, th, openshot.Fraction(int(ratio.get("num", 1)), int(ratio.get("den", 1))),
++                                   False, False, 23)
++            writer.PrepareStreams()
++            if info.get("has_audio"):
++                layout = openshot.LAYOUT_STEREO if int(info.get("channels", 2) or 2) > 1 else openshot.LAYOUT_MONO
++                writer.SetAudioOptions(True, "aac", 48000, 2 if layout == openshot.LAYOUT_STEREO else 1, layout, 128000)
++                writer.PrepareStreams()
++            writer.SetOption(openshot.VIDEO_STREAM, "crf", "23")
++            writer.Open()
++            try:
++                last = int(info.get("video_length", 0) or 0)
++                if last <= 0:
++                    raise RuntimeError("invalid source frame count")
++                step = max(1, min(12, last // 40 or 1))
++                for number in range(1, last + 1):
++                    check()
++                    writer.WriteFrame(reader.GetFrame(number))
++                    if number == 1 or number == last or number % step == 0:
++                        job.progress(int(number * 100.0 / last))
++            finally:
++                writer.Close()
++        finally:
++            clip.Close()
++            clip.ParentTimeline(None)
++        check()
++        return _reader_json(output)
++    except BaseException:
++        try:
++            if os.path.exists(output):
++                os.remove(output)
++        except OSError:
++            pass
++        raise
++
++
++HANDLERS = {"proxy_build": proxy_build}
+diff --git a/src/launch.py b/src/launch.py
+index f0a0079..3284a29 100755
+--- a/src/launch.py
++++ b/src/launch.py
+@@ -73,6 +73,14 @@ if sys.argv[1:2] == ["--import-worker"]:
+         from classes.import_worker import worker_main
+     sys.exit(worker_main(sys.argv[2:]))
+ 
++# Generic worker processes (thumbnails, waveforms, proxies, project saving, captions, MCP server front).
++if sys.argv[1:2] == ["--worker"]:
++    if __package__:
++        from .classes.worker_process import serve as worker_serve
++    else:
++        from classes.worker_process import serve as worker_serve
++    sys.exit(worker_serve(sys.argv[2:]))
++
+ # LocalSend worker: file transfers run in their own process, away from the editor.
+ if sys.argv[1:2] == ["--localsend-worker"]:
+     if __package__:
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index b2d015e..dc18285 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -174,7 +174,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+                 QMessageBox.Cancel | QMessageBox.No | QMessageBox.Yes)
+             if ret == QMessageBox.Yes:
+                 # Save project
+-                self.actionSave_trigger()
++                self.actionSave_trigger(wait=True)
+                 event.accept()
+             elif ret == QMessageBox.Cancel:
+                 # Show tutorial again, if any
+@@ -408,7 +408,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+                 QMessageBox.Cancel | QMessageBox.No | QMessageBox.Yes)
+             if ret == QMessageBox.Yes:
+                 # Save project
+-                self.actionSave_trigger()
++                self.actionSave_trigger(wait=True)
+             elif ret == QMessageBox.Cancel:
+                 # User canceled prompt
+                 return
+@@ -682,6 +682,16 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         app = get_app()
+         s = app.get_settings()
+         max_files = s.get("recovery-limit")
++        if os.path.exists(file_path):
++            from classes.worker_process import WorkerError, get_worker
++            try:
++                get_worker("project").call("recovery_zip", file_path, info.RECOVERY_PATH, max_files, timeout=300)
++                return
++            except WorkerError as ex:
++                log.warning("Project worker unavailable (%s); making the recovery zip in the editor process", ex)
++            except Exception:
++                log.error("Recovery zip failed in the project worker", exc_info=True)
++                return
+         daily_limit = int(max_files * 0.7)
+         historical_limit = max_files - daily_limit  # Remaining for previous days
+ 
+@@ -792,7 +802,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+                 QMessageBox.Cancel | QMessageBox.No | QMessageBox.Yes)
+             if ret == QMessageBox.Yes:
+                 # Save project
+-                self.actionSave_trigger()
++                self.actionSave_trigger(wait=True)
+             elif ret == QMessageBox.Cancel:
+                 # User canceled prompt
+                 return
+@@ -929,7 +939,7 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+                 QMessageBox.Cancel | QMessageBox.No | QMessageBox.Yes)
+             if ret == QMessageBox.Yes:
+                 # Save project first, then open
+-                self.actionSave_trigger()
++                self.actionSave_trigger(wait=True)
+                 _show_open_dialog()
+             elif ret == QMessageBox.Cancel:
+                 return
+@@ -938,7 +948,9 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         else:
+             _show_open_dialog()
+ 
+-    def actionSave_trigger(self):
++    def actionSave_trigger(self, checked=False, wait=False):
++        """Save. The work is done off the UI thread (the writing itself in the project worker process) so the
++        editor stays usable; callers that must have the file on disk before going on pass wait=True."""
+         app = get_app()
+         s = app.get_settings()
+         _ = app._tr
+@@ -948,7 +960,10 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         if file_path:
+             s.setDefaultPath(s.actionType.SAVE, file_path)
+             file_path = ensure_extension(file_path, ".osp")
+-            self.save_project(file_path)
++            if wait:
++                self.save_project(file_path)
++            else:
++                threading.Thread(target=self.save_project, args=(file_path,), daemon=True, name="save-project").start()
+             return
+ 
+         # No existing path — ask the user where to save.
+@@ -959,7 +974,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+             if not path:
+                 return
+             s.setDefaultPath(s.actionType.SAVE, path)
+-            self.save_project(ensure_extension(path, ".osp"))
++            threading.Thread(target=self.save_project, args=(ensure_extension(path, ".osp"),), daemon=True,
++                             name="save-project").start()
+ 
+         show_save_file_dialog(
+             self,
+@@ -1008,7 +1024,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         else:
+             # No saved project found
+             log.info("Creating backup of project file: %s", info.BACKUP_FILE)
+-            app.project.save(info.BACKUP_FILE, backup_only=True)
++            threading.Thread(target=app.project.save, args=(info.BACKUP_FILE,), kwargs={"backup_only": True},
++                             daemon=True, name="save-backup").start()
+ 
+         self.last_auto_save_data_version = current_data_version
+ 
+@@ -3666,6 +3683,8 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         """The LocalSend window (File menu): receive files from, and send exports to, other devices."""
+         from windows.localsend_dialog import LocalSendManager
+         self.localsend = LocalSendManager(self)
++        from classes.worker_process import shutdown_all
++        get_app().aboutToQuit.connect(shutdown_all)
+         self.localsend.add_menu_action(self.menuFile, getattr(self, "actionSaveFrame", None))
+ 
+     def _init_studio_ui(self):
+diff --git a/src/windows/models/files_model.py b/src/windows/models/files_model.py
+index 285ae7a..f1dae86 100644
+--- a/src/windows/models/files_model.py
++++ b/src/windows/models/files_model.py
+@@ -225,6 +225,7 @@ class FileFilterProxyModel(QSortFilterProxyModel):
+ 
+ class FilesModel(QObject, updates.UpdateInterface):
+     ModelRefreshed = pyqtSignal()
++    ScanFinished = pyqtSignal(object)       # a folder scan in the media worker came back (queued to the UI thread)
+     PLACEHOLDER_PREFIX = "__genjob__:"
+     PROJECT_FILE_THUMB_ATTEMPTS = 3
+ 
+@@ -919,6 +920,19 @@ class FilesModel(QObject, updates.UpdateInterface):
+         immediately must leave background=False."""
+         media_paths = []
+ 
++        if background:
++            # Folders are walked by the media worker process; the import carries on when the list comes back
++            if not getattr(self, "_scan_connected", False):
++                self.ScanFinished.connect(self._after_scan)
++                self._scan_connected = True
++            paths = [uri.toLocalFile() for uri in qurl_list]
++            request = {"paths": paths, "quiet": import_quietly, "prevent_image_seq": prevent_image_seq,
++                       "transaction_id": transaction_id}
++            from classes.worker_process import get_worker
++            get_worker("media").submit(
++                "scan", paths, on_done=lambda result, error, r=request: self.ScanFinished.emit((r, result, error)))
++            return
++
+         # Transaction — use caller's transaction_id when provided so the
+         # caller can group file imports with subsequent operations (e.g.
+         # clip creation on timeline drop) into a single undo step.
+@@ -963,6 +977,33 @@ class FilesModel(QObject, updates.UpdateInterface):
+         if owns_transaction:
+             get_app().updates.transaction_id = None
+ 
++    def _after_scan(self, payload):
++        """UI thread: the media worker listed the files; start the (also off-thread) import."""
++        from classes.worker_process import WorkerError
++        request, result, error = payload
++        if error is not None:
++            if isinstance(error, WorkerError) and error.unavailable:
++                log.warning("Media worker unavailable (%s); listing the files in the editor process", error)
++                self.process_urls([QUrl.fromLocalFile(p) for p in request["paths"]], request["quiet"],
++                                  request["prevent_image_seq"], request["transaction_id"], background=False)
++            else:
++                log.warning("Could not list the files to import: %s", error)
++            return
++        files, projects, had_dir = result
++        if projects:
++            get_app().window.OpenProjectSignal.emit(projects[0])
++            return
++        if not files:
++            return
++        owns_transaction = request["transaction_id"] is None
++        transaction_id = request["transaction_id"] or str(uuid.uuid4())
++        get_app().updates.transaction_id = transaction_id
++        log.debug("Importing file list: {}".format(files))
++        self.import_files_async(files, quiet=request["quiet"] or had_dir,
++                                prevent_image_seq=request["prevent_image_seq"], transaction_id=transaction_id)
++        if owns_transaction:
++            get_app().updates.transaction_id = None
++
+     def update_file_thumbnail(self, file_id):
+         """Update/re-generate the thumbnail of a specific file"""
+         file = File.get(id=file_id)
+-- 
+2.36.0.windows.1
+

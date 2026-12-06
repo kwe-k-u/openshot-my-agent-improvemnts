@@ -1,0 +1,152 @@
+From bf2f4641a79282b05c1023c3683f8f37ed4393b6 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Thu, 19 Nov 2026 19:41:54 +0000
+Subject: [PATCH 33/35] MCP: install, save and delete picture-editor templates
+
+openshot_install_templates loads templates and text styles from a .json
+file into the running editor (same-name entries replaced unless
+replace=false); openshot_thumbnail_save_template saves a page as a
+template; openshot_delete_templates removes saved ones by id or name prefix.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/classes/mcp/tools.py        | 85 +++++++++++++++++++++++++++++++++
+ src/windows/thumbnail_editor.py | 15 ++++--
+ 2 files changed, 97 insertions(+), 3 deletions(-)
+
+diff --git a/src/classes/mcp/tools.py b/src/classes/mcp/tools.py
+index e7568bd..baf1d4d 100644
+--- a/src/classes/mcp/tools.py
++++ b/src/classes/mcp/tools.py
+@@ -470,6 +470,83 @@ def _thumbnail_update(editor, args):
+     return {"updated": item.name}
+ 
+ 
++def _template_kind(args):
++    kind = args.get("kind") or "canvas"
++    if kind not in ("canvas", "text", "video"):
++        raise ToolError("kind must be canvas, text or video")
++    return kind
++
++
++def install_templates(ctx, args):
++    """Load saved templates / text styles from a .json file into the running editor, so nothing has to be restarted.
++    The file is a list of canvas templates, or an object with "canvas", "text" and "video" lists (the same layout as
++    the editor's own thumbnail_templates.json). Entries with the same name are replaced unless replace=false."""
++    path = args["path"]
++    try:
++        with open(path, encoding="utf-8") as handle:
++            data = json.load(handle)
++    except (OSError, ValueError) as exc:
++        raise ToolError("Could not read %s: %s" % (path, exc))
++    if isinstance(data, list):
++        data = {"canvas": data}
++    if not isinstance(data, dict):
++        raise ToolError("The file must hold a list of templates or an object with canvas / text / video lists.")
++    replace = args.get("replace", True)
++    editor = ctx.thumbnail_editor()
++    store = editor.templates
++    added, replaced = {}, {}
++    for kind in ("canvas", "text", "video"):
++        for entry in data.get(kind) or []:
++            if not isinstance(entry, dict) or not str(entry.get("name", "")).strip():
++                raise ToolError("Every %s template needs a name." % kind)
++            if kind == "canvas" and not all(key in entry for key in ("w", "h", "page")):
++                raise ToolError("Canvas template '%s' needs w, h and page." % entry["name"])
++            entry = {key: value for key, value in entry.items() if key != "id"}
++            old = [e for e in store.entries(kind) if e.get("name") == entry["name"]]
++            if old and not replace:
++                continue
++            for e in old:
++                store.delete(kind, e["id"])
++            if old:
++                replaced[kind] = replaced.get(kind, 0) + 1
++            store.add(kind, entry)
++            added[kind] = added.get(kind, 0) + 1
++    editor.refresh_templates()
++    editor.refresh_text_gallery()
++    return {"installed": added, "replaced": replaced}
++
++
++def save_template(ctx, args):
++    """Save a page of the photo editor as a reusable template (photos are emptied into slots)."""
++    name = str(args.get("name", "")).strip()
++    if not name:
++        raise ToolError("name is required")
++    with on_page(ctx, args) as editor:
++        editor.snapshot_page()
++        tid = editor.save_canvas_template_as(name, replace=args.get("replace", True))
++    return {"saved": name, "template_id": tid}
++
++
++def delete_templates(ctx, args):
++    """Delete saved templates by template_id or by name_prefix (built-in ones cannot be deleted)."""
++    kind = _template_kind(args)
++    editor = ctx.thumbnail_editor()
++    store = editor.templates
++    ids = []
++    if args.get("template_id"):
++        ids = [args["template_id"]]
++    elif args.get("name_prefix"):
++        ids = [e["id"] for e in store.entries(kind) if e.get("name", "").startswith(args["name_prefix"])]
++    else:
++        raise ToolError("give template_id or name_prefix")
++    removed = [tid for tid in ids if store.get(kind, tid) is not None]
++    for tid in removed:
++        store.delete(kind, tid)
++    editor.refresh_templates()
++    editor.refresh_text_gallery()
++    return {"deleted": len(removed)}
++
++
+ def thumbnail_export(ctx, args):
+     from windows.thumbnail_editor import render_scene
+     with on_page(ctx, args) as editor:
+@@ -1011,6 +1088,14 @@ def build_tools():
+         S({"kind": STR, "text": STR, "style_id": STR, "size": INT, "path": STR, "x": NUM, "y": NUM, "width": NUM, "height": NUM,
+            "rotation": NUM, "opacity": NUM, "color": STR, "radius": INT, "ellipse": BOOL, "arrow": BOOL, "page": INT}, ["kind"]),
+         thumbnail_add, paths=lambda a: [a["path"]] if a.get("path") else [])
++    add("openshot_install_templates", "thumbnail", "Install saved templates and text styles into the running editor from a .json file "
++        "(a list of canvas templates, or {canvas, text, video} lists in the editor's own template format). Same-name entries are replaced "
++        "unless replace=false. No restart needed.", S({"path": STR, "replace": BOOL}, ["path"]), install_templates,
++        paths=lambda a: [a.get("path", "")])
++    add("openshot_thumbnail_save_template", "thumbnail", "Save a page of the photo editor as a template (photos become empty slots).",
++        S({"name": STR, "page": INT, "replace": BOOL}, ["name"]), save_template)
++    add("openshot_delete_templates", "thumbnail", "Delete saved templates: kind = canvas, text or video; give template_id or name_prefix.",
++        S({"kind": STR, "template_id": STR, "name_prefix": STR}), delete_templates)
+     add("openshot_thumbnail_update", "thumbnail", "Change or delete an item (index from openshot_thumbnail_get).",
+         S({"index": INT, "text": STR, "x": NUM, "y": NUM, "width": NUM, "height": NUM, "rotation": NUM, "opacity": NUM,
+            "color": STR, "delete": BOOL, "page": INT}, ["index"]), thumbnail_update)
+diff --git a/src/windows/thumbnail_editor.py b/src/windows/thumbnail_editor.py
+index c9448c2..92b66aa 100644
+--- a/src/windows/thumbnail_editor.py
++++ b/src/windows/thumbnail_editor.py
+@@ -3420,13 +3420,22 @@ class ThumbnailEditor(QtWidgets.QWidget):
+             self, "Save template", "Template name", text="My template %d" % (len(self.templates.entries("canvas")) + 1))
+         if not ok or not name.strip():
+             return
++        self.save_canvas_template_as(name)
++
++    def save_canvas_template_as(self, name, replace=False):
++        """Save the current page as a canvas template without asking; replace=True overwrites one of the same name."""
++        name = name.strip()
++        if replace:
++            for entry in [e for e in self.templates.entries("canvas") if e.get("name") == name]:
++                self.templates.delete("canvas", entry["id"])
+         buffer = QtCore.QBuffer()
+         buffer.open(QtCore.QIODevice.WriteOnly)
+         render_scene(self.scene, 200.0 / max(self.width_px, self.height_px)).save(buffer, "PNG")
+-        self.templates.add("canvas", {"name": name.strip(), "w": self.width_px, "h": self.height_px,
+-                                      "page": self._template_page(),
+-                                      "thumb": base64.b64encode(bytes(buffer.data())).decode("ascii")})
++        tid = self.templates.add("canvas", {"name": name, "w": self.width_px, "h": self.height_px,
++                                            "page": self._template_page(),
++                                            "thumb": base64.b64encode(bytes(buffer.data())).decode("ascii")})
+         self.refresh_templates()
++        return tid
+ 
+     def apply_canvas_template(self, tid):
+         """Replace this page with a template; photos already on the page move into its empty slots."""
+-- 
+2.36.0.windows.1
+

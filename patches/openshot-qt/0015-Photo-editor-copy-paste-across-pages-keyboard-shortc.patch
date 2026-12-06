@@ -1,0 +1,798 @@
+From cab532c9ac7df135dc00355ff353651781245340 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Sun, 1 Nov 2026 11:36:56 +0000
+Subject: [PATCH 15/35] Photo editor: copy/paste across pages, keyboard
+ shortcuts, zoom, font size list, text corner resize, fixed shape properties,
+ New project resets the design
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/windows/main_window.py      |  36 ++-
+ src/windows/thumbnail_editor.py | 477 ++++++++++++++++++++++++++++++--
+ 2 files changed, 480 insertions(+), 33 deletions(-)
+
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index fda35cc..01a6d40 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -397,6 +397,11 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         app = get_app()
+         _ = app._tr  # Get translation function
+ 
++        # An unsaved thumbnail design gets its own prompt
++        editor = getattr(self, "thumbnail_editor", None)
++        if editor is not None and not editor.confirm_new_design(self):
++            return
++
+         # Do we have unsaved changes?
+         if app.project.needs_save():
+             ret = QMessageBox.question(
+@@ -436,6 +441,10 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+         self.refreshFilesSignal.emit()
+         log.info("New Project created.")
+ 
++        # Start a blank thumbnail design too (saved templates are kept: they live in the user folder)
++        if editor is not None:
++            editor.new_design()
++
+         # Set Window title
+         self.SetWindowTitle()
+ 
+@@ -3708,16 +3717,31 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+             self.thumbnailPage.hide()
+ 
+     def _set_video_undo_shortcuts(self, enabled):
+-        """The thumbnail editor keeps its own undo history, so the video editor's Undo/Redo keys step aside."""
++        """The thumbnail editor has its own keys (undo, delete, copy, paste, zoom...). While it is showing, the video
++        editor's actions give those keys up, otherwise both would claim them and neither would fire."""
+         saved = getattr(self, "_saved_undo_keys", None)
+         if enabled and saved:
+-            for action, keys in saved.items():
+-                action.setShortcuts(keys)
++            for target, keys in saved.items():
++                if isinstance(target, QShortcut):
++                    target.setKey(keys)
++                else:
++                    target.setShortcuts(keys)
+             self._saved_undo_keys = None
+         elif not enabled and not saved:
+-            self._saved_undo_keys = {action: action.shortcuts() for action in (self.actionUndo, self.actionRedo)}
+-            for action in self._saved_undo_keys:
+-                action.setShortcuts([])
++            from windows.thumbnail_editor import EDITOR_SHORTCUT_KEYS
++            taken = {QKeySequence(key).toString() for key in EDITOR_SHORTCUT_KEYS}
++            saved = {}
++            for action in self.findChildren(QAction):
++                keys = action.shortcuts()
++                if any(key.toString() in taken for key in keys):
++                    saved[action] = keys
++                    action.setShortcuts([key for key in keys if key.toString() not in taken])
++            editor = getattr(self, "thumbnail_editor", None)
++            for shortcut in self.findChildren(QShortcut):
++                if shortcut.parent() is not editor and shortcut.key().toString() in taken:
++                    saved[shortcut] = shortcut.key()
++                    shortcut.setKey(QKeySequence())
++            self._saved_undo_keys = saved
+ 
+     def _position_thumbnail_page(self):
+         page = getattr(self, "thumbnailPage", None)
+diff --git a/src/windows/thumbnail_editor.py b/src/windows/thumbnail_editor.py
+index ef07ef7..6355d51 100644
+--- a/src/windows/thumbnail_editor.py
++++ b/src/windows/thumbnail_editor.py
+@@ -11,6 +11,7 @@ import base64
+ import json
+ import math
+ import os
++import shutil
+ import tempfile
+ import uuid
+ 
+@@ -165,12 +166,20 @@ class TemplateStore:
+             for key in self.data:
+                 if isinstance(loaded.get(key), list):
+                     self.data[key] = loaded[key]
+-        except (OSError, ValueError):
++        except OSError:
+             pass
++        except ValueError:
++            # keep an unreadable file instead of letting the next save overwrite it with an empty list
++            try:
++                shutil.copyfile(self.path, self.path + ".corrupt")
++            except OSError:
++                pass
+ 
+     def save(self):
+         try:
+             os.makedirs(os.path.dirname(self.path), exist_ok=True)
++            if os.path.exists(self.path):
++                shutil.copyfile(self.path, self.path + ".bak")    # one step of insurance against losing templates
+             temp = self.path + ".tmp"
+             with open(temp, "w", encoding="utf-8") as handle:
+                 json.dump(self.data, handle)
+@@ -262,6 +271,22 @@ class ImageStore:
+ 
+ 
+ MAX_PHOTO_ZOOM = 8.0     # how far a photo can be zoomed inside its frame
++FONT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96, 110, 128, 144, 160,
++              200, 250, 300, 400, 500, 600]
++MIN_TEXT_SIZE, MAX_TEXT_SIZE = 8, 600
++ZOOM_MIN, ZOOM_MAX = 0.05, 4.0
++CLIP_MIME = "application/x-openshot-thumb-items"
++# Keys the editor handles while it is showing; the video editor's own actions give these up meanwhile.
++EDITOR_SHORTCUTS = [
++    ("Ctrl+Z", "undo"), ("Ctrl+Y", "redo"), ("Ctrl+Shift+Z", "redo"),
++    ("Delete", "delete_selected"), ("Backspace", "delete_selected"),
++    ("Ctrl+C", "copy_selected"), ("Ctrl+X", "cut_selected"), ("Ctrl+V", "paste"),
++    ("Ctrl+D", "duplicate_selected"), ("Ctrl+A", "select_all"),
++    ("Ctrl+=", "zoom_in"), ("Ctrl++", "zoom_in"), ("Ctrl+-", "zoom_out"),
++    ("Ctrl+0", "zoom_fit"), ("Ctrl+1", "zoom_actual"),
++    ("Ctrl+]", "bring_forward"), ("Ctrl+[", "send_backward"),
++]
++EDITOR_SHORTCUT_KEYS = [key for key, _slot in EDITOR_SHORTCUTS]
+ 
+ 
+ class PageScene(QtWidgets.QGraphicsScene):
+@@ -434,6 +459,8 @@ class HandleOverlay(QtWidgets.QGraphicsItem):
+         rotate = target.rotate_point()
+         rect = QtCore.QRectF(0, 0, target.w, target.h).united(
+             QtCore.QRectF(rotate.x() - size, rotate.y() - size, 2 * size, 2 * size))
++        for point in target.handle_points().values():
++            rect = rect.united(QtCore.QRectF(point.x() - size, point.y() - size, 2 * size, 2 * size))
+         return rect.adjusted(-size, -size, size, size)
+ 
+     def shape(self):
+@@ -1038,7 +1065,9 @@ class TextItem(BoxItem):
+     """Text drawn as outlines, so it can have a gradient fill, outline, shadow, a box behind it and a curve."""
+     KIND = "text"
+     LABEL = "Text"
+-    HANDLES = [(0, .5), (1, .5)]    # a text box is as tall as its text, so only the width can be dragged
++    # The side handles change the wrapping width; the corner handles scale the text itself.
++    HANDLES = [(0, 0), (1, 0), (0, 1), (1, 1), (0, .5), (1, .5)]
++    SCALED = ("size", "spacing", "outline_width", "shadow_dist", "shadow_blur")
+ 
+     def __init__(self, width=600, text="Your text"):
+         super().__init__(width, 60)
+@@ -1209,7 +1238,45 @@ class TextItem(BoxItem):
+         self._notify()
+ 
+     def anchor_fraction(self, hx, hy):
+-        return 1 - hx, 0
++        return 1 - hx, (1 - hy if hy != .5 else 0)
++
++    def handle_points(self):
++        points = super().handle_points()
++        size = self.handle_size()
++        if self.h < size * 3.4:
++            # a one-line box is too short for corner and side handles to sit apart: move the side ones just outside
++            points[(0, .5)] = QtCore.QPointF(-size * 1.2, self.h / 2)
++            points[(1, .5)] = QtCore.QPointF(self.w + size * 1.2, self.h / 2)
++        return points
++
++    def begin_gesture(self, gesture):
++        super().begin_gesture(gesture)
++        self.press_style = self.style_dict()
++
++    def _resize_to(self, handle, scene_pos, modifiers):
++        hx, hy = handle
++        if hy == .5:
++            super()._resize_to(handle, scene_pos, modifiers)
++            return
++        inverse, ok = self.press_xf.inverted()
++        if not ok:
++            return
++        local = inverse.map(QtCore.QPointF(scene_pos))
++        w0, h0 = self.press_geom
++        wide = (local.x() if hx == 1 else w0 - local.x()) / max(w0, 1.0)
++        tall = (local.y() if hy == 1 else h0 - local.y()) / max(h0, 1.0)
++        base = self.press_style
++        size = int(round(min(MAX_TEXT_SIZE, max(MIN_TEXT_SIZE, base["size"] * max(wide, tall)))))
++        factor = size / float(base["size"])
++        for key in self.SCALED:
++            setattr(self, key, int(round(base[key] * factor)))
++        self._cache = None
++        self._shadow_cache = None
++        fx, fy = self.anchor_fraction(hx, hy)
++        anchor = self.press_xf.map(QtCore.QPointF(fx * w0, fy * h0))
++        self.apply_size(w0 * factor, 0)
++        after = self.mapToScene(QtCore.QPointF(fx * self.w, fy * self.h))
++        self.setPos(self.pos() + (anchor - after))
+ 
+     # painting
+     def paint_content(self, painter):
+@@ -1270,6 +1337,7 @@ class ShapeItem(BoxItem):
+         self.radius = 0
+         self.ellipse = False
+         self.arrow = False
++        self.line = 11             # arrow line thickness, as a percentage of the arrow's height
+ 
+     def paint_content(self, painter):
+         painter.setPen(Qt.NoPen)
+@@ -1277,7 +1345,7 @@ class ShapeItem(BoxItem):
+         rect = QtCore.QRectF(0, 0, self.w, self.h)
+         if self.arrow:
+             # a thin line with an open arrow head, like the arrows drawn in TikTok
+-            thickness = max(3.0, self.h * 0.11)
++            thickness = max(3.0, self.h * self.line / 100.0)
+             pen = QtGui.QPen(self.color, thickness)
+             pen.setCapStyle(Qt.RoundCap)
+             pen.setJoinStyle(Qt.RoundJoin)
+@@ -1295,13 +1363,14 @@ class ShapeItem(BoxItem):
+ 
+     def extra(self):
+         return {"color": self.color.name(QtGui.QColor.HexArgb), "radius": self.radius, "ellipse": self.ellipse,
+-                "arrow": self.arrow}
++                "arrow": self.arrow, "line": self.line}
+ 
+     def apply_dict(self, data):
+         self.color = QtGui.QColor(data.get("color", "#2a82da"))
+         self.radius = data.get("radius", 0)
+         self.ellipse = data.get("ellipse", False)
+         self.arrow = data.get("arrow", False)
++        self.line = data.get("line", 11)
+         super().apply_dict(data)
+ 
+ 
+@@ -1565,6 +1634,105 @@ class InlineFontComboBox(_InlineListMixin, QtWidgets.QFontComboBox):
+     pass
+ 
+ 
++class SizeCombo(InlineComboBox):
++    """An editable list of sizes that behaves like a spin box (value / setValue / valueChanged)."""
++    valueChanged = pyqtSignal(int)
++
++    def __init__(self, low=MIN_TEXT_SIZE, high=MAX_TEXT_SIZE, sizes=FONT_SIZES, parent=None):
++        super().__init__(parent)
++        self._low, self._high, self._value = low, high, low
++        self.setEditable(True)
++        self.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
++        self.lineEdit().setValidator(QtGui.QIntValidator(0, 99999, self))
++        for size in sizes:
++            self.addItem(str(size), size)
++        self.activated.connect(lambda _=0: self._commit())
++        self.lineEdit().editingFinished.connect(self._commit)
++
++    def value(self):
++        return self._value
++
++    def setValue(self, value):
++        self._value = max(self._low, min(self._high, int(value)))
++        blocked = self.blockSignals(True)
++        index = self.findData(self._value)
++        if index >= 0:
++            self.setCurrentIndex(index)
++        self.setEditText(str(self._value))
++        self.blockSignals(blocked)
++
++    def _commit(self):
++        try:
++            value = max(self._low, min(self._high, int(self.currentText().strip())))
++        except ValueError:
++            value = self._value
++        blocked = self.blockSignals(True)
++        self.setEditText(str(value))
++        self.blockSignals(blocked)
++        if value != self._value:
++            self._value = value
++            self.valueChanged.emit(value)
++
++
++class FitStack(QtWidgets.QWidget):
++    """Like a stacked widget, but only as big as the page showing. (A real one reports the size of its biggest
++    page, which left the properties cards stretched whenever a short page was shown.)"""
++    currentChanged = pyqtSignal(int)
++
++    def __init__(self, parent=None):
++        super().__init__(parent)
++        box = QtWidgets.QVBoxLayout(self)
++        box.setContentsMargins(0, 0, 0, 0)
++        box.setSpacing(0)
++        self._pages = []
++        self._index = -1
++
++    def addWidget(self, page):
++        self._pages.append(page)
++        self.layout().addWidget(page)
++        if self._index < 0:
++            self._index = 0
++        else:
++            page.hide()
++        return len(self._pages) - 1
++
++    def count(self):
++        return len(self._pages)
++
++    def widget(self, index):
++        return self._pages[index] if 0 <= index < len(self._pages) else None
++
++    def currentIndex(self):
++        return self._index
++
++    def currentWidget(self):
++        return self.widget(self._index)
++
++    def setCurrentIndex(self, index):
++        if index == self._index or not 0 <= index < len(self._pages):
++            return
++        old = self.currentWidget()
++        self._index = index
++        if old is not None:
++            old.hide()
++        self._pages[index].show()
++        self.refit()
++        self.currentChanged.emit(index)
++
++    def refit(self):
++        """Tell every layout above (up to the scroll area, if any) that this stack's size changed. A hidden
++        parent would otherwise keep the size it cached for the previous page."""
++        widget = self
++        while widget is not None and not widget.isWindow():
++            widget.updateGeometry()
++            if widget.layout() is not None:
++                widget.layout().invalidate()
++            parent = widget.parentWidget()
++            if parent is not None and isinstance(parent.parentWidget(), QtWidgets.QAbstractScrollArea):
++                break
++            widget = parent
++
++
+ class _PopupGuard(QtCore.QObject):
+     """Keeps a combo box's list open when the mouse release that follows the opening click lands on it."""
+     GRACE_MS = 350
+@@ -1708,6 +1876,7 @@ class CanvasView(QtWidgets.QGraphicsView):
+     files_dropped = pyqtSignal(list, QtCore.QPointF)
+     keys_dropped = pyqtSignal(list, QtCore.QPointF)
+     delete_pressed = pyqtSignal()
++    zoom_changed = pyqtSignal(float)
+ 
+     def __init__(self, scene, parent=None):
+         super().__init__(scene, parent)
+@@ -1717,19 +1886,77 @@ class CanvasView(QtWidgets.QGraphicsView):
+         self.setBackgroundBrush(QtGui.QBrush(QtGui.QColor("#2b2e33")))
+         self.setFrameShape(QtWidgets.QFrame.NoFrame)
+         self.setDragMode(QtWidgets.QGraphicsView.RubberBandDrag)
++        self._user_zoom = False      # the page was zoomed by hand, so resizing the window keeps that zoom
++        self._pan_from = None
++
++    def _zoom_state(self):
++        scene = self.scene()
++        scene.zoom = self.transform().m11()
++        scene.sync_overlay()
++        scene.update()
++        self.zoom_changed.emit(scene.zoom)
+ 
+     def fit(self):
+         scene = self.scene()
+         if scene is None:
+             return
++        self._user_zoom = False
++        self.setTransformationAnchor(QtWidgets.QGraphicsView.AnchorViewCenter)
+         self.fitInView(scene.canvas.adjusted(-70, -70, 70, 70), Qt.KeepAspectRatio)
+-        scene.zoom = self.transform().m11()
+-        scene.sync_overlay()
+-        scene.update()
++        self._zoom_state()
++
++    def zoom_to(self, level, at_cursor=False):
++        level = max(ZOOM_MIN, min(ZOOM_MAX, level))
++        current = self.transform().m11()
++        if current <= 0 or abs(level - current) < 1e-6:
++            return
++        self.setTransformationAnchor(QtWidgets.QGraphicsView.AnchorUnderMouse if at_cursor
++                                     else QtWidgets.QGraphicsView.AnchorViewCenter)
++        factor = level / current
++        self.scale(factor, factor)
++        self._user_zoom = True
++        self._zoom_state()
++
++    def zoom_by(self, factor, at_cursor=False):
++        self.zoom_to(self.transform().m11() * factor, at_cursor)
+ 
+     def resizeEvent(self, event):
+         super().resizeEvent(event)
+-        self.fit()
++        if not self._user_zoom:
++            self.fit()
++
++    def wheelEvent(self, event):
++        if event.modifiers() & Qt.ControlModifier:
++            self.zoom_by(1.15 ** (event.angleDelta().y() / 120.0), True)
++            event.accept()
++            return
++        super().wheelEvent(event)
++
++    def mousePressEvent(self, event):
++        if event.button() == Qt.MiddleButton:       # middle-drag pans a zoomed page
++            self._pan_from = event.pos()
++            self.setCursor(Qt.ClosedHandCursor)
++            event.accept()
++            return
++        super().mousePressEvent(event)
++
++    def mouseMoveEvent(self, event):
++        if self._pan_from is not None:
++            delta = event.pos() - self._pan_from
++            self._pan_from = event.pos()
++            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
++            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
++            event.accept()
++            return
++        super().mouseMoveEvent(event)
++
++    def mouseReleaseEvent(self, event):
++        if event.button() == Qt.MiddleButton and self._pan_from is not None:
++            self._pan_from = None
++            self.unsetCursor()
++            event.accept()
++            return
++        super().mouseReleaseEvent(event)
+ 
+     def keyPressEvent(self, event):
+         key = event.key()
+@@ -1746,6 +1973,14 @@ class CanvasView(QtWidgets.QGraphicsView):
+         if key in (Qt.Key_Delete, Qt.Key_Backspace):
+             self.delete_pressed.emit()
+             return
++        if key in (Qt.Key_Return, Qt.Key_Enter):
++            boxes = [i for i in self.scene().selectedItems() if isinstance(i, BoxItem)]
++            if len(boxes) == 1:
++                self.scene().edit_requested.emit(boxes[0])
++                return
++        if key == Qt.Key_Escape:
++            self.scene().clearSelection()
++            return
+         step = 10 if event.modifiers() & Qt.ShiftModifier else 1
+         delta = {Qt.Key_Left: (-step, 0), Qt.Key_Right: (step, 0), Qt.Key_Up: (0, -step), Qt.Key_Down: (0, step)}.get(key)
+         if delta and self.scene().selectedItems():
+@@ -1801,6 +2036,10 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self._temp_dir = None
+         self._history = []     # [(state json, page being edited)], newest last
+         self._future = []
++        self._clean_key = None      # the design as last saved, opened or started new
++        self._copied_payload = None
++        self._copied_page = None
++        self._paste_count = 0
+ 
+         self.scene = PageScene(self.width_px, self.height_px, self.store, self)
+         self.scene.selectionChanged.connect(self._on_selection_changed)
+@@ -1868,11 +2107,10 @@ class ThumbnailEditor(QtWidgets.QWidget):
+ 
+         for label in self.findChildren(QtWidgets.QLabel):
+             label.setWordWrap(True)
+-        for keys, slot in ((("Ctrl+Z",), self.undo), (("Ctrl+Y", "Ctrl+Shift+Z"), self.redo)):
+-            for key in keys:
+-                shortcut = QShortcut(QKeySequence(key), self)
+-                shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+-                shortcut.activated.connect(slot)
++        for key, name in EDITOR_SHORTCUTS:
++            shortcut = QShortcut(QKeySequence(key), self)
++            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
++            shortcut.activated.connect(getattr(self, name))
+         self._refresh_pages_list()
+         self._refresh_layers()
+         self._on_selection_changed()
+@@ -1905,6 +2143,29 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self.snap_angle_check.toggled.connect(angle_snap.set_enabled)
+         angle_snap.add_listener(self._on_angle_snap)
+         row.addWidget(self.snap_angle_check)
++        zoom_out = QtWidgets.QToolButton()
++        zoom_out.setText("\u2212")
++        zoom_out.setToolTip("Zoom out (Ctrl+-, or Ctrl+scroll)")
++        zoom_out.clicked.connect(self.zoom_out)
++        self.zoom_button = QtWidgets.QToolButton()
++        self.zoom_button.setToolTip("Zoom. Ctrl+0 fits the page, Ctrl+1 shows it at full size. Middle-drag moves a zoomed page.")
++        self.zoom_button.setPopupMode(QtWidgets.QToolButton.InstantPopup)
++        self.zoom_button.setMinimumWidth(64)
++        zoom_menu = QtWidgets.QMenu(self.zoom_button)
++        zoom_menu.addAction("Fit page", self.zoom_fit)
++        zoom_menu.addAction("Full size (100%)", self.zoom_actual)
++        zoom_menu.addSeparator()
++        for percent in (25, 50, 75, 150, 200, 400):
++            zoom_menu.addAction("%d%%" % percent, lambda p=percent: self.view.zoom_to(p / 100.0))
++        self.zoom_button.setMenu(zoom_menu)
++        zoom_in = QtWidgets.QToolButton()
++        zoom_in.setText("+")
++        zoom_in.setToolTip("Zoom in (Ctrl+=, or Ctrl+scroll)")
++        zoom_in.clicked.connect(self.zoom_in)
++        for widget in (zoom_out, self.zoom_button, zoom_in):
++            row.addWidget(widget)
++        self.view.zoom_changed.connect(self._on_zoom)
++        self._on_zoom(self.view.transform().m11())
+         row.addStretch(1)
+         for text, slot in (("Open design...", self.open_design), ("Save design...", self.save_design)):
+             button = QtWidgets.QPushButton(text)
+@@ -2179,7 +2440,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         props_title = QtWidgets.QLabel("PROPERTIES")
+         props_title.setObjectName("paneTitle")
+         col.addWidget(props_title)
+-        self.props_stack = QtWidgets.QStackedWidget()
++        self.props_stack = FitStack()
+         self._build_properties()
+         scroll = QtWidgets.QScrollArea()
+         scroll.setWidgetResizable(True)
+@@ -2241,13 +2502,12 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         common.add(SliderField("Rotation", self.rot_spin, "°", snaps=(-180, -135, -90, -45, 0, 45, 90, 135, 180)))
+         common.add(SliderField("Opacity", self.opacity_spin, "%", snaps=(0, 25, 50, 75, 100)))
+         outer.addWidget(common)
+-        self.kind_stack = QtWidgets.QStackedWidget()
++        self.kind_stack = FitStack()
+         outer.addWidget(self.kind_stack)
+         outer.addStretch(1)
+         self.kind_stack.addWidget(self._image_props())
+         self.kind_stack.addWidget(self._text_props())
+         self.kind_stack.addWidget(self._shape_props())
+-        self._size_to_current(self.kind_stack)
+         self.props_stack.addWidget(item_page)
+ 
+     @staticmethod
+@@ -2269,6 +2529,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         column.setSpacing(8)
+         for card in cards:
+             column.addWidget(card)
++        column.addStretch(1)
+         return widget
+ 
+     def _image_props(self):
+@@ -2310,8 +2571,9 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         edit.clicked.connect(lambda: self._edit_item(self.single_item()))
+         self.font_combo = InlineFontComboBox()
+         self.font_combo.currentFontChanged.connect(lambda _=None: None if self._loading else self._apply_text())
+-        self.size_spin = self._spin(8, 600, self._apply_text)
+-        self.size_spin.setSuffix(" px")
++        self.size_spin = SizeCombo()
++        self.size_spin.setToolTip("Type a size or pick one from the list")
++        self.size_spin.valueChanged.connect(lambda _=0: None if self._loading else self._apply_text())
+         self.bold_check = QtWidgets.QPushButton("B")
+         self.italic_check = QtWidgets.QPushButton("I")
+         for toggle, bold, italic in ((self.bold_check, True, False), (self.italic_check, False, True)):
+@@ -2348,7 +2610,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         text_card = Card("Text")
+         text_card.add(edit)
+         text_card.add_labeled("Font", self.font_combo)
+-        text_card.add_pair("Size", self.size_spin, "Align", self.align_combo)
++        text_card.add_pair("Size (px)", self.size_spin, "Align", self.align_combo)
+         style_row = QtWidgets.QHBoxLayout()
+         style_row.setSpacing(6)
+         style_row.addWidget(self.bold_check)
+@@ -2387,17 +2649,29 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self.shape_color = ColorButton("#2a82da")
+         self.shape_color.changed.connect(lambda _c: self._apply_shape())
+         self.shape_radius_spin = self._spin(0, 1000, self._apply_shape)
++        self.shape_line_spin = self._spin(2, 50, self._apply_shape)
+         self.ellipse_check = QtWidgets.QCheckBox("Circle / ellipse")
+-        self.ellipse_check.toggled.connect(lambda _=False: None if self._loading else self._apply_shape())
+-        self.arrow_check = QtWidgets.QCheckBox("Arrow (points right; rotate it)")
+-        self.arrow_check.toggled.connect(lambda _=False: None if self._loading else self._apply_shape())
++        self.arrow_check = QtWidgets.QCheckBox("Arrow (points right)")
++        for check in (self.ellipse_check, self.arrow_check):
++            check.toggled.connect(lambda _=False: None if self._loading else self._apply_shape())
++            check.toggled.connect(lambda _=False: self._update_shape_rows())
+         card = Card("Shape")
+         card.add_labeled("Colour", self.shape_color)
+-        card.add(SliderField("Corner radius", self.shape_radius_spin, " px"))
++        self.shape_radius_field = card.add(SliderField("Corner radius", self.shape_radius_spin, " px"))
++        self.shape_line_field = card.add(SliderField("Line thickness", self.shape_line_spin, " %"))
+         card.add(self.ellipse_check)
+         card.add(self.arrow_check)
++        self._update_shape_rows()
+         return self._cards_page(card)
+ 
++    def _update_shape_rows(self):
++        """Only show the controls that mean something for the kind of shape (an arrow has no corners)."""
++        arrow, ellipse = self.arrow_check.isChecked(), self.ellipse_check.isChecked()
++        self.shape_radius_field.setVisible(not arrow and not ellipse)
++        self.shape_line_field.setVisible(arrow)
++        self.ellipse_check.setVisible(not arrow)
++        self.kind_stack.refit()
++
+     # ------------------------------------------------------------------ canvas size
+     def _on_preset(self, index):
+         size = self.preset_combo.itemData(index)
+@@ -2449,6 +2723,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self._commit_timer.stop()
+         self._history, self._future = [], []
+         self.commit()
++        self._clean_key = self._history[-1][0] if self._history else None
+ 
+     def _update_history_buttons(self):
+         self.undo_button.setEnabled(len(self._history) > 1)
+@@ -3220,12 +3495,148 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self._schedule_thumb()
+         self._changed(True)
+ 
++    def _add_items(self, items):
++        """Add several items on top of the page and leave them all selected."""
++        top = max([i.zValue() for i in self.scene.content_items()] + [0])
++        self.scene.clearSelection()
++        for number, item in enumerate(items, 1):
++            item.setZValue(top + number)
++            self.scene.addItem(item)
++            item.setSelected(True)
++        self._refresh_layers()
++        self._schedule_thumb()
++        self._changed(True)
++
+     def duplicate_selected(self):
+-        for item in [i for i in self.scene.selectedItems() if isinstance(i, BoxItem)]:
++        copies = []
++        for item in sorted(self.selected_boxes(), key=lambda i: i.zValue()):
+             copy = item_from_dict(item.to_dict())
+             if copy is not None:
+                 copy.setPos(item.pos() + QtCore.QPointF(30, 30))
+-                self._add_item(copy)
++                copies.append(copy)
++        if copies:
++            self._add_items(copies)
++
++    # copy / cut / paste: the clipboard holds the items themselves, so they can go onto another page
++    def copy_selected(self):
++        boxes = sorted(self.selected_boxes(), key=lambda i: i.zValue())
++        if not boxes:
++            return False
++        payload = json.dumps([box.to_dict() for box in boxes]).encode("utf-8")
++        mime = QtCore.QMimeData()
++        mime.setData(CLIP_MIME, payload)
++        words = [b.text for b in boxes if isinstance(b, TextItem) and b.text]
++        if words:
++            mime.setText("\n".join(words))
++        QtWidgets.QApplication.clipboard().setMimeData(mime)
++        self._copied_payload, self._copied_page, self._paste_count = payload, self.current, 0
++        return True
++
++    def cut_selected(self):
++        if self.copy_selected():
++            self.delete_selected()
++
++    def paste(self):
++        mime = QtWidgets.QApplication.clipboard().mimeData()
++        if mime is None:
++            return
++        if mime.hasFormat(CLIP_MIME):
++            payload = bytes(mime.data(CLIP_MIME))
++            try:
++                entries = json.loads(payload.decode("utf-8"))
++            except ValueError:
++                return
++            if payload != self._copied_payload:      # copied in another window or session
++                self._copied_payload, self._copied_page, self._paste_count = payload, None, 0
++            # the first paste on a different page goes to the same spot; anything else steps aside a little
++            step = 30 * (self._paste_count + (1 if self.current == self._copied_page else 0))
++            self._paste_count += 1
++            items = []
++            for data in entries:
++                item = item_from_dict(data)
++                if item is not None:
++                    item.setPos(item.pos() + QtCore.QPointF(step, step))
++                    items.append(item)
++            if items:
++                self._add_items(items)
++        elif mime.hasImage():
++            image = QtGui.QImage(mime.imageData())
++            if not image.isNull():
++                key = self.store.add_image(image, "frame")
++                self.store.labels[key] = "Pasted picture"
++                self.use_image(key)
++        elif mime.hasText() and mime.text().strip():
++            self.add_text(mime.text().strip())
++
++    def select_all(self):
++        for item in self.scene.content_items():
++            if item.isVisible():
++                item.setSelected(True)
++
++    def bring_forward(self):
++        self.move_layer(1)
++
++    def send_backward(self):
++        self.move_layer(-1)
++
++    # zoom
++    def zoom_in(self):
++        self.view.zoom_by(1.25)
++
++    def zoom_out(self):
++        self.view.zoom_by(1 / 1.25)
++
++    def zoom_fit(self):
++        self.view.fit()
++
++    def zoom_actual(self):
++        self.view.zoom_to(1.0)
++
++    def _on_zoom(self, zoom):
++        self.zoom_button.setText("%d%%" % round(zoom * 100))
++
++    # a fresh design (File > New project). Saved templates and text styles live in the user's folder and stay.
++    def is_dirty(self):
++        self.commit()
++        return bool(self._history) and self._history[-1][0] != self._clean_key
++
++    def confirm_new_design(self, parent=None):
++        """Offer to save the design before it is cleared. True when it is fine to go ahead."""
++        if not self.is_dirty():
++            return True
++        box = QtWidgets.QMessageBox(parent or self)
++        box.setWindowTitle("Thumbnail design")
++        box.setText("The thumbnail design has unsaved changes.")
++        box.setInformativeText("Your saved templates and text styles are kept either way.")
++        save = box.addButton("Save design...", QtWidgets.QMessageBox.AcceptRole)
++        discard = box.addButton("Discard", QtWidgets.QMessageBox.DestructiveRole)
++        box.addButton(QtWidgets.QMessageBox.Cancel)
++        box.exec_()
++        clicked = box.clickedButton()
++        if clicked is save:
++            return self.save_design()
++        return clicked is discard
++
++    def new_design(self):
++        self.scene.clearSelection()
++        self.store.images.clear()
++        self.store.pixmaps.clear()
++        self.store.labels.clear()
++        self.library = []
++        self.library_list.clear()
++        self.frame_keys = []
++        self.frames_list.clear()
++        self._restoring = True
++        try:
++            self.pages = [{"bg": "#ffffff", "items": []}]
++            self.current = 0
++            self.set_canvas_size(CANVAS_PRESETS[0][1], CANVAS_PRESETS[0][2])
++            self._sync_preset_combo()
++            self._load_page(0)
++            self._refresh_pages_list()
++        finally:
++            self._restoring = False
++        self._reset_history()
+ 
+     def selected_boxes(self):
+         return [i for i in self.scene.selectedItems() if isinstance(i, BoxItem)]
+@@ -3292,6 +3703,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+                 self.kind_stack.setCurrentIndex(2)
+                 self.shape_color.set_color(item.color)
+                 self.shape_radius_spin.setValue(int(item.radius))
++                self.shape_line_spin.setValue(int(item.line))
+                 self.ellipse_check.setChecked(item.ellipse)
+                 self.arrow_check.setChecked(item.arrow)
+                 self._base_shape = self._read_shape_style()
+@@ -3317,6 +3729,13 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         self._loading = True
+         try:
+             self._load_common(item)
++            if isinstance(item, TextItem) and item.gesture is not None:
++                self.size_spin.setValue(int(item.size))
++                self.spacing_spin.setValue(int(item.spacing))
++                self.outline_spin.setValue(int(item.outline_width))
++                self.shadow_spin.setValue(int(item.shadow_dist))
++                self.shadow_blur_spin.setValue(int(item.shadow_blur))
++                self._base_text = self._read_text_style()
+         finally:
+             self._loading = False
+         self._schedule_thumb()
+@@ -3436,6 +3855,7 @@ class ThumbnailEditor(QtWidgets.QWidget):
+ 
+     def _read_shape_style(self):
+         return {"color": self.shape_color.color(), "radius": self.shape_radius_spin.value(),
++                "line": self.shape_line_spin.value(),
+                 "ellipse": self.ellipse_check.isChecked(), "arrow": self.arrow_check.isChecked()}
+ 
+     def _apply_shape(self):
+@@ -3526,11 +3946,14 @@ class ThumbnailEditor(QtWidgets.QWidget):
+         path, _filter = QtWidgets.QFileDialog.getSaveFileName(self, "Save design", "design.osthumb",
+                                                               "Thumbnail design (*.osthumb)")
+         if not path:
+-            return
++            return False
+         if not path.endswith(".osthumb"):
+             path += ".osthumb"
+         with open(path, "w", encoding="utf-8") as handle:
+             json.dump(self.design_dict(), handle)
++        self.commit()
++        self._clean_key = self._history[-1][0] if self._history else None
++        return True
+ 
+     def open_design(self):
+         path, _filter = QtWidgets.QFileDialog.getOpenFileName(self, "Open design", "",
+-- 
+2.36.0.windows.1
+

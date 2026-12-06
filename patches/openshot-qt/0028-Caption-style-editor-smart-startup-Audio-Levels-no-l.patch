@@ -1,0 +1,1287 @@
+From 4177a81a72d67d9692949eb83c03498c343eeeb2 Mon Sep 17 00:00:00 2001
+From: Kweku <kwekuappiah11@gmail.com>
+Date: Thu, 19 Nov 2026 19:22:24 +0000
+Subject: [PATCH 28/35] Caption style editor, smart startup, Audio Levels no
+ longer covers the Audio tab
+
+- Caption styles (classes/caption_styles.py): built-in caption looks plus
+  your own saved styles (font, capitals, size, letter spacing, colours,
+  outline, background box, position and line width), stored for every
+  project. The picture editor's text styles stay available. A style editor
+  with a live preview on the current frame opens from the Audio tab
+  ("Edit..."); "Apply to all captions" restyles and moves the existing
+  captions in one undo step.
+- Smart startup (classes/smart_startup.py): when there is no backup to
+  recover, the last project reopens unless it is finished - exported, or
+  its export sent with LocalSend, and not edited since. A note says why and
+  offers a new project. Preference: "Reopen an unfinished project on
+  startup".
+- The Audio tab's pages scroll, and Audio Levels opens as a short strip
+  below the inspector tabs, so the two no longer overlap.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/classes/caption_styles.py       | 262 ++++++++++++++++
+ src/classes/smart_startup.py        | 274 +++++++++++++++++
+ src/settings/_default.settings      |   7 +
+ src/windows/audio_panel.py          |  99 ++++--
+ src/windows/caption_style_editor.py | 451 ++++++++++++++++++++++++++++
+ src/windows/main_window.py          |   5 +
+ src/windows/shell/__init__.py       |  27 ++
+ src/windows/shell/export_panel.py   |   5 +
+ 8 files changed, 1107 insertions(+), 23 deletions(-)
+ create mode 100644 src/classes/caption_styles.py
+ create mode 100644 src/classes/smart_startup.py
+ create mode 100644 src/windows/caption_style_editor.py
+
+diff --git a/src/classes/caption_styles.py b/src/classes/caption_styles.py
+new file mode 100644
+index 0000000..f16903e
+--- /dev/null
++++ b/src/classes/caption_styles.py
+@@ -0,0 +1,262 @@
++"""
++ @file
++ @brief Caption styles: named looks for auto captions, saved for every project.
++
++ A caption style holds the font, colours, outline, background box, size, capitals and where the captions sit on
++ the picture. Sizes are kept relative to the picture (font size as a percentage of the short side, outline and
++ corners in pixels of a 1080 px picture) so one style works for vertical and landscape projects alike.
++
++ Styles come from three places, in this order:
++   - built-in caption styles (read-only),
++   - styles you saved (stored in USER_PATH/caption_styles.json, editable),
++   - the text styles of the picture editor (read-only; converted the way captions always used them).
++"""
++
++import copy
++import json
++import os
++
++from classes.logger import log
++
++DEFAULT_ID = "builtin:tt-classic"
++
++# Every caption style has all of these keys.
++DEFAULT = {
++    "font_family": "Manrope ExtraBold", "font_bold": False, "font_italic": False,
++    "size": 7.0,                 # % of the picture's short side
++    "letter_spacing": 0,
++    "color": "#ffffffff",
++    "stroke": "#ff000000", "stroke_width": 0.0,   # outline, px on a 1080 px picture
++    "background": "#00000000", "background_padding": 12, "background_corner": 0,
++    "alignment": "center",
++    "uppercase": False,
++    "position": "bottom",        # bottom | middle | top
++    "offset": 28.0,              # % of the picture height from that edge (middle: + moves down)
++    "width": 86.0,               # % of the picture width the lines may use
++}
++
++BUILTIN = [
++    {"id": "caption:clean", "name": "Clean White",
++     "style": {"font_family": "Manrope ExtraBold", "stroke_width": 5, "stroke": "#ff000000"}},
++    {"id": "caption:bold-yellow", "name": "Bold Yellow",
++     "style": {"font_family": "Manrope ExtraBold", "color": "#ffffe600", "stroke_width": 8, "uppercase": True,
++               "size": 7.5}},
++    {"id": "caption:big-pop", "name": "Big Pop",
++     "style": {"font_family": "Manrope ExtraBold", "size": 9.5, "uppercase": True, "stroke_width": 10,
++               "letter_spacing": 1, "offset": 34}},
++    {"id": "caption:black-box", "name": "Black Box",
++     "style": {"font_family": "Manrope ExtraBold", "background": "#d9000000", "background_corner": 14,
++               "background_padding": 16, "size": 6}},
++    {"id": "caption:white-box", "name": "White Box",
++     "style": {"font_family": "Manrope ExtraBold", "color": "#ff111111", "background": "#ffffffff",
++               "background_corner": 18, "background_padding": 16, "size": 6}},
++    {"id": "caption:subtitle", "name": "Film Subtitle",
++     "style": {"font_family": "", "font_bold": True, "size": 4.6, "stroke_width": 3, "offset": 7, "width": 90}},
++    {"id": "caption:top", "name": "Top Banner",
++     "style": {"font_family": "Manrope ExtraBold", "position": "top", "offset": 12, "uppercase": True,
++               "background": "#ffe5252a", "background_corner": 10, "background_padding": 14, "size": 6}},
++]
++
++
++def _path():
++    from classes import info
++    return os.path.join(info.USER_PATH, "caption_styles.json")
++
++
++def _load():
++    try:
++        with open(_path(), encoding="utf-8") as handle:
++            data = json.load(handle)
++        if isinstance(data, dict) and isinstance(data.get("styles"), list):
++            return data
++    except OSError:
++        pass
++    except ValueError:
++        log.warning("caption_styles.json could not be read; keeping it aside", exc_info=True)
++        try:
++            os.replace(_path(), _path() + ".corrupt")
++        except OSError:
++            pass
++    return {"styles": [], "selected": DEFAULT_ID}
++
++
++def _save(data):
++    try:
++        os.makedirs(os.path.dirname(_path()), exist_ok=True)
++        temp = _path() + ".tmp"
++        with open(temp, "w", encoding="utf-8") as handle:
++            json.dump(data, handle, indent=1)
++        os.replace(temp, _path())
++    except OSError:
++        log.warning("Could not save caption styles", exc_info=True)
++
++
++def complete(style):
++    """A full caption style (every key present) from a partial one."""
++    full = copy.deepcopy(DEFAULT)
++    full.update({k: v for k, v in (style or {}).items() if k in DEFAULT})
++    return full
++
++
++def from_text_style(text_style):
++    """Caption style from a picture-editor text style (the way captions used them before styles existed)."""
++    s = text_style or {}
++    style = {"font_family": s.get("family") or "", "font_bold": bool(s.get("bold")),
++             "font_italic": bool(s.get("italic")), "color": s.get("color", "#ffffffff"),
++             "stroke": s.get("outline_color", "#ff000000"),
++             "stroke_width": min(12.0, float(s.get("outline_width", 0) or 0) * 0.6),
++             "letter_spacing": s.get("spacing", 0) or 0}
++    if s.get("box"):
++        style.update(background=s.get("box_color", "#ff000000"), background_corner=s.get("box_radius", 0))
++    return complete(style)
++
++
++def _text_styles():
++    """The picture editor's text styles (built-in and saved), as read-only caption styles."""
++    entries = []
++    try:
++        from windows.thumbnail_editor import TEXT_PRESETS, TemplateStore
++        for preset in TEXT_PRESETS:
++            entries.append({"id": preset["id"], "name": preset["name"], "group": "text", "builtin": True,
++                            "style": from_text_style(preset["style"])})
++        for entry in TemplateStore().entries("text"):
++            entries.append({"id": entry["id"], "name": entry.get("name", "Text style") + " *", "group": "text",
++                            "builtin": True, "style": from_text_style(entry.get("style"))})
++    except Exception:    # pylint: disable=broad-except
++        log.debug("Text styles unavailable for captions", exc_info=True)
++    return entries
++
++
++def all_styles():
++    """Every caption style: built-in, yours, then the picture editor's text styles."""
++    result = [{"id": b["id"], "name": b["name"], "group": "caption", "builtin": True, "style": complete(b["style"])}
++              for b in BUILTIN]
++    for entry in _load()["styles"]:
++        if entry.get("id"):
++            result.append({"id": entry["id"], "name": entry.get("name") or "My style", "group": "yours",
++                           "builtin": False, "style": complete(entry.get("style"))})
++    result += _text_styles()
++    return result
++
++
++def get(style_id):
++    """The style with this id, or the default one."""
++    styles = all_styles()
++    found = next((s for s in styles if s["id"] == style_id), None)
++    return found or next((s for s in styles if s["id"] == DEFAULT_ID), styles[0])
++
++
++def selected_id():
++    return _load().get("selected") or DEFAULT_ID
++
++
++def set_selected(style_id):
++    data = _load()
++    if data.get("selected") != style_id:
++        data["selected"] = style_id
++        _save(data)
++
++
++def save_user(name, style, style_id=None):
++    """Save one of your styles (a new one when style_id is None). Returns its id."""
++    import uuid
++    data = _load()
++    entry = next((e for e in data["styles"] if e.get("id") == style_id), None) if style_id else None
++    if entry is None:
++        entry = {"id": "mine:" + uuid.uuid4().hex[:10]}
++        data["styles"].append(entry)
++    entry["name"] = (name or "My style").strip() or "My style"
++    entry["style"] = complete(style)
++    _save(data)
++    return entry["id"]
++
++
++def delete_user(style_id):
++    data = _load()
++    data["styles"] = [e for e in data["styles"] if e.get("id") != style_id]
++    if data.get("selected") == style_id:
++        data["selected"] = DEFAULT_ID
++    _save(data)
++
++
++def unique_name(base):
++    names = {s["name"] for s in all_styles()}
++    if base not in names:
++        return base
++    number = 2
++    while "%s %d" % (base, number) in names:
++        number += 1
++    return "%s %d" % (base, number)
++
++
++# ---------------------------------------------------------------- applying a style
++def caption_words(text_style):
++    """The words of an existing caption, as transcribed (undoing capitals a style added)."""
++    text = text_style.get("text", "")
++    original = text_style.get("caption_text")
++    if original and text in (original, original.upper()):
++        return original
++    return text
++
++
++def native_style(style, width, height, words=""):
++    """A native text-clip style (classes/direct_text.py) for one caption."""
++    from classes.direct_text import default_font_family, default_text
++    s = complete(style)
++    short = float(min(width, height))
++    scale = short / 1080.0
++    native = default_text(width, height)
++    text = words or "Caption"
++    native.update(
++        text=text.upper() if s["uppercase"] else text, caption_text=text,
++        font_family=s["font_family"] or default_font_family(),
++        font_bold=bool(s["font_bold"]), font_italic=bool(s["font_italic"]),
++        font_size=max(12, round(short * float(s["size"]) / 100.0)),
++        letter_spacing=float(s["letter_spacing"] or 0) * scale,
++        alignment=s["alignment"] if s["alignment"] in ("left", "center", "right") else "center",
++        color=s["color"], stroke=s["stroke"],
++        stroke_width=round(float(s["stroke_width"] or 0) * scale, 1),
++        background=s["background"],
++        background_padding=round(float(s["background_padding"] or 0) * scale),
++        background_corner=round(float(s["background_corner"] or 0) * scale),
++        width=max(64, round(width * float(s["width"]) / 100.0)), height=max(64, round(height / 8)))
++    return native
++
++
++# style keys copied onto an existing caption when it is restyled (its words stay)
++RESTYLE_KEYS = ("font_family", "font_bold", "font_italic", "font_size", "letter_spacing", "alignment", "color",
++                "stroke", "stroke_width", "background", "background_padding", "background_corner", "width")
++
++
++def place(clip_data, style):
++    """Put a caption clip where the style says (gravity + vertical offset), replacing any position keyframes."""
++    import openshot
++    s = complete(style)
++    offset = float(s["offset"] or 0) / 100.0
++    gravity, y = {"top": (openshot.GRAVITY_TOP, offset),
++                  "middle": (openshot.GRAVITY_CENTER, offset)}.get(s["position"], (openshot.GRAVITY_BOTTOM, -offset))
++    clip_data["gravity"] = gravity
++    points = (clip_data.get("location_y") or {}).get("Points") or []
++    first = copy.deepcopy(points[0]) if points else {"co": {"X": 1.0, "Y": 0.0}, "interpolation": 2}
++    first["co"]["Y"] = y
++    clip_data["location_y"] = {"Points": [first]}
++    location_x = (clip_data.get("location_x") or {}).get("Points") or []
++    if location_x:
++        x_point = copy.deepcopy(location_x[0])
++        x_point["co"]["Y"] = 0.0
++        clip_data["location_x"] = {"Points": [x_point]}
++    return clip_data
++
++
++def box_rect(style, width, height, box_width, box_height):
++    """Where a caption box of this size sits on a width x height picture (for previews)."""
++    s = complete(style)
++    offset = float(s["offset"] or 0) / 100.0 * height
++    x = (width - box_width) / 2.0
++    if s["position"] == "top":
++        y = offset
++    elif s["position"] == "middle":
++        y = (height - box_height) / 2.0 + offset
++    else:
++        y = height - box_height - offset
++    return x, y
+diff --git a/src/classes/smart_startup.py b/src/classes/smart_startup.py
+new file mode 100644
+index 0000000..ff5c848
+--- /dev/null
++++ b/src/classes/smart_startup.py
+@@ -0,0 +1,274 @@
++"""
++ @file
++ @brief Smart startup: reopen the last project when it isn't finished.
++
++ A project counts as finished once its timeline has been exported, or an export of it has been sent with
++ LocalSend, and it hasn't been edited since. When the editor starts without a project to open (and there's no
++ crash backup to recover), the most recent project is opened again if it isn't finished; otherwise the editor
++ starts with a new project as before. Preferences > General > "Reopen an unfinished project on startup".
++
++ What is finished is kept in USER_PATH/project_status.json, keyed by project file path.
++"""
++
++import json
++import os
++import time
++
++from classes.app import get_app
++from classes.logger import log
++from classes.updates import UpdateInterface
++
++SETTING = "reopen-unfinished-project"
++# Project keys that change without the timeline changing (export settings, undo history bookkeeping)
++IGNORED_KEYS = {"export_settings", "export_path", "history"}
++SETTLE_SECONDS = 4.0     # changes made automatically just after a project opens don't count as edits
++
++
++def _path():
++    from classes import info
++    return os.path.join(info.USER_PATH, "project_status.json")
++
++
++def _key(path):
++    return os.path.normcase(os.path.abspath(path)) if path else ""
++
++
++def _load():
++    try:
++        with open(_path(), encoding="utf-8") as handle:
++            data = json.load(handle)
++        if isinstance(data, dict) and isinstance(data.get("projects"), dict):
++            return data
++    except (OSError, ValueError):
++        pass
++    return {"projects": {}}
++
++
++def _save(data):
++    try:
++        os.makedirs(os.path.dirname(_path()), exist_ok=True)
++        # keep the 200 most recently touched projects
++        projects = data["projects"]
++        if len(projects) > 200:
++            keep = sorted(projects, key=lambda k: projects[k].get("touched", 0), reverse=True)[:200]
++            data["projects"] = {k: projects[k] for k in keep}
++        temp = _path() + ".tmp"
++        with open(temp, "w", encoding="utf-8") as handle:
++            json.dump(data, handle, indent=1)
++        os.replace(temp, _path())
++    except OSError:
++        log.warning("Could not save project status", exc_info=True)
++
++
++def _current_path():
++    try:
++        return get_app().project.current_filepath or ""
++    except Exception:    # pylint: disable=broad-except
++        return ""
++
++
++def status(path):
++    return _load()["projects"].get(_key(path))
++
++
++def is_finished(path):
++    entry = status(path)
++    return bool(entry and entry.get("finished") and not entry.get("edited_after"))
++
++
++def mark_finished(how, files=()):
++    """The open project's timeline was exported (how="export") or an export of it was sent (how="localsend")."""
++    path = _current_path()
++    if not path:
++        return
++    data = _load()
++    entry = data["projects"].setdefault(_key(path), {})
++    now = time.time()
++    entry.update(finished=now, how=how, edited_after=False, touched=now, path=path)
++    names = set(entry.get("exports") or [])
++    names.update(os.path.basename(f) for f in files if f)
++    entry["exports"] = sorted(names)[-50:]
++    _save(data)
++    log.info("Project marked finished (%s): %s", how, path)
++
++
++def _mark_edited():
++    path = _current_path()
++    if not path:
++        return
++    data = _load()
++    entry = data["projects"].get(_key(path))
++    if entry and entry.get("finished") and not entry.get("edited_after"):
++        entry["edited_after"] = True
++        entry["touched"] = time.time()
++        _save(data)
++        log.info("Project edited after it was finished: %s", path)
++
++
++class _EditWatcher(UpdateInterface):
++    """Notices the first real edit after a project was finished (one file write, then it stays quiet)."""
++
++    def __init__(self):
++        self.opened = 0.0
++        self.armed = False       # True while the open project is finished and unedited
++
++    def changed(self, action):
++        try:
++            if action.type == "load":
++                self.opened = time.time()
++                self.armed = None    # decided on the next edit, once the new path is known
++                return
++            if action.type not in ("insert", "update", "delete"):
++                return
++            key = action.key or []
++            if key and str(key[0]) in IGNORED_KEYS:
++                return
++            if get_app().updates.ignore_history or time.time() - self.opened < SETTLE_SECONDS:
++                return
++            if self.armed is None:
++                self.armed = is_finished(_current_path())
++            if self.armed:
++                self.armed = False
++                _mark_edited()
++        except Exception:    # pylint: disable=broad-except
++            log.debug("Smart startup edit check failed", exc_info=True)
++
++
++_watcher = _EditWatcher()
++
++
++def rearm():
++    """Called after a project was marked finished: the next edit marks it unfinished again."""
++    _watcher.armed = True
++    _watcher.opened = 0.0
++
++
++# ---------------------------------------------------------------- hooks
++def install(window):
++    """Listen for edits and finished LocalSend transfers (called once by the editor shell)."""
++    updates = get_app().updates
++    if _watcher not in updates.updateListeners:
++        updates.add_listener(_watcher)
++    manager = getattr(window, "localsend", None)
++    if manager is not None and hasattr(manager, "finished"):
++        manager.finished.connect(_transfer_finished)
++
++
++def watch_export(dialog):
++    """Mark the project finished when this Export dialog completes an export successfully."""
++    state = {"path": ""}
++    try:
++        dialog.ExportEnded.connect(lambda path: state.__setitem__("path", path or ""))
++    except Exception:    # pylint: disable=broad-except
++        return
++    original = dialog.celebrate_export
++
++    def celebrate(*args, **kwargs):
++        try:
++            mark_finished("export", [state["path"]])
++            rearm()
++        except Exception:    # pylint: disable=broad-except
++            log.debug("Could not mark the project finished", exc_info=True)
++        return original(*args, **kwargs)
++
++    dialog.celebrate_export = celebrate
++
++
++def _transfer_finished(transfer, error):
++    """A LocalSend transfer ended: sending an export of the open project finishes it."""
++    try:
++        if error or getattr(transfer, "direction", "") != "send":
++            return
++        files = getattr(transfer, "files", {}) or {}
++        names = [str(f.get("fileName", "")) for f in files.values() if isinstance(f, dict)]
++        path = _current_path()
++        if not path or not names:
++            return
++        entry = status(path) or {}
++        exported = set(entry.get("exports") or [])
++        project_name = os.path.splitext(os.path.basename(path))[0].lower()
++        if any(name in exported or (project_name and name.lower().startswith(project_name)) for name in names):
++            mark_finished("localsend", names)
++            rearm()
++    except Exception:    # pylint: disable=broad-except
++        log.debug("Smart startup could not read the LocalSend transfer", exc_info=True)
++
++
++# ---------------------------------------------------------------- startup
++def project_to_reopen():
++    """The last project, when it exists and isn't finished (and the preference is on); else None."""
++    settings = get_app().get_settings()
++    try:
++        if settings.get(SETTING) is False:
++            return None
++    except Exception:    # pylint: disable=broad-except
++        pass
++    recent = settings.get("recent_projects") or []
++    if not recent:
++        return None
++    path = recent[-1]
++    if not path or not os.path.isfile(path) or not path.lower().endswith(".osp"):
++        return None
++    if is_finished(path):
++        log.info("Last project is finished (exported or sent); starting a new one: %s", path)
++        return None
++    return path
++
++
++def reopen_unfinished(window):
++    """Open the last project if it isn't finished. True when it was opened."""
++    try:
++        path = project_to_reopen()
++        if not path:
++            return False
++        log.info("Smart startup: reopening the unfinished project %s", path)
++        window.OpenProjectSignal.emit(path)
++        from qt_api import QTimer
++        QTimer.singleShot(1200, lambda: _notice(window, path))
++        return True
++    except Exception:    # pylint: disable=broad-except
++        log.error("Smart startup could not reopen the last project", exc_info=True)
++        return False
++
++
++def _notice(window, path):
++    """A short note at the bottom of the window, with a way out to a new project."""
++    try:
++        from qt_api import QFrame, QHBoxLayout, QLabel, QPushButton, QTimer
++        if _current_path() and _key(_current_path()) != _key(path):
++            return
++        entry = status(path) or {}
++        name = os.path.splitext(os.path.basename(path))[0]
++        reason = "it was changed after its last export" if entry.get("edited_after") else "it hasn't been exported yet"
++        frame = QFrame(window)
++        frame.setObjectName("shellNotice")
++        frame.setStyleSheet("QFrame#shellNotice{background:#1B2433;border:1px solid #2F4A73;border-radius:8px;}"
++                            "QFrame#shellNotice QLabel{color:#E8EEF8;}")
++        line = QHBoxLayout(frame)
++        line.setContentsMargins(14, 8, 8, 8)
++        line.setSpacing(10)
++        line.addWidget(QLabel("Reopened “%s”: %s." % (name, reason)))
++        new_button = QPushButton("New project")
++        close_button = QPushButton("OK")
++        line.addWidget(new_button)
++        line.addWidget(close_button)
++        close_button.clicked.connect(frame.hide)
++
++        def start_new():
++            frame.hide()
++            action = getattr(window, "actionNew", None)
++            if action is not None:
++                action.trigger()
++        new_button.clicked.connect(start_new)
++        frame.adjustSize()
++        frame.move(max(8, (window.width() - frame.width()) // 2), max(8, window.height() - frame.height() - 36))
++        frame.show()
++        frame.raise_()
++        def expire():
++            try:
++                frame.deleteLater()
++            except RuntimeError:     # already closed
++                pass
++        QTimer.singleShot(12000, expire)
++    except Exception:    # pylint: disable=broad-except
++        log.debug("Could not show the reopen notice", exc_info=True)
+diff --git a/src/settings/_default.settings b/src/settings/_default.settings
+index 204f57b..27d9923 100644
+--- a/src/settings/_default.settings
++++ b/src/settings/_default.settings
+@@ -8,6 +8,13 @@
+     "values": [],
+     "restart": true
+   },
++  {
++    "value": true,
++    "title": "Reopen an unfinished project on startup",
++    "type": "bool",
++    "category": "General",
++    "setting": "reopen-unfinished-project"
++  },
+   {
+     "value": "Cosmic Dusk",
+     "title": "Default Theme",
+diff --git a/src/windows/audio_panel.py b/src/windows/audio_panel.py
+index a4318d8..ff7975a 100644
+--- a/src/windows/audio_panel.py
++++ b/src/windows/audio_panel.py
+@@ -95,9 +95,19 @@ class AudioPanel(QtWidgets.QWidget):
+         self.tabs = QtWidgets.QTabWidget()
+         outer.addWidget(self.tabs, 1)
+         outer.addWidget(self.status)
+-        self.tabs.addTab(self._captions_page(), "Captions")
+-        self.tabs.addTab(self._clean_page(), "Clean-up")
+-        self.tabs.addTab(self._rhythm_page(), "Beat && silence")
++        # Each page scrolls, so the panel can get short (e.g. with Audio Levels below it) without overlapping
++        self.tabs.addTab(self._scrolling(self._captions_page()), "Captions")
++        self.tabs.addTab(self._scrolling(self._clean_page()), "Clean-up")
++        self.tabs.addTab(self._scrolling(self._rhythm_page()), "Beat && silence")
++
++    @staticmethod
++    def _scrolling(page):
++        area = QtWidgets.QScrollArea()
++        area.setWidgetResizable(True)
++        area.setFrameShape(QtWidgets.QFrame.NoFrame)
++        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
++        area.setWidget(page)
++        return area
+ 
+     # ---------------------------------------------------------------- pages
+     def _captions_page(self):
+@@ -122,7 +132,14 @@ class AudioPanel(QtWidgets.QWidget):
+         note.setWordWrap(True)
+         form.addRow("Speech model", self.model_combo)
+         form.addRow("Language", self.language_combo)
+-        form.addRow("Caption style", self.style_combo)
++        self.style_combo.currentIndexChanged.connect(self._style_picked)
++        edit_styles = QtWidgets.QPushButton("Edit...")
++        edit_styles.setToolTip("Change caption styles or make your own: font, colours, outline, box, size and position")
++        edit_styles.clicked.connect(self.edit_styles)
++        style_row = QtWidgets.QHBoxLayout()
++        style_row.addWidget(self.style_combo, 1)
++        style_row.addWidget(edit_styles)
++        form.addRow("Caption style", style_row)
+         form.addRow("Words per line", self.words_spin)
+         form.addRow(self.replace_check)
+         form.addRow(create)
+@@ -250,11 +267,39 @@ class AudioPanel(QtWidgets.QWidget):
+     def styles(self):
+         if self.style_combo.count():
+             return
+-        for p in TEXT_PRESETS:
+-            self.style_combo.addItem(p["name"], p["id"])
+-        for e in self.templates.entries("text"):
+-            self.style_combo.addItem(e["name"] + " *", e["id"])
+-        self.style_combo.setCurrentIndex(max(0, self.style_combo.findData("builtin:tt-classic")))
++        self.reload_styles()
++
++    def reload_styles(self):
++        """Fill the style list: caption styles, your styles, then the picture editor's text styles."""
++        from classes import caption_styles
++        self.style_combo.blockSignals(True)
++        try:
++            self.style_combo.clear()
++            last_group = None
++            for entry in caption_styles.all_styles():
++                if last_group is not None and entry["group"] != last_group:
++                    self.style_combo.insertSeparator(self.style_combo.count())
++                last_group = entry["group"]
++                self.style_combo.addItem(entry["name"], entry["id"])
++            index = self.style_combo.findData(caption_styles.selected_id())
++            if index < 0:
++                index = self.style_combo.findData(caption_styles.DEFAULT_ID)
++            self.style_combo.setCurrentIndex(max(0, index))
++        finally:
++            self.style_combo.blockSignals(False)
++
++    def _style_picked(self, _index):
++        from classes import caption_styles
++        style_id = self.style_combo.currentData()
++        if style_id:
++            caption_styles.set_selected(style_id)
++
++    def edit_styles(self):
++        from windows.caption_style_editor import CaptionStyleEditor
++        self.styles()
++        dialog = CaptionStyleEditor(self, self.window)
++        dialog.exec_()
++        self.reload_styles()
+ 
+     def source_clips(self):
+         """Clip data dicts of the chosen source, in timeline order."""
+@@ -357,12 +402,10 @@ class AudioPanel(QtWidgets.QWidget):
+         self.run("Listening to %d clip(s)... this takes a little under half the audio length." % len(jobs), work, self.add_caption_clips)
+ 
+     def selected_style(self):
+-        tid = self.style_combo.currentData()
+-        for p in TEXT_PRESETS:
+-            if p["id"] == tid:
+-                return p["style"]
+-        entry = self.templates.get("text", tid)
+-        return entry["style"] if entry else TEXT_PRESETS[0]["style"]
++        """The chosen caption style (see classes/caption_styles.py)."""
++        from classes import caption_styles
++        self.styles()
++        return caption_styles.get(self.style_combo.currentData() or caption_styles.selected_id())["style"]
+ 
+     def add_caption_clips(self, phrases):
+         if not phrases:
+@@ -376,13 +419,13 @@ class AudioPanel(QtWidgets.QWidget):
+             if self.replace_check.isChecked():
+                 for clip in Clip.filter(layer=layer):
+                     clip.delete()
++            from classes import caption_styles
+             for start, end, text in sorted(phrases):
+-                style = native_caption_style(preset, width, height, text)
++                style = caption_styles.native_style(preset, width, height, text)
+                 data = new_text_clip(style, info.TITLE_PATH, start, layer, end - start)
+                 data["id"] = project.generate_id()
+                 data["caption"] = True
+-                data["gravity"] = openshot.GRAVITY_BOTTOM
+-                data["location_y"]["Points"][0]["co"]["Y"] = -0.28
++                caption_styles.place(data, preset)
+                 asset = save_text_asset(data["direct_text"])
+                 data["file_id"] = asset.id
+                 data["reader"] = copy.deepcopy(asset.data)
+@@ -397,20 +440,30 @@ class AudioPanel(QtWidgets.QWidget):
+         if not clips:
+             self.say("There are no captions yet.")
+             return
++        from classes import caption_styles
+         project = get_app().project
+         width, height = int(project.get("width")), int(project.get("height"))
+         preset = self.selected_style()
++        clip_ids = [clip.id for clip in clips]
++        done_assets = set()
+         with self._Transaction():
+             for clip in clips:
+-                asset = File.get(id=clip.data.get("file_id"))
+-                if asset is None or not asset.data.get("direct_text"):
++                asset_id = clip.data.get("file_id")
++                asset = File.get(id=asset_id)
++                if asset is None or not asset.data.get("direct_text") or asset_id in done_assets:
+                     continue
++                done_assets.add(asset_id)
+                 style = copy.deepcopy(asset.data["direct_text"])
+-                new = native_caption_style(preset, width, height, style.get("text", ""))
+-                for key in ("font_family", "font_bold", "font_italic", "color", "stroke_width", "stroke", "background",
+-                            "background_corner", "font_size"):
++                new = caption_styles.native_style(preset, width, height, caption_styles.caption_words(style))
++                for key in caption_styles.RESTYLE_KEYS + ("text", "caption_text"):
+                     style[key] = new[key]
+                 save_text_asset(style, asset.id)
++            # Then move every caption to where the style puts captions
++            for clip_id in clip_ids:
++                clip = Clip.get(id=clip_id)
++                if clip is not None:
++                    data = caption_styles.place(copy.deepcopy(clip.data), preset)
++                    self.window.timeline.update_clip_data(data, only_basic_props=False, ignore_reader=True)
+         self.say("Restyled %d captions." % len(clips))
+ 
+     # ---------------------------------------------------------------- clean-up
+diff --git a/src/windows/caption_style_editor.py b/src/windows/caption_style_editor.py
+new file mode 100644
+index 0000000..5700e60
+--- /dev/null
++++ b/src/windows/caption_style_editor.py
+@@ -0,0 +1,451 @@
++"""
++ @file
++ @brief Caption style editor: pick, change and save caption styles, with a live preview on the current frame.
++
++ Built-in styles can be changed freely here; saving one makes a new style of yours. Your own styles save in place.
++ "Use for captions" makes the style the one the Audio panel uses for new captions; "Apply to all captions" also
++ restyles the captions already on the Captions track (one undo step).
++"""
++
++import os
++import tempfile
++
++from qt_api import QtCore, QtGui, QtWidgets
++
++from classes import caption_styles
++from classes.app import get_app
++from classes.logger import log
++
++Qt = QtCore.Qt
++SAMPLE = "Your captions will look like this"
++GROUPS = (("caption", "Caption styles"), ("yours", "Your styles"), ("text", "Text styles"))
++
++
++class ColorButton(QtWidgets.QPushButton):
++    """A swatch that opens a colour picker (with transparency)."""
++    changed = QtCore.pyqtSignal()
++
++    def __init__(self, title, parent=None):
++        super().__init__(parent)
++        self.title = title
++        self.value = "#ffffffff"
++        self.setFixedSize(54, 26)
++        self.setCursor(Qt.PointingHandCursor)
++        self.clicked.connect(self.pick)
++
++    def set_value(self, value):
++        self.value = QtGui.QColor(value).name(QtGui.QColor.HexArgb) if QtGui.QColor(value).isValid() else "#ffffffff"
++        color = QtGui.QColor(self.value)
++        self.setToolTip("%s %s (%d%% opaque)" % (self.title, color.name(), round(color.alphaF() * 100)))
++        if color.alpha() == 0:
++            self.setText("None")
++            self.setStyleSheet("QPushButton{border:1px dashed #2E3A50;border-radius:5px;background:transparent;"
++                               "color:#8794A9;padding:0px;min-width:0px;}")
++            return
++        self.setText("")
++        self.setStyleSheet("QPushButton{border:1px solid #2E3A50;border-radius:5px;padding:0px;min-width:0px;"
++                           "background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 %s, stop:1 %s);}"
++                           % (color.name(QtGui.QColor.HexArgb), QtGui.QColor(color.rgb()).name()))
++
++    def pick(self):
++        color = QtWidgets.QColorDialog.getColor(QtGui.QColor(self.value), self, self.title,
++                                                QtWidgets.QColorDialog.ShowAlphaChannel)
++        if color.isValid():
++            self.set_value(color.name(QtGui.QColor.HexArgb))
++            self.changed.emit()
++
++
++class CaptionStyleEditor(QtWidgets.QDialog):
++    def __init__(self, panel, parent=None):
++        super().__init__(parent)
++        self.panel = panel                      # the AudioPanel (applies styles to captions)
++        self.setObjectName("captionStyleEditor")
++        self.setWindowTitle("Caption styles")
++        self.resize(980, 640)
++        self.current = None                     # the style entry being edited
++        self.dirty = False
++        self._loading = False
++        self._preview_dir = os.path.join(tempfile.gettempdir(), "openshot-caption-preview")
++        self._render_timer = QtCore.QTimer(self, singleShot=True, interval=60, timeout=self.render_preview)
++        self._build()
++        self.reload(caption_styles.selected_id())
++
++    # ---------------------------------------------------------------- layout
++    def _build(self):
++        root = QtWidgets.QHBoxLayout(self)
++        root.setContentsMargins(14, 14, 14, 14)
++        root.setSpacing(14)
++
++        left = QtWidgets.QVBoxLayout()
++        self.list = QtWidgets.QListWidget()
++        self.list.setMinimumWidth(220)
++        self.list.currentItemChanged.connect(self._picked)
++        left.addWidget(self.list, 1)
++        buttons = QtWidgets.QGridLayout()
++        self.new_button = QtWidgets.QPushButton("New")
++        self.new_button.setToolTip("A new style of yours, starting from the one shown")
++        self.new_button.clicked.connect(self.save_as_new)
++        self.rename_button = QtWidgets.QPushButton("Rename")
++        self.rename_button.clicked.connect(self.rename)
++        self.delete_button = QtWidgets.QPushButton("Delete")
++        self.delete_button.clicked.connect(self.delete)
++        buttons.addWidget(self.new_button, 0, 0)
++        buttons.addWidget(self.rename_button, 0, 1)
++        buttons.addWidget(self.delete_button, 0, 2)
++        left.addLayout(buttons)
++        root.addLayout(left)
++
++        right = QtWidgets.QVBoxLayout()
++        self.title = QtWidgets.QLabel()
++        self.title.setObjectName("captionStyleTitle")
++        font = self.title.font()
++        font.setPointSizeF(font.pointSizeF() + 3)
++        font.setBold(True)
++        self.title.setFont(font)
++        right.addWidget(self.title)
++        self.preview = QtWidgets.QLabel()
++        self.preview.setAlignment(Qt.AlignCenter)
++        self.preview.setMinimumSize(420, 250)
++        self.preview.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
++        self.preview.setStyleSheet("background:#0E131C;border:1px solid #263144;border-radius:6px;")
++        right.addWidget(self.preview, 1)
++
++        form_box = QtWidgets.QWidget()
++        grid = QtWidgets.QGridLayout(form_box)
++        grid.setContentsMargins(0, 6, 0, 0)
++        grid.setHorizontalSpacing(10)
++        grid.setVerticalSpacing(8)
++
++        self.font_combo = QtWidgets.QFontComboBox()
++        self.font_combo.currentFontChanged.connect(self._changed)
++        self.bold = QtWidgets.QCheckBox("Bold")
++        self.italic = QtWidgets.QCheckBox("Italic")
++        self.upper = QtWidgets.QCheckBox("CAPITALS")
++        for box in (self.bold, self.italic, self.upper):
++            box.toggled.connect(self._changed)
++        self.size = self._spin(2, 20, 0.1, " % of picture")
++        self.size.setToolTip("Letter height, as a share of the picture's short side")
++        self.spacing = self._spin(-5, 30, 0.5, " px")
++        self.color = ColorButton("Text colour")
++        self.stroke = ColorButton("Outline colour")
++        self.stroke_width = self._spin(0, 30, 0.5, " px")
++        self.background = ColorButton("Box colour")
++        self.corner = self._spin(0, 120, 1, " px")
++        self.padding = self._spin(0, 80, 1, " px")
++        for button in (self.color, self.stroke, self.background):
++            button.changed.connect(self._changed)
++        self.position = QtWidgets.QComboBox()
++        for label, value in (("Bottom", "bottom"), ("Middle", "middle"), ("Top", "top")):
++            self.position.addItem(label, value)
++        self.position.currentIndexChanged.connect(self._changed)
++        self.offset = self._spin(-45, 45, 0.5, " % from edge")
++        self.width_spin = self._spin(30, 100, 1, " % of width")
++        self.align = QtWidgets.QComboBox()
++        for label, value in (("Centre", "center"), ("Left", "left"), ("Right", "right")):
++            self.align.addItem(label, value)
++        self.align.currentIndexChanged.connect(self._changed)
++
++        def row(r, label, *widgets, span=None):
++            grid.addWidget(QtWidgets.QLabel(label), r, 0)
++            line = QtWidgets.QHBoxLayout()
++            line.setSpacing(8)
++            for widget in widgets:
++                if isinstance(widget, str):
++                    tag = QtWidgets.QLabel(widget)
++                    tag.setObjectName("captionStyleHint")
++                    line.addWidget(tag)
++                else:
++                    line.addWidget(widget)
++            line.addStretch(1)
++            grid.addLayout(line, r, 1)
++
++        row(0, "Font", self.font_combo, self.bold, self.italic, self.upper)
++        row(1, "Size", self.size, "Letter spacing", self.spacing)
++        row(2, "Text", self.color, "Outline", self.stroke, self.stroke_width)
++        row(3, "Box", self.background, "Corners", self.corner, "Padding", self.padding)
++        row(4, "Position", self.position, self.offset)
++        row(5, "Lines", self.width_spin, "Align", self.align)
++        grid.setColumnStretch(1, 1)
++        right.addWidget(form_box)
++
++        actions = QtWidgets.QHBoxLayout()
++        self.save_button = QtWidgets.QPushButton("Save")
++        self.save_button.clicked.connect(self.save)
++        self.apply_button = QtWidgets.QPushButton("Apply to all captions")
++        self.apply_button.setToolTip("Restyle the captions already on the Captions track (one undo step)")
++        self.apply_button.clicked.connect(self.apply_all)
++        self.use_button = QtWidgets.QPushButton("Use for new captions")
++        self.use_button.setObjectName("shellPrimary")
++        self.use_button.setDefault(True)
++        self.use_button.clicked.connect(self.use)
++        close = QtWidgets.QPushButton("Close")
++        close.clicked.connect(self.reject)
++        # the theme pads buttons generously; leave room so the labels aren't cut off
++        for button, text in ((self.save_button, "Save as a new style..."), (self.apply_button, None),
++                             (self.use_button, None), (close, None)):
++            bold = QtGui.QFont(button.font())
++            bold.setBold(True)
++            width = QtGui.QFontMetrics(bold).horizontalAdvance(text or button.text())
++            button.setMinimumWidth(width + 60)
++        actions.addWidget(self.save_button)
++        actions.addStretch(1)
++        actions.addWidget(self.apply_button)
++        actions.addWidget(self.use_button)
++        actions.addWidget(close)
++        right.addLayout(actions)
++        root.addLayout(right, 1)
++
++    def _spin(self, low, high, step, suffix):
++        spin = QtWidgets.QDoubleSpinBox()
++        spin.setRange(low, high)
++        spin.setSingleStep(step)
++        spin.setDecimals(1 if step < 1 else 0)
++        spin.setSuffix(suffix)
++        spin.setKeyboardTracking(False)
++        spin.valueChanged.connect(self._changed)
++        return spin
++
++    # ---------------------------------------------------------------- list
++    def reload(self, select_id=None):
++        self._loading = True
++        self.list.clear()
++        styles = caption_styles.all_styles()
++        for group, heading in GROUPS:
++            members = [s for s in styles if s["group"] == group]
++            if not members and group != "yours":
++                continue
++            header = QtWidgets.QListWidgetItem(heading.upper())
++            header.setFlags(Qt.NoItemFlags)
++            font = header.font()
++            font.setPointSizeF(max(7.0, font.pointSizeF() - 1))
++            font.setBold(True)
++            header.setFont(font)
++            self.list.addItem(header)
++            if not members:
++                hint = QtWidgets.QListWidgetItem("  Saved styles show up here")
++                hint.setFlags(Qt.NoItemFlags)
++                self.list.addItem(hint)
++            for entry in members:
++                item = QtWidgets.QListWidgetItem("  " + entry["name"])
++                item.setData(Qt.UserRole, entry)
++                self.list.addItem(item)
++        self._loading = False
++        target = select_id or caption_styles.selected_id()
++        for index in range(self.list.count()):
++            entry = self.list.item(index).data(Qt.UserRole)
++            if entry and entry["id"] == target:
++                self.list.setCurrentRow(index)
++                return
++        for index in range(self.list.count()):
++            if self.list.item(index).data(Qt.UserRole):
++                self.list.setCurrentRow(index)
++                return
++
++    def _picked(self, item, previous=None):
++        if self._loading or item is None or not item.data(Qt.UserRole):
++            return
++        if self.dirty and previous is not None and previous.data(Qt.UserRole) and not self._confirm_discard():
++            self.list.blockSignals(True)
++            self.list.setCurrentItem(previous)
++            self.list.blockSignals(False)
++            return
++        self.current = item.data(Qt.UserRole)
++        self._show(self.current["style"])
++        self.dirty = False
++        self._update_buttons()
++
++    def _confirm_discard(self):
++        answer = QtWidgets.QMessageBox.question(
++            self, "Caption styles", "Your changes to \"%s\" are not saved. Discard them?" % self.current["name"],
++            QtWidgets.QMessageBox.Discard | QtWidgets.QMessageBox.Cancel, QtWidgets.QMessageBox.Cancel)
++        return answer == QtWidgets.QMessageBox.Discard
++
++    # ---------------------------------------------------------------- form <-> style
++    def _show(self, style):
++        s = caption_styles.complete(style)
++        self._loading = True
++        try:
++            from classes.direct_text import default_font_family
++            self.font_combo.setCurrentFont(QtGui.QFont(s["font_family"] or default_font_family()))
++            self.bold.setChecked(bool(s["font_bold"]))
++            self.italic.setChecked(bool(s["font_italic"]))
++            self.upper.setChecked(bool(s["uppercase"]))
++            self.size.setValue(float(s["size"]))
++            self.spacing.setValue(float(s["letter_spacing"] or 0))
++            self.color.set_value(s["color"])
++            self.stroke.set_value(s["stroke"])
++            self.stroke_width.setValue(float(s["stroke_width"] or 0))
++            self.background.set_value(s["background"])
++            self.corner.setValue(float(s["background_corner"] or 0))
++            self.padding.setValue(float(s["background_padding"] or 0))
++            self.position.setCurrentIndex(max(0, self.position.findData(s["position"])))
++            self.offset.setValue(float(s["offset"] or 0))
++            self.width_spin.setValue(float(s["width"]))
++            self.align.setCurrentIndex(max(0, self.align.findData(s["alignment"])))
++        finally:
++            self._loading = False
++        self._render_timer.start()
++
++    def style(self):
++        """The style as the form shows it now."""
++        return caption_styles.complete({
++            "font_family": self.font_combo.currentFont().family(), "font_bold": self.bold.isChecked(),
++            "font_italic": self.italic.isChecked(), "uppercase": self.upper.isChecked(),
++            "size": self.size.value(), "letter_spacing": self.spacing.value(),
++            "color": self.color.value, "stroke": self.stroke.value, "stroke_width": self.stroke_width.value(),
++            "background": self.background.value, "background_corner": self.corner.value(),
++            "background_padding": self.padding.value(), "position": self.position.currentData(),
++            "offset": self.offset.value(), "width": self.width_spin.value(), "alignment": self.align.currentData()})
++
++    def _changed(self, *_args):
++        if self._loading:
++            return
++        self.dirty = True
++        self._update_buttons()
++        self._render_timer.start()
++
++    def _update_buttons(self):
++        mine = bool(self.current) and not self.current["builtin"]
++        name = self.current["name"] if self.current else ""
++        self.title.setText(name + ("  (changed)" if self.dirty else ""))
++        self.save_button.setText("Save" if mine else "Save as a new style...")
++        self.save_button.setEnabled(self.dirty or not mine)
++        self.rename_button.setEnabled(mine)
++        self.delete_button.setEnabled(mine)
++
++    # ---------------------------------------------------------------- preview
++    def _background(self, size):
++        """The frame under the playhead (or a plain dark picture) at the preview size."""
++        canvas = QtGui.QImage(size, QtGui.QImage.Format_ARGB32_Premultiplied)
++        painter = QtGui.QPainter(canvas)
++        gradient = QtGui.QLinearGradient(0, 0, 0, size.height())
++        gradient.setColorAt(0, QtGui.QColor("#3a4a63"))
++        gradient.setColorAt(1, QtGui.QColor("#141b26"))
++        painter.fillRect(canvas.rect(), gradient)
++        try:
++            frame = getattr(getattr(get_app().window, "videoPreview", None), "current_image", None)
++            if frame is not None and not frame.isNull():
++                scaled = frame.scaled(size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
++                painter.drawImage((size.width() - scaled.width()) // 2, (size.height() - scaled.height()) // 2, scaled)
++        except Exception:    # pylint: disable=broad-except
++            pass
++        painter.end()
++        return canvas
++
++    def _sample_words(self):
++        try:
++            from classes.query import Clip
++            for clip in Clip.filter():
++                if clip.data.get("caption"):
++                    words = caption_styles.caption_words((clip.data.get("direct_text") or {}))
++                    if words.strip():
++                        return words
++        except Exception:    # pylint: disable=broad-except
++            pass
++        return SAMPLE
++
++    def render_preview(self):
++        try:
++            project = get_app().project
++            width, height = int(project.get("width") or 1920), int(project.get("height") or 1080)
++        except Exception:    # pylint: disable=broad-except
++            width, height = 1920, 1080
++        area = self.preview.size() - QtCore.QSize(12, 12)
++        size = QtCore.QSize(width, height).scaled(area, Qt.KeepAspectRatio)
++        if size.width() < 40 or size.height() < 40:
++            return
++        canvas = self._background(size)
++        style = self.style()
++        try:
++            from classes.direct_text import fit_height, render_text
++            native = fit_height(caption_styles.native_style(style, size.width(), size.height(),
++                                                            self._sample_words()))
++            text_image = QtGui.QImage(render_text(native, self._preview_dir))
++            x, y = caption_styles.box_rect(style, size.width(), size.height(),
++                                           text_image.width(), text_image.height())
++            painter = QtGui.QPainter(canvas)
++            painter.drawImage(int(round(x)), int(round(y)), text_image)
++            painter.end()
++        except Exception:    # pylint: disable=broad-except
++            log.debug("Caption preview failed", exc_info=True)
++        self.preview.setPixmap(QtGui.QPixmap.fromImage(canvas))
++
++    def resizeEvent(self, event):
++        super().resizeEvent(event)
++        self._render_timer.start()
++
++    # ---------------------------------------------------------------- actions
++    def save(self):
++        if self.current and not self.current["builtin"]:
++            caption_styles.save_user(self.current["name"], self.style(), self.current["id"])
++            self.dirty = False
++            self.reload(self.current["id"])
++            self._refresh_panel()
++            return True
++        return self.save_as_new()
++
++    def save_as_new(self):
++        base = (self.current["name"].rstrip(" *") + " (mine)") if self.current else "My caption style"
++        name, ok = QtWidgets.QInputDialog.getText(self, "New caption style", "Name:",
++                                                  text=caption_styles.unique_name(base))
++        if not ok or not name.strip():
++            return False
++        style_id = caption_styles.save_user(name, self.style())
++        self.dirty = False
++        self.reload(style_id)
++        self._refresh_panel()
++        return True
++
++    def rename(self):
++        if not self.current or self.current["builtin"]:
++            return
++        name, ok = QtWidgets.QInputDialog.getText(self, "Rename caption style", "Name:", text=self.current["name"])
++        if ok and name.strip():
++            style = self.style() if self.dirty else self.current["style"]
++            caption_styles.save_user(name, style, self.current["id"])
++            self.dirty = False
++            self.reload(self.current["id"])
++            self._refresh_panel()
++
++    def delete(self):
++        if not self.current or self.current["builtin"]:
++            return
++        answer = QtWidgets.QMessageBox.question(self, "Delete caption style",
++                                                "Delete \"%s\"? Captions already made keep their look." %
++                                                self.current["name"])
++        if answer != QtWidgets.QMessageBox.Yes:
++            return
++        caption_styles.delete_user(self.current["id"])
++        self.dirty = False
++        self.reload()
++        self._refresh_panel()
++
++    def _ensure_saved(self):
++        """Changes have to be saved before they can be used for captions."""
++        if not self.dirty:
++            return True
++        return self.save()
++
++    def use(self):
++        if not self.current or not self._ensure_saved():
++            return
++        caption_styles.set_selected(self.current["id"])
++        self._refresh_panel()
++        self.accept()
++
++    def apply_all(self):
++        if not self.current or not self._ensure_saved():
++            return
++        caption_styles.set_selected(self.current["id"])
++        self._refresh_panel()
++        if self.panel is not None:
++            self.panel.restyle_captions()
++
++    def _refresh_panel(self):
++        if self.panel is not None and hasattr(self.panel, "reload_styles"):
++            self.panel.reload_styles()
++
++    def reject(self):
++        if self.dirty and not self._confirm_discard():
++            return
++        super().reject()
+diff --git a/src/windows/main_window.py b/src/windows/main_window.py
+index 3d0bc8c..ccf7707 100644
+--- a/src/windows/main_window.py
++++ b/src/windows/main_window.py
+@@ -336,6 +336,11 @@ class MainWindow(AssetKeyboardMixin, updates.UpdateWatcher, QMainWindow):
+             msg.exec_()
+ 
+         else:
++            # Smart startup: reopen the last project when it was never exported or sent (classes/smart_startup.py)
++            from classes import smart_startup
++            if smart_startup.reopen_unfinished(self):
++                return
++
+             # No backup project found
+             # Load a blank project (to propagate the default settings)
+             get_app().project.load("")
+diff --git a/src/windows/shell/__init__.py b/src/windows/shell/__init__.py
+index 6131ff9..24cfe83 100644
+--- a/src/windows/shell/__init__.py
++++ b/src/windows/shell/__init__.py
+@@ -69,6 +69,33 @@ class Shell(QObject):
+         for dock in self.rail.docks():
+             dock.visibilityChanged.connect(lambda *_a: QTimer.singleShot(0, self.rail.sync))
+ 
++        # Audio Levels opened next to the inspector tabs gets a short strip, not half the column
++        levels = getattr(window, "dockAudio", None)
++        if levels is not None:
++            levels.visibilityChanged.connect(lambda visible: visible and QTimer.singleShot(0, self._fit_levels))
++
++        # Remember finished projects (exported / sent) so startup can reopen an unfinished one
++        try:
++            from classes import smart_startup
++            smart_startup.install(window)
++        except Exception:    # pylint: disable=broad-except
++            log.error("Smart startup could not start", exc_info=True)
++
++    def _fit_levels(self):
++        w = self.window
++        levels = getattr(w, "dockAudio", None)
++        if levels is None or levels.isFloating() or not levels.isVisible():
++            return
++        if w.dockWidgetArea(levels) != Qt.RightDockWidgetArea:
++            return
++        tabbed = w.tabifiedDockWidgets(levels)
++        if any(d.isVisible() for d in tabbed):
++            return
++        try:
++            w.resizeDocks([levels], [170], Qt.Vertical)
++        except Exception:    # pylint: disable=broad-except
++            log.debug("Could not size the Audio Levels panel", exc_info=True)
++
+     # ------------------------------------------------------------------ setup helpers
+     def _rename_docks(self):
+         _ = get_app()._tr
+diff --git a/src/windows/shell/export_panel.py b/src/windows/shell/export_panel.py
+index d1c2eb2..5eaa303 100644
+--- a/src/windows/shell/export_panel.py
++++ b/src/windows/shell/export_panel.py
+@@ -203,3 +203,8 @@ def install(dialog):
+         dialog.resize(max(dialog.width(), 1040), max(dialog.height(), 720))
+     except Exception:    # pylint: disable=broad-except
+         log.error("Could not add the export sidebar", exc_info=True)
++    try:
++        from classes import smart_startup
++        smart_startup.watch_export(dialog)
++    except Exception:    # pylint: disable=broad-except
++        log.error("Could not watch the export for smart startup", exc_info=True)
+-- 
+2.36.0.windows.1
+
